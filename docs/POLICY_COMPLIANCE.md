@@ -33,7 +33,7 @@ Policy: https://help.nexusmods.com/article/114-api-acceptable-use-policy
 
 The source function list_public_nexus_mod_files() in src/mo2_vortex_bridge/skyrim_patch_sources.py automatically requests the SSEVSS Files page and, as a fallback, the Nexus Core/Libs/Common/Widgets/ModFilesTab endpoint. It parses returned HTML or serialized JSON to extract file names and file IDs. The GUI calls this function from src/mo2_vortex_bridge/skyrim_version_gui.py.
 
-This is automated retrieval and parsing of the Nexus website, not a normal API call. Nexus Terms section 11 says users must not conduct, facilitate, authorize or permit text/data mining or web scraping in relation to its site or associated services. It explicitly includes automated programs or tools used to access, obtain or copy site data and directs developers to support@nexusmods.com to request an exemption.
+This is automated retrieval and parsing of the Nexus website, not a normal API call. In addition, the no-key source test calls test_https_source(), which sends an automated HTTP HEAD request to the same Nexus page to test reachability; it does not parse the response, but it is another automated website request that should be included in any permission request. Nexus Terms section 11 says users must not conduct, facilitate, authorize or permit text/data mining or web scraping in relation to its site or associated services. It explicitly includes automated programs or tools used to access, obtain or copy site data and directs developers to support@nexusmods.com to request an exemption.
 
 The route only reads one selected mod's file list and does not itself download the mod payload. That limited scope does not remove the automated scraping behavior under the plain wording of section 11.
 

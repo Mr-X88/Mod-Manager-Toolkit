@@ -1,12 +1,18 @@
 # Mod Manager Toolkit – MO2-/Vortex-Profiltransfer, Collections, Backup & Skyrim-SE-Version-Manager
 
-**Version 0.113** · Windows 10/11 · Python 3.10+ (Python 3.12 empfohlen)
+**Version 0.120** · Windows 10/11 · Python 3.10+ (Python 3.12 empfohlen)
 
 **Mod Manager Toolkit** ist ein Open-Source-Windows-Werkzeug für **Mod Organizer 2 (MO2) und Vortex**. Es überträgt MO2-Profile zu Vortex und Vortex-Profile zurück zu MO2, migriert Mod-Metadaten, ordnet Mods zu, importiert und exportiert Vortex Collections, sichert und restauriert Modmanager-Daten, bereinigt ungenutzte Mod-Daten und verwaltet unterstützte Versionen von **Skyrim Special Edition (Skyrim SE)**.
 
 Typische Suchanfragen und Anwendungsfälle sind **MO2 zu Vortex übertragen**, **Vortex zu Mod Organizer 2**, **MO2 Profiltransfer**, **Vortex Collection importieren/exportieren**, **Modmanager Backup und Wiederherstellung** sowie **Skyrim SE Version Manager**.
 
 Es ersetzt weder MO2 noch Vortex, installiert keine Vortex-Erweiterung und ist kein allgemeiner Nexus-Mod-Downloader.
+
+## Download- und Release-Status
+
+Die neueste lokal geprüfte Quellversion ist **v0.120**. Auf GitHub ist derzeit noch der ältere Release **v0.113** veröffentlicht; das v0.120-Quellarchiv wurde noch nicht in dieses Repository hochgeladen und ist noch kein GitHub-Release-Download. Ein fertiger Windows-Build v0.120 steht deshalb auf GitHub noch nicht bereit.
+
+Das geprüfte Quellarchiv v0.120 ist 4.979.481 Bytes groß; SHA-256: `e5c519ace4bdb20a36f87b8b575e0a38467be573af5f12bb9cba40d3d0b7ed45`. Der Windows-Release-Workflow ist bereits auf `source/Mod_Manager_Toolkit_v0.120_source.zip` umgestellt. Sobald genau dieses geprüfte Archiv hinzugefügt wurde, führt GitHub Actions Tests und Windows-Build aus und veröffentlicht anschließend Quellcode- und Windows-ZIP als Release-Assets. Der ältere Release v0.113 bleibt bis dahin der letzte öffentliche Download.
 
 ## Funktionen schnell finden
 
@@ -21,12 +27,12 @@ Das Projekt ist auch für folgende Suchbegriffe und Aufgaben relevant:
 
 Eine zweisprachige Funktionsübersicht steht in [docs/FEATURES.md](docs/FEATURES.md).
 
-## Neu in Version 0.113
+## Neu in Version 0.120
 
-- Integrierter Offline-Katalog mit 18 ausgewählten SSEVSS-Patchzuordnungen: 12 Steam- und 6 GOG-Patches.
-- Bereits gespeicherte benutzereigene File-ID-Zuordnungen bleiben erhalten und haben Vorrang vor den integrierten Einträgen.
-- Der automatische Abruf/Parser der Nexus-Files-Seite und die automatische Erreichbarkeitsabfrage wurden entfernt. Version 0.113 verwendet stattdessen den lokalen Katalog.
-- Die GUI-Eingabe für Nexus-API-Keys und der API-Key-Umgebungsvariablenpfad wurden entfernt. Der verbleibende keyless GraphQL-v2-Zugriff wird unten gesondert beschrieben.
+- Die Warnung zu fehlenden Quellarchiven wird in Transferberichten einheitlich als **Missing-import-data** angezeigt.
+- Es handelt sich ausschließlich um eine Änderung der Warnmeldung und ihrer Lokalisierung. Erkennung, Kopieren und Übertragungsverhalten von Archiven bleiben unverändert.
+- Der integrierte SSEVSS-Offline-Katalog aus v0.113 bleibt enthalten (18 ausgewählte Zuordnungen: 12 Steam und 6 GOG); benutzereigene File-ID-Zuordnungen haben weiterhin Vorrang.
+- Der Parser der Nexus-Files-Seite, die automatische Erreichbarkeitsabfrage und die GUI-Eingabe für API-Keys bleiben entfernt.
 
 ## Funktionen
 
@@ -142,7 +148,7 @@ Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbie
 
 **Aktuelle Einschränkung des Repositorys:** Das GitHub-Repository enthält derzeit Projektdokumentation und den Release-Workflow, aber noch nicht den vollständigen Anwendungscode. Ein bloßer Klon dieses Repositorys reicht daher noch nicht aus, um die Anwendung auszuführen oder zu bauen.
 
-Sobald das geprüfte Archiv `Mod_Manager_Toolkit_v0.113_source.zip` unter `source/` oder als veröffentlichter Release-Download verfügbar ist, das vollständige Quellcodepaket entpacken und PowerShell im Projektverzeichnis öffnen.
+Das geprüfte v0.120-Archiv ist die aktuelle Quellversion, wurde aber noch nicht unter `source/` eingecheckt oder als GitHub-Release-Asset veröffentlicht. Sobald `Mod_Manager_Toolkit_v0.120_source.zip` dort oder als Release-Download verfügbar ist, das vollständige Quellcodepaket entpacken und PowerShell im Projektverzeichnis öffnen.
 
 Voraussetzungen: Windows 10/11, Git und Python 3.12 (64 Bit empfohlen).
 
@@ -167,7 +173,7 @@ Tests ausführen:
 python -m unittest discover -s tests -v
 ```
 
-Weitere Details stehen in [BUILDING.md](BUILDING.md). Der GitHub-Actions-Workflow ist auf v0.113 eingestellt und startet, sobald das passende Quellcodearchiv hinzugefügt wurde.
+Weitere Details stehen in [BUILDING.md](BUILDING.md). Der GitHub-Actions-Workflow ist auf v0.120 eingestellt und startet, sobald das passende geprüfte Quellcodearchiv hinzugefügt wurde.
 
 ## Lizenz und modifizierte Versionen
 

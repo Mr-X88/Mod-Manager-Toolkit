@@ -1,8 +1,8 @@
-# Version 0.113 source package
+# Version 0.120 source package
 
-Place the complete, verified v0.113 application source archive here using this exact filename:
+Place the complete, verified v0.120 application source archive here using this exact filename:
 
-`Mod_Manager_Toolkit_v0.113_source.zip`
+`Mod_Manager_Toolkit_v0.120_source.zip`
 
 The archive is not present in this repository yet. Do not add a placeholder or an incomplete package under this name: the workflow will treat it as the authoritative source for the Windows release.
 

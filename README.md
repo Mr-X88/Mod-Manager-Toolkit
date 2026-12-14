@@ -1,8 +1,10 @@
-# Mod Manager Toolkit
+# Mod Manager Toolkit – MO2 ↔ Vortex Profile Transfer, Collections & Skyrim SE Version Manager
 
 **Version 0.113** · Windows 10/11 · Python 3.10+ (Python 3.12 recommended)
 
-Mod Manager Toolkit is an independent open-source Windows companion for **Mod Organizer 2 (MO2)** and **Vortex**. It moves selected profile data and mod-manager metadata between the two managers, exports/imports Collection packages, backs up/restores manager state, provides cleanup tools, and manages supported **Skyrim Special Edition** game versions.
+**Mod Manager Toolkit** is an open-source Windows tool for **Mod Organizer 2 (MO2) and Vortex**. It helps transfer MO2 profiles to Vortex and Vortex profiles to MO2, migrate mod metadata, match installed mods, import and export Vortex Collections, back up and restore mod-manager data, clean up unused mod data, and manage supported **Skyrim Special Edition (Skyrim SE)** versions.
+
+Common use cases include **MO2 to Vortex migration**, **Vortex to Mod Organizer 2 transfer**, **MO2/Vortex profile migration**, **Vortex Collection import/export**, **mod manager backup and restore**, and **Skyrim SE version management**.
 
 It does not replace MO2 or Vortex, install itself as a Vortex extension, or act as a general-purpose Nexus Mods downloader.
 
@@ -14,6 +16,19 @@ It does not replace MO2 or Vortex, install itself as a Vortex extension, or act 
 The latest documented application version is **0.113**. At the moment, this repository does not yet contain the complete v0.113 source archive in `source/`, and no GitHub Release assets have been published. Therefore, a ready-to-download Windows EXE or source ZIP is **not currently available from GitHub**.
 
 The Windows release workflow is prepared for `source/Mod_Manager_Toolkit_v0.113_source.zip`. After that verified archive is committed, GitHub Actions will run the test suite, build the portable Windows package, and publish the source and Windows ZIP as release assets. No release download is advertised before those steps succeed.
+
+## Find a feature
+
+This project may also be relevant when searching for:
+
+- **MO2 to Vortex / Vortex to MO2:** transfer a Mod Organizer 2 profile to Vortex or migrate Vortex profile data back to MO2.
+- **Mod Organizer 2 profile transfer:** move selected mod metadata, profile membership, FOMOD choices, plugin state and supported profile settings.
+- **Vortex Collection manager:** export, package and import collection data, including native Vortex Collection workflows where supported.
+- **Mod matching tool:** match source mods to installed or downloaded target mods using configurable name, version, archive and identifier rules.
+- **Mod manager backup and restore:** save and restore MO2/Vortex manager state, with optional separate archives for installed mod files and downloads.
+- **Skyrim SE version manager / Skyrim downgrade and upgrade patches:** manage supported Skyrim Special Edition versions and compatible Steam/GOG patch pairs.
+
+A bilingual feature overview is available in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Latest changes in v0.113
 

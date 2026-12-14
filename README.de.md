@@ -1,10 +1,25 @@
-# Mod Manager Toolkit
+# Mod Manager Toolkit – MO2-/Vortex-Profiltransfer, Collections, Backup & Skyrim-SE-Version-Manager
 
 **Version 0.113** · Windows 10/11 · Python 3.10+ (Python 3.12 empfohlen)
 
-Das Mod Manager Toolkit ist ein eigenständiges Open-Source-Begleitprogramm für **Mod Organizer 2 (MO2)** und **Vortex**. Es überträgt ausgewählte Profildaten und Mod-Verwaltungsinformationen zwischen beiden Programmen, exportiert/importiert Collections, erstellt und öffnet Backups, bietet Bereinigungsfunktionen und verwaltet unterstützte Versionen von **Skyrim Special Edition**.
+**Mod Manager Toolkit** ist ein Open-Source-Windows-Werkzeug für **Mod Organizer 2 (MO2) und Vortex**. Es überträgt MO2-Profile zu Vortex und Vortex-Profile zurück zu MO2, migriert Mod-Metadaten, ordnet Mods zu, importiert und exportiert Vortex Collections, sichert und restauriert Modmanager-Daten, bereinigt ungenutzte Mod-Daten und verwaltet unterstützte Versionen von **Skyrim Special Edition (Skyrim SE)**.
+
+Typische Suchanfragen und Anwendungsfälle sind **MO2 zu Vortex übertragen**, **Vortex zu Mod Organizer 2**, **MO2 Profiltransfer**, **Vortex Collection importieren/exportieren**, **Modmanager Backup und Wiederherstellung** sowie **Skyrim SE Version Manager**.
 
 Es ersetzt weder MO2 noch Vortex, installiert keine Vortex-Erweiterung und ist kein allgemeiner Nexus-Mod-Downloader.
+
+## Funktionen schnell finden
+
+Das Projekt ist auch für folgende Suchbegriffe und Aufgaben relevant:
+
+- **MO2 zu Vortex / Vortex zu MO2:** ein Mod-Organizer-2-Profil zu Vortex übertragen oder Vortex-Profildaten zurück nach MO2 migrieren.
+- **Mod Organizer 2 Profiltransfer:** Mod-Metadaten, Profilzugehörigkeit, FOMOD-Auswahl, Pluginstatus und unterstützte Profileinstellungen übernehmen.
+- **Vortex Collection Manager:** Collection-Daten exportieren, paketieren und importieren; native Vortex-Collection-Abläufe, soweit unterstützt.
+- **Mod Matching Tool:** Quellmods anhand konfigurierbarer Namen, Versionen, Archivnamen und Kennungen installierten Zielmods zuordnen.
+- **Modmanager Backup & Restore:** Verwaltungsdaten von MO2/Vortex sichern und wiederherstellen; Mod-Dateien und Downloads optional in getrennten Archiven.
+- **Skyrim SE Version Manager / Skyrim Downgrade und Upgrade:** unterstützte Skyrim-Special-Edition-Versionen und passende Steam-/GOG-Patchpaare verwalten.
+
+Eine zweisprachige Funktionsübersicht steht in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Neu in Version 0.113
 

@@ -1,6 +1,6 @@
 # Mod Manager Toolkit – Feature and Search Overview
 
-**Current documented version:** 0.113  
+**Current documented version:** 0.120  
 **Platform:** Windows 10/11  
 **Project:** https://github.com/Mr-X88/Mod-Manager-Toolkit
 
@@ -44,7 +44,7 @@ Preview manager-specific cleanup operations before applying them. Vortex staging
 
 **Also searched as:** Skyrim SE version manager, Skyrim Special Edition downgrade, Skyrim SE upgrade, Skyrim version switcher, Skyrim Steam patch, Skyrim GOG patch, SSEVSS patch manager.
 
-Manage supported Skyrim Special Edition versions and compatible patch pairs. Steam and GOG patch mappings are separate and only used for matching source/target versions. The v0.113 documented build includes a small bundled offline SSEVSS catalog with 18 selected mappings (12 Steam and 6 GOG). This does not constitute a complete SSEVSS mirror. Skyrim Legendary Edition and Skyrim VR are not covered by this version-changing workflow.
+Manage supported Skyrim Special Edition versions and compatible patch pairs. Steam and GOG patch mappings are separate and only used for matching source/target versions. The v0.113 feature baseline retained in v0.120 includes a small bundled offline SSEVSS catalog with 18 selected mappings (12 Steam and 6 GOG). This does not constitute a complete SSEVSS mirror. Skyrim Legendary Edition and Skyrim VR are not covered by this version-changing workflow.
 
 ## Deutsch: Funktions- und Suchbegriffe
 
@@ -56,6 +56,10 @@ Manage supported Skyrim Special Edition versions and compatible patch pairs. Ste
 - **MO2/Vortex Backup und Restore:** Verwaltungsdaten sichern und wiederherstellen, optionale Mod-Dateien/Downloads separat archivieren.
 - **Skyrim SE Version ändern:** unterstützte Skyrim-Special-Edition-Versionen und passende Steam-/GOG-Patches verwalten.
 - **Modmanager bereinigen:** nicht mehr benötigte Mod-Daten nach Vorschau und Schutzregeln aufräumen.
+
+## Version 0.120 update
+
+The missing-source-archive warning in transfer reports is now consistently labeled **Missing-import-data**. This changes reporting and localization only; archive detection and transfer logic are unchanged.
 
 ## Scope and limitations
 

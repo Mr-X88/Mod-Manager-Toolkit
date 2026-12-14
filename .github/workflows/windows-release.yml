@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "source/Mod_Manager_Toolkit_v0.113_source.zip"
+      - "source/Mod_Manager_Toolkit_v0.120_source.zip"
       - ".github/workflows/windows-release.yml"
   workflow_dispatch:
 
@@ -31,7 +31,7 @@ jobs:
       - name: Extract application source
         shell: pwsh
         run: |
-          $archive = Join-Path $env:GITHUB_WORKSPACE "source\Mod_Manager_Toolkit_v0.113_source.zip"
+          $archive = Join-Path $env:GITHUB_WORKSPACE "source\Mod_Manager_Toolkit_v0.120_source.zip"
           if (-not (Test-Path $archive)) { throw "Source archive not found: $archive" }
           $extractRoot = Join-Path $env:RUNNER_TEMP "mmt-source"
           New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
@@ -60,12 +60,12 @@ jobs:
         run: |
           $dist = Join-Path $env:RUNNER_TEMP "mmt-release-assets"
           New-Item -ItemType Directory -Path $dist -Force | Out-Null
-          $sourceZip = Join-Path $dist "Mod-Manager-Toolkit-v0.113-source.zip"
+          $sourceZip = Join-Path $dist "Mod-Manager-Toolkit-v0.120-source.zip"
           $items = Get-ChildItem -LiteralPath $env:MMT_PROJECT_ROOT -Force | Where-Object {
             $_.Name -notin @(".git", ".venv", ".build-venv", "dist", "__pycache__", ".pytest_cache")
           }
           Compress-Archive -Path $items.FullName -DestinationPath $sourceZip -CompressionLevel Optimal -Force
-          Copy-Item (Join-Path $env:MMT_PROJECT_ROOT "dist\Mod-Manager-Toolkit-v0.113-Windows-x64.zip") -Destination $dist -Force
+          Copy-Item (Join-Path $env:MMT_PROJECT_ROOT "dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip") -Destination $dist -Force
           "MMT_RELEASE_ASSETS=$dist" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Publish GitHub release
@@ -73,13 +73,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "v0.113"
+          $tag = "v0.120"
           $assets = @(
-            (Join-Path $env:MMT_RELEASE_ASSETS "Mod-Manager-Toolkit-v0.113-Windows-x64.zip"),
-            (Join-Path $env:MMT_RELEASE_ASSETS "Mod-Manager-Toolkit-v0.113-source.zip")
+            (Join-Path $env:MMT_RELEASE_ASSETS "Mod-Manager-Toolkit-v0.120-Windows-x64.zip"),
+            (Join-Path $env:MMT_RELEASE_ASSETS "Mod-Manager-Toolkit-v0.120-source.zip")
           )
           if (gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null) {
             gh release upload $tag $assets --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create $tag $assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Mod Manager Toolkit v0.113" --notes "Portable Windows build and complete source package for Mod Manager Toolkit v0.113. Licensed under GPL-3.0-or-later; see LICENSE and NOTICE.md."
+            gh release create $tag $assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Mod Manager Toolkit v0.120" --notes "Portable Windows build and complete source package for Mod Manager Toolkit v0.120. Licensed under GPL-3.0-or-later; see LICENSE and NOTICE.md."
           }

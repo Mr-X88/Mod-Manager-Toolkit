@@ -1,10 +1,17 @@
 # Mod Manager Toolkit
 
-**Version 0.111** · Windows 10/11 · Python 3.10+ (Python 3.12 empfohlen)
+**Version 0.113** · Windows 10/11 · Python 3.10+ (Python 3.12 empfohlen)
 
 Das Mod Manager Toolkit ist ein eigenständiges Open-Source-Begleitprogramm für **Mod Organizer 2 (MO2)** und **Vortex**. Es überträgt ausgewählte Profildaten und Mod-Verwaltungsinformationen zwischen beiden Programmen, exportiert/importiert Collections, erstellt und öffnet Backups, bietet Bereinigungsfunktionen und verwaltet unterstützte Versionen von **Skyrim Special Edition**.
 
 Es ersetzt weder MO2 noch Vortex, installiert keine Vortex-Erweiterung und ist kein allgemeiner Nexus-Mod-Downloader.
+
+## Neu in Version 0.113
+
+- Integrierter Offline-Katalog mit 18 ausgewählten SSEVSS-Patchzuordnungen: 12 Steam- und 6 GOG-Patches.
+- Bereits gespeicherte benutzereigene File-ID-Zuordnungen bleiben erhalten und haben Vorrang vor den integrierten Einträgen.
+- Der automatische Abruf/Parser der Nexus-Files-Seite und die automatische Erreichbarkeitsabfrage wurden entfernt. Version 0.113 verwendet stattdessen den lokalen Katalog.
+- Die GUI-Eingabe für Nexus-API-Keys und der API-Key-Umgebungsvariablenpfad wurden entfernt. Der verbleibende keyless GraphQL-v2-Zugriff wird unten gesondert beschrieben.
 
 ## Funktionen
 
@@ -101,19 +108,30 @@ Diese Liste beschreibt Spiel-ID-Zuordnungen, **nicht die Garantie, dass jede Fun
 
 ## Nexus-Mods-Integration und Richtlinienstatus
 
-Die Nexus-Integration ist optional und nutzerinitiiert. Der Quellcode verwendet Nexus-API-Metadatenendpunkte für ausgewählte Profil-/Collection-Abhängigkeiten sowie Skyrim-Patch-Metadaten und Downloadlinks. API-Anfragen enthalten Application-Name und Application-Version. Ein in der GUI eingegebener API-Key bleibt im Arbeitsspeicher; optionale Abfragen lesen alternativ MVTB_NEXUS_API_KEY aus der Benutzerumgebung. Der Key wird nicht in Einstellungen, Pakete oder Logs geschrieben.
+Die Änderungen in v0.112/v0.113 entfernen den automatischen Parser für die Nexus-Files-Seite und das Nexus-Widget, die automatische Erreichbarkeitsabfrage der Files-Seite, die API-Key-Eingabe in der GUI, den Umgebungsvariablenpfad `MVTB_NEXUS_API_KEY` sowie den beschriebenen API-Key-basierten REST-Abfrageweg.
 
-**Vor einer allgemeinen öffentlichen Veröffentlichung bestehen offene Nexus-Richtlinienpunkte:** Öffentliche Anwendungen müssen bei Nexus registriert werden; persönliche API-Keys sind laut AUP nur für Tests oder private Nutzung vorgesehen. Außerdem enthält der Quellcode einen aktiven automatisierten HTML-/Website-Parser für eine Nexus-Files-Seite und ein Widget im Skyrim-Version-Workflow. Abschnitt 11 der Nexus-Nutzungsbedingungen verbietet automatisiertes Web-Scraping. Die Integration darf erst als freigegeben beworben werden, wenn die Anwendung registriert und der Scraping-Weg ersetzt oder ausdrücklich genehmigt wurde. Details: [Richtlinienprüfung auf Deutsch](docs/POLICY_COMPLIANCE.de.md).
+Version 0.113 enthält einen kleinen **lokalen SSEVSS-Offline-Katalog** mit nur den ausgewählten Zuordnungen, die der Skyrim-Special-Edition-Version-Manager benötigt:
 
-Das Toolkit betreibt keinen Mod-Katalog, spiegelt keine großen Nexus-Datenbestände auf einen eigenen Server und umgeht keine Downloadberechtigungen. Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbieter-Mod-Payloads dürfen nicht öffentlich geteilt werden, sofern die Rechteinhaber dies nicht erlauben.
+- 18 ausgewählte Patch-Zuordnungen: 12 Steam und 6 GOG.
+- Jede Zuordnung enthält die erforderliche Mod-/File-Identität und Patch-Metadaten, um die passende Nexus-Dateiseite zu öffnen.
+- Bereits gespeicherte benutzereigene File-ID-Zuordnungen bleiben erhalten und haben Vorrang.
+- Der Toolkit-Katalog wird lokal genutzt. Die Nexus-Files-Seite wird nicht wiederholt automatisch abgefragt oder ausgelesen; der Nutzer startet und beendet den manuellen Download im Browser.
+
+Es handelt sich um eine kuratierte Auswahl, nicht um eine Kopie der vollständigen SSEVSS-Dateiliste. Das Toolkit lädt Dateien nicht automatisch über die Files-Seite herunter und umgeht keine Downloadberechtigungen.
+
+**Verbleibender Integrationshinweis:** Die Anwendung verwendet weiterhin keyless Nexus GraphQL v2 für ausgewählte Profil-/Collection-Metadaten. Aus dem Repository geht nicht hervor, dass Nexus Mods die öffentliche Anwendung registriert oder genehmigt hat. Die Nexus-Integration darf daher nicht als offiziell genehmigt dargestellt werden. Vor öffentlicher Verteilung sind die aktuelle [Nexus API Acceptable Use Policy](https://help.nexusmods.com/article/114-api-acceptable-use-policy) und die [Nutzungsbedingungen](https://help.nexusmods.com/article/18-terms-of-service) erneut zu prüfen.
+
+Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbieter-Mod-Payloads dürfen nicht öffentlich geteilt werden, sofern die Rechteinhaber dies nicht erlauben.
 
 ## Selbst bauen
+
+**Aktuelle Einschränkung des Repositorys:** Das GitHub-Repository enthält derzeit Projektdokumentation und den Release-Workflow, aber noch nicht den vollständigen Anwendungscode. Ein bloßer Klon dieses Repositorys reicht daher noch nicht aus, um die Anwendung auszuführen oder zu bauen.
+
+Sobald das geprüfte Archiv `Mod_Manager_Toolkit_v0.113_source.zip` unter `source/` oder als veröffentlichter Release-Download verfügbar ist, das vollständige Quellcodepaket entpacken und PowerShell im Projektverzeichnis öffnen.
 
 Voraussetzungen: Windows 10/11, Git und Python 3.12 (64 Bit empfohlen).
 
 ```powershell
-git clone Mr-X88/Mod-Manager-Toolkit.git
-Set-Location Mod-Manager-Toolkit
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -134,7 +152,7 @@ Tests ausführen:
 python -m unittest discover -s tests -v
 ```
 
-Details stehen in BUILDING.md.
+Weitere Details stehen in [BUILDING.md](BUILDING.md). Der GitHub-Actions-Workflow ist auf v0.113 eingestellt und startet, sobald das passende Quellcodearchiv hinzugefügt wurde.
 
 ## Lizenz und modifizierte Versionen
 

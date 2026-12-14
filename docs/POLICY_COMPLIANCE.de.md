@@ -1,59 +1,57 @@
 # Prüfung externer Richtlinien und Integrationen
 
-**Projekt:** Mod Manager Toolkit · **Version:** 0.111 · **Prüfdatum:** 13.12.2026
+**Projekt:** Mod Manager Toolkit · **Dokumentierter Stand:** 0.113 · **Aktualisierung:** 14.12.2026
 
 Dies ist eine technische Quellcode- und Richtlinienprüfung, keine Rechtsberatung und keine Genehmigung durch Nexus Mods oder Vortex. Richtlinien sollten vor jeder Veröffentlichung erneut geprüft werden.
 
 ## Zusammenfassung
 
-| Plattform | Ergebnis | Auswirkung |
+| Plattform | Aktueller dokumentierter Stand | Auswirkung |
 |---|---|---|
-| Nexus API | Die Application-Name-/Version-Header sind vorhanden und API-Keys bleiben lokal. Im Quellcode ist aber keine Registrierung der öffentlichen Anwendung nachgewiesen. Nexus verlangt die Registrierung öffentlicher Anwendungen; persönliche Keys werden nur für Tests oder private Nutzung toleriert. | Vor öffentlicher API-Nutzung Registrierung bestätigen; persönliche Keys nicht als Ersatz für einen öffentlichen Application-Key verwenden. |
-| Nexus-Website | Der Skyrim Version Manager ruft automatisiert eine Nexus-Files-Seite und ein Widget ab und analysiert HTML/JSON, um File-IDs auszulesen. Abschnitt 11 der Nexus-Nutzungsbedingungen verbietet automatisiertes Scraping, sofern keine Ausnahme gilt. | Konkreter Richtlinienkonflikt nach dem veröffentlichten Wortlaut. Scraper entfernen oder vor öffentlicher Aktivierung schriftliche Erlaubnis einholen. |
-| Vortex | Verwendet, wo unterstützt, die Vortex-CLI und für ältere Versionen einen Offline-Zugriff auf lokale LevelDB-Daten. In den geprüften öffentlichen Vortex-Regeln wurde kein ausdrückliches Verbot für ein eigenständiges lokales Werkzeug gefunden. | Kein direkter Verstoß festgestellt; direkter LevelDB-Zugriff bleibt nicht offiziell, versionsabhängig und sicherheitskritisch. |
+| Nexus API | Die GUI-API-Key-Funktion, der Pfad `MVTB_NEXUS_API_KEY` und der zuvor beschriebene API-Key-basierte REST-Abfrageweg wurden entfernt. Keyless Nexus GraphQL v2 wird weiterhin für ausgewählte Profil-/Collection-Metadaten verwendet. | Keine Nexus-Genehmigung behaupten. Vor einer breiten Veröffentlichung aktuelle AUP sowie Registrierung/Genehmigung einer öffentlichen Anwendung prüfen. |
+| Nexus-Website | Der automatische Files-Seiten-/Widget-Parser und die automatische Erreichbarkeitsabfrage wurden laut dokumentierten Änderungen v0.112/v0.113 entfernt. Version 0.113 verwendet einen integrierten Offline-Katalog mit 18 ausgewählten SSEVSS-Patchzuordnungen. | Der Katalog ist eine lokale Auswahl, kein automatisierter Scraper und kein vollständiger Spiegel. Der manuelle Browser-Download bleibt nutzerinitiiert. |
+| Vortex | Verwendet, wo unterstützt, die Vortex-CLI und für ältere Versionen einen Offline-Zugriff auf lokale LevelDB-Daten. | In der vorherigen Prüfung wurde kein direkter Verstoß festgestellt; direkter LevelDB-Zugriff bleibt nicht offiziell, versionsabhängig und sicherheitskritisch. |
 | Weitergabe von Mod-Dateien | Das Toolkit kann installierte Mods lokal paketieren, gewährt aber keine Weitergaberechte. | Drittanbieter-Mod-Payloads nur mit Erlaubnis/Lizenz der jeweiligen Autoren weitergeben. |
+
+Diese Seite dokumentiert den Funktionsstand v0.113 und die zuvor festgehaltenen Richtlinienbefunde. Das vollständige v0.113-Quellcodearchiv liegt noch nicht in diesem GitHub-Repository, daher wurden die v0.113-Änderungen **noch nicht unabhängig anhand des vollständigen Repository-Quellcodes erneut geprüft**. Dies ist keine Rechtsberatung und keine Genehmigung durch Nexus Mods oder Vortex. Richtlinien vor jeder öffentlichen Veröffentlichung erneut prüfen.
 
 ## 1. Nexus-Mods-Integration
 
-Der Quellcode verwendet Nexus GraphQL v2 für ausgewählte Metadaten, API v3 für optionale Abhängigkeits-/Dateiabfragen und API v1 für ausgewählte Skyrim-Patch-Metadaten und Downloadlinks. API-Anfragen enthalten Application-Name und Application-Version. Ein in der GUI eingegebener API-Key bleibt im Arbeitsspeicher; optionale Abfragen lesen alternativ MVTB_NEXUS_API_KEY aus der Benutzerumgebung. Der geprüfte Code schreibt Keys nicht in Einstellungen, Pakete oder Logs.
+### 1.1 Aktuell für v0.113 dokumentierter Stand
 
-Die geprüften API-Aufrufe nutzen feste Endpunkte und begrenzte Abfragen. Kein massenhafter Abruf des Nexus-Katalogs oder Hosting einer Nexus-Datenbank auf einem Toolkit-Server ist erkennbar. Der Skyrim-Ablauf verwendet standardmäßig die offizielle Browser-Downloadseite, wenn kein direkter API-Download verfügbar ist, und versucht nicht absichtlich Premium-Berechtigungen zu umgehen.
+Die Projektänderungen v0.112/v0.113 entfernen folgende ältere Funktionen:
 
-### 1.1 Registrierung öffentlicher API-Anwendungen
+- GUI-Eingabe eines Nexus-API-Keys.
+- Auslesen von `MVTB_NEXUS_API_KEY` aus der Umgebungsvariable.
+- API-Key-basierte REST-Abfragen der Skyrim-Files-Liste und verwandter optionaler Metadaten.
+- Automatische Aufrufe der Nexus-Files-Seite und des Endpunkts `Core/Libs/Common/Widgets/ModFilesTab`, einschließlich HTML-/JSON-Auswertung für File-IDs.
+- Automatische HTTP-HEAD-Erreichbarkeitsprüfung der Nexus-Files-Seite.
 
-Die Nexus API Acceptable Use Policy sagt, persönliche API-Keys seien zum Experimentieren gedacht und würden für Entwicklungs-/Test- oder private Anwendungen toleriert. Sobald eine Anwendung öffentlich und für einen größeren Nutzerkreis vorgesehen ist, soll der Entwickler Nexus kontaktieren und die Anwendung registrieren lassen. Persönliche Keys sind kein unterstützter Ersatz für einen registrierten Application-Key einer öffentlichen Anwendung. Registrierte Anwendungen können Nexus SSO verwenden.
+Version 0.113 ergänzt einen integrierten **SSEVSS-Offline-Katalog** mit 18 ausgewählten Ausgangs-/Zielversions-Paaren (12 Steam und 6 GOG). Gespeichert werden nur die für den Skyrim-Special-Edition-Version-Manager nötigen Informationen, einschließlich Nexus-Mod-/File-Identität und Patch-Metadaten. Benutzereigene File-ID-Zuordnungen haben weiterhin Vorrang vor den integrierten Einträgen.
 
-Das Toolkit befindet sich in einem öffentlichen GitHub-Repository und ist für allgemeine Nutzer gedacht. Aus dem Quellcode/Repository geht nicht hervor, dass Nexus die Anwendung bereits registriert oder genehmigt hat.
+Der Katalog ist eine kuratierte lokale Auswahl und keine vollständige Kopie der 65 SSEVSS-Dateieinträge. Das Toolkit verwendet die Einträge lokal und ruft die Nexus-Files-Seite nicht regelmäßig ab oder liest sie automatisch aus. Bei bekannten Katalogeinträgen wird die passende Dateiseite im Browser geöffnet; der Nutzer führt den manuellen Download selbst aus. Nicht im Katalog enthaltene Einträge verwenden weiterhin einen normalen Browser-/Manuellauswahl-Weg.
 
-**Vor einer allgemeinen öffentlichen Verteilung der Nexus-fähigen Version erforderlich:** support@nexusmods.com kontaktieren, Test-Build und Quellcode einreichen, Registrierung abschließen und den zugelassenen Authentifizierungsweg verwenden (möglichst SSO). Bis dahin persönliche API-Keys nur für private Tests/Eigennutzung verwenden oder die API-Funktionen in einem breit verteilten Build deaktivieren.
+**Wichtige Prüfungsgrenze:** Das vollständige v0.113-Quellcodearchiv wurde diesem GitHub-Repository noch nicht hinzugefügt. Die Aussagen zu entfernten und hinzugefügten Funktionen beruhen auf den dokumentierten Projektänderungen v0.112/v0.113 und müssen vor einer formellen Veröffentlichung anhand des Quellcodearchivs verifiziert werden.
+
+### 1.2 Verbleibende API- und Fragen zur öffentlichen Anwendung
+
+Die Anwendung verwendet laut aktuellem Projektstand weiterhin keyless Nexus GraphQL v2 für ausgewählte Profil-/Collection-Metadaten. In der vorherigen Prüfung fand sich im Repository kein Nachweis einer Registrierung oder Genehmigung durch Nexus. Dass die API-Key-GUI und die API-Key-Umgebungsvariable entfernt wurden, belegt für sich allein nicht, dass die GraphQL-Nutzung genehmigt oder von Nexus-Richtlinien ausgenommen ist.
+
+Vor einer breiten öffentlichen Verteilung müssen die aktuelle API-Dokumentation und Acceptable Use Policy geprüft und bei Unklarheiten Nexus Support zu Registrierung oder erforderlichen Genehmigungen kontaktiert werden. Die Integration darf nur dann als offiziell genehmigt bezeichnet werden, wenn Nexus diesen Status bestätigt hat.
 
 Richtlinie: https://help.nexusmods.com/article/114-api-acceptable-use-policy
 
-### 1.2 Automatisiertes Scraping der Nexus-Files-Seite
+### 1.3 Nutzerdaten und manuelle Downloads
 
-Die Funktion list_public_nexus_mod_files() in src/mo2_vortex_bridge/skyrim_patch_sources.py ruft automatisiert die SSEVSS-Files-Seite und als Fallback das Nexus-Widget Core/Libs/Common/Widgets/ModFilesTab ab. Anschließend analysiert sie HTML oder JSON und extrahiert Dateinamen und File-IDs. Die GUI ruft diese Funktion in src/mo2_vortex_bridge/skyrim_version_gui.py tatsächlich auf.
-
-Das ist automatisierter Abruf und Parsing der Nexus-Website, keine normale API-Abfrage. Zusätzlich ruft der Verbindungstest ohne API-Key test_https_source() auf und sendet dadurch eine automatisierte HTTP-HEAD-Anfrage an dieselbe Nexus-Seite. Diese Abfrage analysiert die Antwort nicht, ist aber ein weiterer automatisierter Website-Zugriff und sollte bei einer möglichen Genehmigungsanfrage mit angegeben werden. Abschnitt 11 der Nexus-Nutzungsbedingungen untersagt Text-/Datamining und Web-Scraping im Zusammenhang mit der Website und zugehörigen Diensten. Das umfasst ausdrücklich automatisierte Programme/Werkzeuge, die Website-Daten abrufen oder kopieren. Für eine Ausnahme soll Nexus Support kontaktiert werden.
-
-Die Funktion liest nur die Dateiliste einer bestimmten Mod und lädt darüber keine Mod-Payload herunter. Das begrenzte Ausmaß ändert aber nichts am automatisierten Scraping nach dem normalen Wortlaut von Abschnitt 11.
-
-**Ergebnis: konkreter Richtlinienkonflikt, solange keine schriftliche Erlaubnis/Ausnahme vorliegt.** Die Nexus-Integration darf nicht als vollständig freigegeben beworben werden, solange dieser Weg ohne Genehmigung aktiv ist.
-
-Empfohlene Korrektur:
-- Einen offiziell dokumentierten und erlaubten API-Endpunkt nutzen, sofern Registrierung und Nutzungsgrenzen dies zulassen.
-- Falls kein erlaubter API-Endpunkt verfügbar ist, die Files-Seite im normalen Browser öffnen und den Nutzer die File-ID manuell auswählen/eingeben lassen. Keine automatisierten Anfragen an Seite oder Widget senden.
-- Manuellen Download als Standard behalten. Keine Browser-Automatisierung, Cloudflare-Umgehung, Premium-Umgehung oder versteckte CDN-URL-Ermittlung einbauen.
-- Funktion und GUI-Aufruf entfernen/deaktivieren, bis ein genehmigter Ersatz bereitsteht.
-
-Richtlinie: https://help.nexusmods.com/article/18-terms-of-service (Abschnitt 11).
-
-### 1.3 Weitere Nexus-Punkte
-
-- Für ausgewählte Skyrim-Dateimetadaten/Downloadlinks wird API v1 verwendet. Die AUP verbietet v1 nicht ausdrücklich; Endpunkte sollten mit der aktuellen offiziellen API-Dokumentation abgeglichen und bei vorhandenem Ersatz migriert werden.
-- Abfragen nutzerinitiiert, begrenzt und rate-limit-bewusst halten; keine Katalogspiegelung.
-- Application-Name und Application-Version korrekt halten.
-- API-Keys niemals in Logs, Pakete, Backups oder Telemetrie schreiben.
+- Manuelle Downloads bleiben nutzerinitiiert und erfolgen im normalen Browser.
+- Keine Browser-Sitzungen automatisieren, Cloudflare umgehen, Premium-Beschränkungen aushebeln oder versteckte CDN-URLs ermitteln.
+- Automatisches Auslesen der Files-Seite/des Widgets nicht ohne schriftliche Erlaubnis von Nexus erneut einführen.
+- Zukünftige API-Abfragen müssen begrenzt und rate-limit-bewusst sein und gegebenenfalls die Anforderungen an registrierte Anwendungen beachten.
 - Mod-Payloads nur teilen, wenn die jeweiligen Autorenrechte dies erlauben. Abschnitt 22 der Nexus-Nutzungsbedingungen verlangt die erforderlichen Rechte/Genehmigungen für hochgeladene Inhalte.
+
+Richtlinie: https://help.nexusmods.com/article/18-terms-of-service
+
+## 2. Vortex-Integration
 
 ## 2. Vortex-Integration
 
@@ -85,8 +83,8 @@ Keine Drittanbieter-Moddateien oder Downloadarchive in öffentliche GitHub-Relea
 
 Vor der Bewerbung der Nexus-Integration als öffentlich richtlinienkonform:
 - [ ] Registrierung der Anwendung bei Nexus Mods oder schriftliche Bestätigung von Nexus Support einholen.
-- [ ] Öffentliche Verwendung persönlicher Keys durch den genehmigten Authentifizierungsweg der registrierten Anwendung ersetzen.
-- [ ] Nexus-Website-/Widget-Scraper entfernen oder eine schriftliche Ausnahme erhalten.
+- [ ] Prüfen, ob die verbleibende keyless GraphQL-v2-Nutzung eine Anwendungsregistrierung oder weitere Genehmigung erfordert.
+- [ ] Anhand des vollständigen v0.113-Quellcodearchivs bestätigen, dass Files-Seiten-/Widget-Scraper, Erreichbarkeitsabfrage und API-Key-Funktionen entfernt sind.
 - [ ] API-Versionen und Endpunkte mit der aktuellen offiziellen Dokumentation abgleichen.
 - [ ] Anfragen begrenzen, nutzerinitiiert und rate-limit-bewusst halten.
 - [ ] API-Keys lokal halten und aus Logs, Backups und Exporten ausschließen.
@@ -102,7 +100,7 @@ Für Vortex:
 
 Für die lokale MO2-/Vortex-Funktion wurde anhand der geprüften öffentlichen Vortex-Materialien kein offensichtlicher direkter Richtlinienverstoß gefunden. Der direkte Datenbankpfad für ältere Vortex-Versionen bleibt nicht offiziell und versionsabhängig.
 
-Die Nexus-Integration ist **noch nicht für uneingeschränkte öffentliche Nutzung freigegeben**. Die Hauptgründe sind die Registrierungspflicht für öffentliche API-Anwendungen und ein aktiver automatisierter Website-Scraper, der dem klaren Wortlaut von Abschnitt 11 widerspricht, solange keine Ausnahme vorliegt.
+Die Nexus-Integration ist **noch nicht für uneingeschränkte öffentliche Nutzung freigegeben**. Der zuvor dokumentierte Website-Scraping-Weg wurde laut Änderungsstand v0.112/v0.113 entfernt, muss aber anhand des vollständigen Quellcodearchivs verifiziert werden. Keyless GraphQL-v2-Zugriffe bestehen weiterhin; Registrierung und Genehmigung für eine öffentliche Anwendung sind noch nicht bestätigt.
 
 ## Offizielle Quellen
 

@@ -1,18 +1,26 @@
 # Mod Manager Toolkit
 
-**Version 0.111** · Windows 10/11 · Python 3.10+ (Python 3.12 recommended)
+**Version 0.113** · Windows 10/11 · Python 3.10+ (Python 3.12 recommended)
 
 Mod Manager Toolkit is an independent open-source Windows companion for **Mod Organizer 2 (MO2)** and **Vortex**. It moves selected profile data and mod-manager metadata between the two managers, exports/imports Collection packages, backs up/restores manager state, provides cleanup tools, and manages supported **Skyrim Special Edition** game versions.
 
 It does not replace MO2 or Vortex, install itself as a Vortex extension, or act as a general-purpose Nexus Mods downloader.
 
-## Downloads
+## Downloads and release status
 
-- **Portable Windows build:** [Latest Windows release](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod-Manager-Toolkit-v0.111-Windows-x64.zip)
-- **Complete source package:** [Latest source release](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod-Manager-Toolkit-v0.111-source.zip)
-- **All releases:** [GitHub Releases](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases)
+- **Repository:** [Mod Manager Toolkit on GitHub](https://github.com/Mr-X88/Mod-Manager-Toolkit)
+- **Releases:** [GitHub Releases](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases)
 
-The Windows build is a portable ZIP, not an installer. Extract the complete folder and start Mod Manager Toolkit.exe with its supporting files in place. Release download links become active after the first Windows release has been built and published.
+The latest documented application version is **0.113**. At the moment, this repository does not yet contain the complete v0.113 source archive in `source/`, and no GitHub Release assets have been published. Therefore, a ready-to-download Windows EXE or source ZIP is **not currently available from GitHub**.
+
+The Windows release workflow is prepared for `source/Mod_Manager_Toolkit_v0.113_source.zip`. After that verified archive is committed, GitHub Actions will run the test suite, build the portable Windows package, and publish the source and Windows ZIP as release assets. No release download is advertised before those steps succeed.
+
+## Latest changes in v0.113
+
+- Added the curated offline SSEVSS patch catalog (18 selected mappings: 12 Steam and 6 GOG).
+- Existing user File-ID mappings are retained and take precedence over built-in entries.
+- The Nexus Files-page scraper and automatic reachability request were removed in the preceding update; v0.113 uses the bundled local catalog instead.
+- The GUI API-key workflow and API-key environment-variable lookup were removed. Keyless GraphQL v2 metadata access remains separately documented below.
 
 ## Main features
 
@@ -123,19 +131,30 @@ These are explicit game-identity mappings, **not a promise that every Toolkit fe
 
 ## Nexus Mods integration and policy status
 
-Nexus integration is optional and user-initiated. The source uses Nexus API metadata endpoints for selected profile/Collection dependency information and Skyrim patch metadata/download links. API requests include Application-Name and Application-Version headers. A GUI-entered API key is held in process memory; optional dependency lookups can also read MVTB_NEXUS_API_KEY from the user's environment. The key is not written to Toolkit settings, bundles or logs.
+The v0.112/v0.113 changes remove the automated Nexus Files-page/widget parser, the automatic Nexus Files-page reachability probe, the GUI API-key entry, the `MVTB_NEXUS_API_KEY` environment-variable path, and the API-key-based REST lookup workflow described in older documentation.
 
-**Public-release compliance still needs attention:** Nexus Mods' API Acceptable Use Policy says a public-facing application intended for a wider audience must be registered; personal API keys are tolerated for testing or personal-use applications, not as a substitute for a registered public application. The current source also contains an active automated HTML/website parser for a Nexus Files page and widget in the Skyrim version workflow. Nexus Terms section 11 prohibits automated web scraping. Do not treat Nexus integration as approved until the application is registered and the scraping path has been replaced by an approved API/manual flow or explicitly permitted by Nexus Mods. See [the detailed policy review](docs/POLICY_COMPLIANCE.md).
+Version 0.113 includes a small **offline SSEVSS patch catalog** containing only selected mappings required by the Skyrim Special Edition Version Manager:
 
-The Toolkit does not host a mod catalogue, bulk-copy Nexus data to its own server, or bypass Nexus download entitlements. Users remain responsible for mod-author licenses and permissions when exporting or sharing installed mod-file payloads. Do not publish a .mods.zip or backup payload containing third-party mods unless redistribution is permitted by the relevant rights holders.
+- 18 selected source-to-target patch mappings: 12 Steam and 6 GOG.
+- Each mapping stores the relevant mod/file identity and patch metadata needed to open the corresponding Nexus file page.
+- Existing user-defined File-ID mappings take precedence over the built-in catalog.
+- The Toolkit uses the local catalog without repeatedly querying or scraping the Nexus Files page. The user completes the manual download in the browser.
+
+This is a curated subset, not a copy of the complete SSEVSS file list. The Toolkit does not automatically download files from the Nexus Files page or bypass download entitlements.
+
+**Remaining integration caveat:** the current application still uses keyless Nexus GraphQL v2 for selected profile/Collection metadata. The repository does not establish that Nexus Mods has registered or approved the public application. Do not describe the Nexus integration as officially approved; recheck the current [Nexus API Acceptable Use Policy](https://help.nexusmods.com/article/114-api-acceptable-use-policy) and [Terms of Service](https://help.nexusmods.com/article/18-terms-of-service) before public distribution.
+
+Users remain responsible for mod-author licenses and permissions when exporting or sharing installed mod-file payloads. Do not publish a `.mods.zip` or backup payload containing third-party mods unless redistribution is permitted by the relevant rights holders.
 
 ## Build from source
+
+**Current repository limitation:** the GitHub repository currently contains project documentation and the release workflow, but not the complete application source tree. Cloning this repository alone is therefore not sufficient to run or build the application.
+
+Once the verified `Mod_Manager_Toolkit_v0.113_source.zip` is available under `source/` or downloaded from a published release, extract the complete source package and open PowerShell in its project root.
 
 Requirements: Windows 10/11, Git and Python 3.12 (64-bit recommended).
 
 ```powershell
-git clone https://github.com/Mr-X88/Mod-Manager-Toolkit.git
-Set-Location Mod-Manager-Toolkit
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -156,7 +175,7 @@ Run the tests:
 python -m unittest discover -s tests -v
 ```
 
-See BUILDING.md for build details and the Windows release workflow.
+See [BUILDING.md](BUILDING.md) for details. The GitHub Actions release workflow is configured for v0.113 and starts after the matching source archive is added.
 
 ## License, attribution and modified versions
 

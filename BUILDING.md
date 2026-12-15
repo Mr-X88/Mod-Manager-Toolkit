@@ -31,7 +31,7 @@ The build script checks the installed Python versions using **py.exe -0p**. It p
 The following is intentionally **one physical line**. Copy the complete line and paste it at the PowerShell prompt. It works regardless of the current directory, including **C:\Windows\System32**.
 
 ~~~powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; $p=Join-Path $env:TEMP 'MMT-Build.ps1'; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/build_latest.ps1' -OutFile $p; & $p
+$ErrorActionPreference='Stop'; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'MMT-Build.ps1'; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force}; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/build_latest.ps1' -OutFile $p -ErrorAction Stop; if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Build helper download failed.'}; & $p
 ~~~
 
 The command does the following:

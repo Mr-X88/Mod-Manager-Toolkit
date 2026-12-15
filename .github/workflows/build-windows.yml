@@ -54,7 +54,7 @@ jobs:
             throw "The source package selection tests failed."
           }
 
-      - name: Verify pinned GitHub source archive download
+      - name: Verify GitHub main source snapshot download
         run: |
           python .\tests\verify_github_source_archive.py
           if ($LASTEXITCODE -ne 0) {

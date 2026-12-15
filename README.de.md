@@ -144,11 +144,9 @@ Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbie
 
 ## Selbst bauen
 
-Der vollständige Anwendungscode von v0.120 liegt direkt in diesem Repository. Über **Code > Download ZIP** oder durch Klonen erhältst du alle Dateien zum eigenen Bauen. Die vollständige Anleitung steht in [BUILDING.md](BUILDING.md).
+Nutze den Einfüge-Start in [BUILDING.md](BUILDING.md), um immer den **aktuellsten Quellcode des GitHub-main-Branches** selbst zu bauen. Der komplette PowerShell-Block funktioniert aus jedem Ordner – auch aus C:\\Windows\\System32 – und benötigt keine Git-Installation oder manuelle Projekt-Entpackung.
 
-Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer und Python 3.12 oder 3.13 (64 Bit).
-
-Führe im entpackten Projektordner `build_windows.ps1` aus. Das Skript wählt automatisch Python 3.12, falls vorhanden, ansonsten Python 3.13, erstellt eine isolierte Build-Umgebung, installiert alle Abhängigkeiten und erzeugt das portable Windows-ZIP im Ordner `dist\`. Eine vorher erstellte virtuelle Umgebung ist nicht erforderlich.
+Das Skript lädt vorübergehend den aktuellen Quellstand von GitHub, baut daraus lokal die Anwendung und speichert den fertigen Programmordner sowie die ZIP-Datei im Windows-Downloadordner. Es lädt **nicht** das Release-Archiv Mod_Manager_Toolkit_v0.120.zip und auch kein fertiges Programm herunter. Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer, Python 3.12 oder 3.13 (64 Bit) inklusive Python Launcher sowie Internetzugang.
 
 ## Lizenz und modifizierte Versionen
 

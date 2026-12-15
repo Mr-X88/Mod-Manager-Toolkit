@@ -9,6 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION_STATE = runpy.run_path(str(ROOT / "src" / "mo2_vortex_bridge" / "version.py"))
+EXPECTED_APP_VERSION = VERSION_STATE["APP_VERSION"]
 TOOLS = runpy.run_path(
     str(ROOT / "tools" / "build_release_packages.py"),
     run_name="mmt_release_package_tests",
@@ -21,7 +23,7 @@ class ReleaseSourcePackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             archive, checksum, version = build_source_release_asset(ROOT, Path(output))
             self.assertEqual(archive.name, "Mod_Manager_Toolkit_source.zip")
-            self.assertEqual(version, "0.120")
+            self.assertEqual(version, EXPECTED_APP_VERSION)
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{digest}  {archive.name}\n")
             with zipfile.ZipFile(archive) as package:
@@ -40,7 +42,7 @@ class ReleaseSourcePackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             with patch("subprocess.run", side_effect=subprocess.CalledProcessError(128, ["git"])):
                 archive, checksum, version = build_source_release_asset(ROOT, Path(output))
-            self.assertEqual(version, "0.120")
+            self.assertEqual(version, EXPECTED_APP_VERSION)
             self.assertTrue(archive.is_file())
             self.assertTrue(checksum.is_file())
             with zipfile.ZipFile(archive) as package:

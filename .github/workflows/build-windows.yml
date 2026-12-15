@@ -31,15 +31,15 @@ jobs:
           python-version: "3.13"
           architecture: "x64"
 
-      - name: Verify Python Launcher
+      - name: Verify Python installation
         run: |
-          $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
-          if (-not $launcher) {
-            throw "Python Launcher (py.exe) is missing on the Windows runner."
+          $python = Get-Command python.exe -ErrorAction SilentlyContinue
+          if (-not $python) {
+            throw "Python 3.13 was not added to PATH by setup-python."
           }
-          & $launcher.Source -3.13 -c "import struct,sys; print(sys.version); print(struct.calcsize('P') * 8)"
+          & $python.Source -c "import struct,sys; print(sys.version); print(struct.calcsize('P') * 8)"
           if ($LASTEXITCODE -ne 0) {
-            throw "Python 3.13 could not be started through py.exe."
+            throw "Python could not be started directly through python.exe."
           }
 
       - name: Check PowerShell script syntax

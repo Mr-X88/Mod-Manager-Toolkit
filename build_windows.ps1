@@ -32,8 +32,6 @@ if ($PythonVersion -eq "Auto") {
 
 $BuildVenv = Join-Path $ProjectRoot ".build-venv"
 $BuildPython = Join-Path $BuildVenv "Scripts\python.exe"
-$DistRoot = Join-Path $ProjectRoot "dist"
-$AppDist = Join-Path $DistRoot "Mod Manager Toolkit"
 $VersionFile = Join-Path $ProjectRoot "src\mo2_vortex_bridge\version.py"
 
 if (-not (Test-Path -LiteralPath $VersionFile -PathType Leaf)) {
@@ -45,6 +43,39 @@ if (-not $VersionMatch) {
     throw "Could not read APP_VERSION from $VersionFile"
 }
 $AppVersion = $VersionMatch.Matches[0].Groups[1].Value
+
+# Resolve the actual Windows Downloads known folder, including redirected locations.
+$DownloadsRoot = $null
+$DownloadsRegistryPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+$DownloadsGuidName = "{374DE290-123F-4565-9164-39C4925E467B}"
+
+try {
+    $DownloadsValue = (Get-ItemProperty -LiteralPath $DownloadsRegistryPath -Name $DownloadsGuidName -ErrorAction Stop).$DownloadsGuidName
+    if ($DownloadsValue) {
+        $DownloadsRoot = [Environment]::ExpandEnvironmentVariables([string]$DownloadsValue)
+    }
+}
+catch {
+    # Use the standard Downloads location if Windows does not expose the known-folder registry value.
+}
+
+if ([string]::IsNullOrWhiteSpace($DownloadsRoot)) {
+    $UserProfile = [Environment]::GetFolderPath("UserProfile")
+    if ([string]::IsNullOrWhiteSpace($UserProfile)) {
+        $UserProfile = $env:USERPROFILE
+    }
+    $DownloadsRoot = Join-Path $UserProfile "Downloads"
+}
+
+if (-not (Test-Path -LiteralPath $DownloadsRoot -PathType Container)) {
+    New-Item -ItemType Directory -Path $DownloadsRoot -Force | Out-Null
+}
+
+$BuildFolderName = "Mod-Manager-Toolkit-v$AppVersion-Windows-x64"
+$BuildOutputFolder = Join-Path $DownloadsRoot $BuildFolderName
+$AppDist = Join-Path $BuildOutputFolder "Mod Manager Toolkit"
+$ArchivePath = Join-Path $DownloadsRoot "$BuildFolderName.zip"
+$BuildTempRoot = Join-Path $ProjectRoot ".build-temp"
 
 $CreateVenv = $true
 if (Test-Path -LiteralPath $BuildPython -PathType Leaf) {
@@ -75,6 +106,7 @@ if ($PythonInfo -ne "$PythonVersion;64") {
 }
 
 Write-Host "Building Mod Manager Toolkit v$AppVersion with Python $PythonInfo" -ForegroundColor Green
+Write-Host "Build destination: $DownloadsRoot" -ForegroundColor Cyan
 
 & $BuildPython -m pip install --upgrade pip setuptools wheel
 if ($LASTEXITCODE -ne 0) { throw "Could not update Python build tooling." }
@@ -85,11 +117,20 @@ if ($LASTEXITCODE -ne 0) { throw "Could not install Mod Manager Toolkit and its 
 & $BuildPython -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw "Could not install PyInstaller." }
 
-if (Test-Path -LiteralPath $DistRoot) {
-    Remove-Item -LiteralPath $DistRoot -Recurse -Force
+# Remove only the previous output for this exact application version.
+if (Test-Path -LiteralPath $BuildOutputFolder) {
+    Remove-Item -LiteralPath $BuildOutputFolder -Recurse -Force
 }
+if (Test-Path -LiteralPath $ArchivePath) {
+    Remove-Item -LiteralPath $ArchivePath -Force
+}
+if (Test-Path -LiteralPath $BuildTempRoot) {
+    Remove-Item -LiteralPath $BuildTempRoot -Recurse -Force
+}
+New-Item -ItemType Directory -Path $BuildOutputFolder -Force | Out-Null
+New-Item -ItemType Directory -Path $BuildTempRoot -Force | Out-Null
 
-& $BuildPython -m PyInstaller --noconfirm --clean --windowed --onedir --name "Mod Manager Toolkit" --paths "src" --collect-all "mo2_vortex_bridge" --collect-all "yaml" --collect-all "plyvel_next" --add-data "languages;languages" --add-data "cleanup_rules;cleanup_rules" --add-data "docs;docs" "Mod_Manager_Toolkit.pyw"
+& $BuildPython -m PyInstaller --noconfirm --clean --windowed --onedir --name "Mod Manager Toolkit" --distpath $BuildOutputFolder --workpath $BuildTempRoot --specpath $BuildTempRoot --paths "src" --collect-all "mo2_vortex_bridge" --collect-all "yaml" --collect-all "plyvel_next" --add-data "languages;languages" --add-data "cleanup_rules;cleanup_rules" --add-data "docs;docs" "Mod_Manager_Toolkit.pyw"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
 if (-not (Test-Path -LiteralPath $AppDist -PathType Container)) {
@@ -111,13 +152,26 @@ foreach ($File in @(
     }
 }
 
-$ArchivePath = Join-Path $DistRoot "Mod-Manager-Toolkit-v$AppVersion-Windows-x64.zip"
 Compress-Archive -Path (Join-Path $AppDist "*") -DestinationPath $ArchivePath -CompressionLevel Optimal -Force
 if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
     throw "The portable release archive was not created: $ArchivePath"
 }
 
+# The temporary PyInstaller work files are not part of the finished build.
+if (Test-Path -LiteralPath $BuildTempRoot) {
+    Remove-Item -LiteralPath $BuildTempRoot -Recurse -Force
+}
+
 Write-Host ""
-Write-Host "Portable build created successfully:" -ForegroundColor Green
+Write-Host "Portable build created successfully!" -ForegroundColor Green
+Write-Host ""
+Write-Host "Build folder:" -ForegroundColor Cyan
+Write-Host $BuildOutputFolder -ForegroundColor Green
+Write-Host ""
+Write-Host "ZIP archive:" -ForegroundColor Cyan
 Write-Host $ArchivePath -ForegroundColor Green
+Write-Host ""
+Write-Host "Both build outputs are saved in your Windows Downloads folder:" -ForegroundColor Green
+Write-Host $DownloadsRoot -ForegroundColor Green
+Write-Host ""
 Write-Host "Test this build on a clean Windows machine before publishing it." -ForegroundColor Yellow

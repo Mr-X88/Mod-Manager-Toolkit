@@ -86,7 +86,22 @@ class QueueLogHandler(logging.Handler):
 
 
 def _project_root() -> Path:
+    """Return the writable application/project directory beside the executable."""
     return Path(__file__).resolve().parents[2]
+
+
+def _language_directory() -> Path:
+    """Locate translation catalogs in source runs and PyInstaller onedir builds.
+
+    PyInstaller 6 stores bundled data files under sys._MEIPASS, which is the
+    application's _internal directory in onedir mode. The executable's parent
+    directory is a different location and is retained for writable user data.
+    """
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled_languages = Path(sys._MEIPASS) / "languages"
+        if bundled_languages.is_dir():
+            return bundled_languages
+    return _project_root() / "languages"
 
 
 def format_source_profile_counts(profile: dict[str, Any], translate: Any) -> str:
@@ -224,7 +239,7 @@ class VortexTransferApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.project_root = _project_root()
-        self.language_dir = self.project_root / "languages"
+        self.language_dir = _language_directory()
         self.languages = _load_language_files(self.language_dir)
         self.language_code = "en"
         configure_localization(self.languages, self.language_code)
@@ -3712,7 +3727,7 @@ class VortexTransferApp(tk.Tk):
 
 
 def main() -> int:
-    configure_localization(_load_language_files(_project_root() / "languages"), "en")
+    configure_localization(_load_language_files(_language_directory()), "en")
     # Always re-check the dependency in this exact process. The status flag is
     # deliberately not trusted: it may have been inherited from a stale shell
     # environment or set by a launcher running a different Python executable.

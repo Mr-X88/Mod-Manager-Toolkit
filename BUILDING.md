@@ -123,9 +123,9 @@ The repository workflow is stored at [**.github/workflows/build-windows.yml**](.
 
 The workflow does **not** create or overwrite a GitHub Release. To get the artifact, open the repository's **Actions** tab, open a successful **Windows build** run, and download its artifact. Artifacts are temporary CI outputs and expire according to the retention setting in the workflow; they are not permanent release assets.
 
-The workflow separates the platform-neutral unit-test job from the Windows packaging job. Unit tests run on **ubuntu-latest** because the current test suite contains POSIX-path assumptions that fail when executed on Windows. The actual PyInstaller packaging, PowerShell 5.1 syntax parse, EXE verification, ZIP-content verification, and artifact upload run on **windows-latest**.
+The Windows workflow intentionally focuses on validating the PowerShell scripts and producing the portable application. It runs on **windows-latest**, verifies Python 3.13 x64, parses every repository PowerShell script, runs the same **build_windows.ps1** used by local users, checks that the EXE exists, verifies that the ZIP contains the EXE, and uploads the ZIP as a temporary GitHub Actions artifact.
 
-The workflow requests only **contents: read** and uses version-pinned GitHub-maintained actions. GitHub recommends **actions/setup-python** for selecting a consistent Python version on hosted runners and supports Windows-hosted runners for Windows jobs. See the references below.
+The Python unit-test suite is not part of this packaging workflow. The existing suite contains platform-specific path assumptions that caused failures when run on the Windows-hosted runner; it should be addressed and tested in a separate cross-platform test workflow. The build workflow requests only **contents: read** and uses version-pinned GitHub-maintained actions. See the references below.
 
 ## 8. PowerShell script authoring and copy/paste rules
 

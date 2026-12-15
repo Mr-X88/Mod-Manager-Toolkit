@@ -1,8 +1,8 @@
 """Windows GUI entry point and standalone source/build bootstraps.
 
 Normal use starts the Mod Manager Toolkit GUI. --package-source creates a
-source-only ZIP from one pinned GitHub main commit. --build-bootstrap starts
-the portable Windows application build.
+source-only ZIP from one GitHub main-branch archive snapshot. --build-bootstrap
+starts the portable Windows application build.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
@@ -479,75 +479,8 @@ def _source_package_relative_path(archive_member: str, archive_root: str) -> str
     return None
 
 
-def _extract_github_commit_sha(payload: object) -> str | None:
-    """Extract a SHA-1 or SHA-256 commit ID from supported GitHub REST responses."""
-    import re
-
-    if not isinstance(payload, dict):
-        return None
-    candidates = (
-        payload.get("sha"),
-        (payload.get("object") or {}).get("sha") if isinstance(payload.get("object"), dict) else None,
-        (payload.get("commit") or {}).get("sha") if isinstance(payload.get("commit"), dict) else None,
-    )
-    for candidate in candidates:
-        if isinstance(candidate, str) and re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", candidate):
-            return candidate.lower()
-    return None
-
-
-def _resolve_github_main_commit(repository: str) -> str:
-    """Resolve main through GitHub's ref, commit and branch endpoints."""
-    import json
-    import urllib.error
-    import urllib.request
-
-    endpoints = (
-        ("git ref", f"https://api.github.com/repos/{repository}/git/ref/heads/main"),
-        ("commit", f"https://api.github.com/repos/{repository}/commits/main"),
-        ("branch", f"https://api.github.com/repos/{repository}/branches/main"),
-    )
-    failures = []
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Mod-Manager-Toolkit-source-package",
-    }
-    for endpoint_name, url in endpoints:
-        request = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                payload = json.load(response)
-            sha = _extract_github_commit_sha(payload)
-            if sha:
-                return sha
-            if isinstance(payload, dict):
-                api_message = payload.get("message")
-                keys = ", ".join(sorted(str(key) for key in payload.keys())[:12])
-                failures.append(
-                    f"{endpoint_name} endpoint returned no commit SHA"
-                    + (f" (GitHub: {api_message})" if api_message else "")
-                    + (f" (response fields: {keys})" if keys else "")
-                )
-            else:
-                failures.append(f"{endpoint_name} endpoint returned an unexpected response type")
-        except urllib.error.HTTPError as exc:
-            try:
-                detail = exc.read(1200).decode("utf-8", errors="replace")
-            except Exception:
-                detail = str(exc)
-            failures.append(f"{endpoint_name} endpoint returned HTTP {exc.code}: {detail[:500]}")
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            failures.append(f"{endpoint_name} endpoint failed: {exc}")
-
-    raise RuntimeError(
-        "GitHub could not provide the main-branch commit SHA. "
-        + " | ".join(failures)
-    )
-
-
 def _run_source_package_bootstrap() -> int:
-    """Create a source-only ZIP from one immutable snapshot of GitHub main."""
+    """Create a source-only ZIP from one downloaded snapshot of GitHub main."""
     import hashlib
     import os
     import re
@@ -561,23 +494,30 @@ def _run_source_package_bootstrap() -> int:
 
     repository = "Mr-X88/Mod-Manager-Toolkit"
     try:
-        commit = _resolve_github_main_commit(repository)
-
+        # Download one codeload snapshot directly. This avoids GitHub's
+        # unauthenticated REST API rate limit and keeps all source files from
+        # the same archive revision.
+        source_archive_hasher = hashlib.sha256()
         with tempfile.TemporaryDirectory(prefix="mmt-source-package-") as temp:
             archive_path = Path(temp) / "source.zip"
             request = urllib.request.Request(
-                f"https://codeload.github.com/{repository}/zip/{commit}",
+                f"https://codeload.github.com/{repository}/zip/refs/heads/main",
                 headers={"User-Agent": "Mod-Manager-Toolkit-source-package"},
             )
             with urllib.request.urlopen(request, timeout=120) as response:
+                content_length = response.headers.get("Content-Length")
+                if content_length and int(content_length) > 100 * 1024 * 1024:
+                    raise RuntimeError("Repository archive exceeds the 100 MB safety limit.")
                 with archive_path.open("wb") as target:
                     while True:
                         chunk = response.read(1024 * 1024)
                         if not chunk:
                             break
                         target.write(chunk)
+                        source_archive_hasher.update(chunk)
                         if target.tell() > 100 * 1024 * 1024:
                             raise RuntimeError("Repository archive exceeds the 100 MB safety limit.")
+            source_archive_sha256 = source_archive_hasher.hexdigest()
 
             selected = {}
             with zipfile.ZipFile(archive_path) as source:
@@ -658,8 +598,9 @@ def _run_source_package_bootstrap() -> int:
         checksum_path.write_text(f"{digest}  {destination.name}\n", encoding="ascii")
         _show_bootstrap_message(
             "info", "Source package created",
-            f"Archive: {destination}\nFiles: {len(selected)}\nCommit: {commit}\n"
-            f"SHA256: {digest}\nChecksum: {checksum_path}\n\n"
+            f"Archive: {destination}\nFiles: {len(selected)}\nSource snapshot: main branch\n"
+            f"Downloaded source ZIP SHA256: {source_archive_sha256}\n"
+            f"Output ZIP SHA256: {digest}\nChecksum: {checksum_path}\n\n"
             "Source only: no EXE and no bundled Python runtime.",
         )
         return 0

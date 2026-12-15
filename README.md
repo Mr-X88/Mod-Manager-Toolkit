@@ -161,9 +161,9 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-Use the one-paste PowerShell quick-start in [BUILDING.md](BUILDING.md) to build the **latest source on the GitHub main branch**. You can paste it from any PowerShell working directory; no Git installation or manual repository extraction is required.
+Use the short one-paste PowerShell block in [BUILDING.md](BUILDING.md). It works from any working directory, downloads the current build helper and latest source from the GitHub `main` branch, builds the application locally, and saves the portable program folder and ZIP in your Windows Downloads folder.
 
-The script downloads a temporary source snapshot from the current main-branch commit, builds the application locally, and saves the portable application folder and ZIP file in your Windows Downloads folder. It does **not** download the v0.120 release archive or a prebuilt application. Requirements: Windows 10/11, PowerShell 5.1 or later, Python 3.12 or 3.13 (64-bit) with the Python Launcher, and internet access.
+It does **not** download the v0.120 release ZIP or a prebuilt application. Requirements: Windows 10/11, PowerShell 5.1 or later, Python 3.12 or 3.13 (64-bit) with the Python Launcher, and internet access. Git is not required.
 
 ## License, attribution and modified versions
 

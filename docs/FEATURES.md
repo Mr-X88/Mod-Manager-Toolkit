@@ -4,7 +4,7 @@
 **Platform:** Windows 10/11  
 **Project:** https://github.com/Mr-X88/Mod-Manager-Toolkit
 
-This page summarizes what Mod Manager Toolkit does and maps common feature names to the relevant documentation. It is written in English and German so users can find the project with either language.
+This page summarizes what Mod Manager Toolkit does and maps common English feature names to the relevant documentation.
 
 ## MO2 ↔ Vortex profile transfer
 
@@ -46,21 +46,10 @@ Preview manager-specific cleanup operations before applying them. Vortex staging
 
 Manage supported Skyrim Special Edition versions and compatible patch pairs. Steam and GOG patch mappings are separate and only used for matching source/target versions. The v0.113 feature baseline retained in v0.120 includes a small bundled offline SSEVSS catalog with 18 selected mappings (12 Steam and 6 GOG). This does not constitute a complete SSEVSS mirror. Skyrim Legendary Edition and Skyrim VR are not covered by this version-changing workflow.
 
-## Deutsch: Funktions- und Suchbegriffe
-
-- **MO2 zu Vortex übertragen:** ausgewählte Profildaten und Mod-Metadaten von Mod Organizer 2 nach Vortex migrieren.
-- **Vortex zu MO2 übertragen:** ausgewählte Vortex-Profildaten zurück nach Mod Organizer 2 übertragen.
-- **Mod Organizer 2 Profiltransfer:** Profile, Modzugehörigkeit, FOMOD-Auswahl, Pluginstatus und unterstützte Einstellungen übernehmen.
-- **Vortex Collections importieren/exportieren:** Collection-Daten auslesen, paketieren und in unterstützte Ziele importieren.
-- **Mod Matching:** Mods anhand von Namen, Version, Archivdateiname und verfügbaren Kennungen zuordnen.
-- **MO2/Vortex Backup und Restore:** Verwaltungsdaten sichern und wiederherstellen, optionale Mod-Dateien/Downloads separat archivieren.
-- **Skyrim SE Version ändern:** unterstützte Skyrim-Special-Edition-Versionen und passende Steam-/GOG-Patches verwalten.
-- **Modmanager bereinigen:** nicht mehr benötigte Mod-Daten nach Vorschau und Schutzregeln aufräumen.
-
 ## Version 0.120 update
 
 The missing-source-archive warning in transfer reports is now consistently labeled **Missing-import-data**. This changes reporting and localization only; archive detection and transfer logic are unchanged.
 
 ## Scope and limitations
 
-Mod Manager Toolkit is a companion utility, not a replacement for MO2 or Vortex, not a Vortex extension, and not a general-purpose Nexus Mods downloader. Feature availability depends on the selected manager, game, source data and target capabilities. The Skyrim version manager is for Skyrim Special Edition only. Read the main [English README](../README.md) or [German README](../README.de.md) for requirements, supported formats, safety notes, licensing and release status.
+Mod Manager Toolkit is a companion utility, not a replacement for MO2 or Vortex, not a Vortex extension, and not a general-purpose Nexus Mods downloader. Feature availability depends on the selected manager, game, source data and target capabilities. The Skyrim version manager is for Skyrim Special Edition only. Read the [main README](../README.md) for requirements, supported formats, safety notes, licensing and release status.

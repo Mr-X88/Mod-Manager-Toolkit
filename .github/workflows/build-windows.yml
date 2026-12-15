@@ -56,7 +56,7 @@ jobs:
 
       - name: Verify pinned GitHub source archive download
         run: |
-          python -c 'import io,runpy,urllib.request,zipfile; s=runpy.run_path("Mod_Manager_Toolkit.pyw",run_name="mmt_source_archive_ci"); commit=s["_resolve_github_main_commit"]("Mr-X88/Mod-Manager-Toolkit"); url="https://codeload.github.com/Mr-X88/Mod-Manager-Toolkit/zip/"+commit; request=urllib.request.Request(url,headers={"User-Agent":"Mod-Manager-Toolkit-source-package-CI"}); data=urllib.request.urlopen(request,timeout=120).read(); archive=zipfile.ZipFile(io.BytesIO(data)); assert archive.testzip() is None; assert any(name.endswith("/pyproject.toml") for name in archive.namelist()); print("Verified pinned source archive",commit,len(data),"bytes")'
+          python .\tests\verify_pinned_source_archive.py
           if ($LASTEXITCODE -ne 0) {
             throw "The pinned GitHub source archive download check failed."
           }

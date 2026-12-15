@@ -34,6 +34,47 @@ class LocalizationTests(unittest.TestCase):
         self.assertEqual(translate_source_text(self.source), "No Skyrim installation folder is selected.")
 
 
+    def test_pyinstaller_language_directory_uses_internal_bundle_root(self) -> None:
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import mo2_vortex_bridge.gui as gui
+
+        source_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary_root = Path(temporary)
+            bundle_root = temporary_root / "_internal"
+            app_root = temporary_root / "Mod Manager Toolkit"
+            app_root.mkdir()
+            shutil.copytree(source_root / "languages", bundle_root / "languages")
+            # An empty same-named folder beside the EXE must not shadow the
+            # catalogs that PyInstaller placed under sys._MEIPASS.
+            (app_root / "languages").mkdir()
+
+            with (
+                patch.object(gui.sys, "frozen", True, create=True),
+                patch.object(gui.sys, "_MEIPASS", str(bundle_root), create=True),
+                patch.object(gui, "_project_root", return_value=app_root),
+            ):
+                language_dir = gui._language_directory()
+                self.assertEqual(language_dir, bundle_root / "languages")
+                catalogs = gui._load_language_files(language_dir)
+
+            self.assertEqual(
+                catalogs["en"]["translations"]["tab_profile_transfer"],
+                "Profile Transfer",
+            )
+            self.assertEqual(
+                catalogs["de"]["translations"]["tab_profile_transfer"],
+                "Profilübertragung",
+            )
+            self.assertEqual(
+                catalogs["en"]["translations"]["matching_filter_name"],
+                "Name",
+            )
+
     def test_all_source_templates_have_english_and_german_catalogue_entries(self) -> None:
         import ast
         import json

@@ -1,8 +1,8 @@
 """Windows GUI entry point and standalone source/build bootstraps.
 
-Normal use starts the Mod Manager Toolkit GUI. --package-source creates a
-source-only ZIP from one GitHub main-branch archive snapshot. --build-bootstrap
-starts the portable Windows application build.
+Recommended: --package-source creates a source-only ZIP from one GitHub
+main-branch archive snapshot. Alternative: --build-bootstrap starts the
+portable Windows application build. Normal use starts the Toolkit GUI.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
@@ -243,7 +243,7 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
     columns = ("version", "architecture", "path")
     table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=6)
     table.heading("version", text="Python version")
-    table.heading("architecture", text="Architektur")
+    table.heading("architecture", text="Architecture")
     table.heading("path", text="Installation path")
     table.column("version", width=120, stretch=False)
     table.column("architecture", width=100, stretch=False)
@@ -421,7 +421,7 @@ def _run_build_bootstrap() -> int:
         "info",
         "Build started",
         "The build is running in a new PowerShell window.\n\n"
-        f"Ausgewählte Python version: {selected['version']} (64 Bit)\n"
+        f"Selected Python version: {selected['version']} (64-bit)\n"
         f"Python path: {selected['path']}\n\n"
         "At the end, PowerShell displays the application folder and ZIP archive locations.",
     )
@@ -433,15 +433,12 @@ SOURCE_PACKAGE_ROOT_FILES = frozenset({
     ".gitattributes", ".gitignore", "BUILDING.md", "CONTRIBUTING.md",
     "FORKING.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md",
     "README.md", "THIRD_PARTY_NOTICES.md", "UPSTREAM_REPOSITORY_URL.txt",
-    "build_latest.ps1", "build_windows.ps1", "pyproject.toml",
+    "build_windows.ps1", "pyproject.toml",
     "requirements-build.txt",
 })
 SOURCE_PACKAGE_PREFIXES = (
     ".github/workflows/", "cleanup_rules/", "docs/", "languages/", "src/", "tests/",
 )
-SOURCE_PACKAGE_EXCLUDED_PATHS = frozenset({
-    "README.de.md", "BUILDING_SIMPLE_DE.md", "docs/POLICY_COMPLIANCE.de.md",
-})
 SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
     "BUILDING.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md",
     "README.md", "build_windows.ps1", "pyproject.toml",
@@ -466,7 +463,7 @@ def _source_package_relative_path(archive_member: str, archive_root: str) -> str
     if any(part in ("", ".", "..") for part in parts):
         return None
     relative = "/".join(parts[1:])
-    if relative in SOURCE_PACKAGE_EXCLUDED_PATHS or relative.endswith(".de.md"):
+    if relative.endswith(".de.md"):
         return None
     if any(part in {".git", ".venv", ".build-venv", ".build-temp",
                     "__pycache__", ".pytest_cache", ".mypy_cache",

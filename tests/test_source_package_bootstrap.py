@@ -35,6 +35,11 @@ class SourcePackageSelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNone(select_path(f"{self.root}/{path}", self.root))
 
+    def test_excludes_removed_redundant_project_files(self):
+        for path in ("build_latest.ps1", "source/README.md"):
+            with self.subTest(path=path):
+                self.assertIsNone(select_path(f"{self.root}/{path}", self.root))
+
     def test_excludes_build_outputs_and_unrelated_files(self):
         for path in ("dist/Toolkit.exe", ".build-venv/Lib/python.py",
                      "src/pkg/__pycache__/module.pyc", "random.txt"):

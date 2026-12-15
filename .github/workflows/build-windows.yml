@@ -58,7 +58,7 @@ jobs:
         run: |
           python .\tests\verify_github_source_archive.py
           if ($LASTEXITCODE -ne 0) {
-            throw "The pinned GitHub source archive download check failed."
+            throw "The GitHub main-branch source snapshot download check failed."
           }
 
       - name: Check PowerShell script syntax

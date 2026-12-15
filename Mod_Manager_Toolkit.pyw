@@ -449,7 +449,7 @@ SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
     "languages/en.json", "languages/de.json",
     "cleanup_rules/gamefolder_protection.txt", "docs/FEATURES.md",
     "docs/POLICY_COMPLIANCE.md", "tests/test_localization.py",
-    "tests/test_source_package_bootstrap.py", "tests/verify_pinned_source_archive.py",
+    "tests/test_source_package_bootstrap.py", "tests/verify_github_source_archive.py",
     ".github/workflows/build-windows.yml",
 })
 

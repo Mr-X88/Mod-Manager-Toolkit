@@ -223,7 +223,7 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
 
     selected: dict[str, object] | None = None
     root = tk.Tk()
-    root.title("Mod Manager Toolkit - Python-Auswahl")
+    root.title("Mod Manager Toolkit - Python Selection")
     root.geometry("780x300")
     root.minsize(650, 260)
     root.resizable(True, True)
@@ -232,19 +232,19 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
     frame.pack(fill="both", expand=True)
     ttk.Label(
         frame,
-        text="Welche Python-Installation soll für den Build verwendet werden?",
+        text="Which Python installation should be used for the build?",
         font=("Segoe UI", 10, "bold"),
     ).pack(anchor="w", pady=(0, 8))
     ttk.Label(
         frame,
-        text="Erkannt werden Python 3.12 und 3.13 in 64 Bit. Der Python Launcher (py.exe) ist nicht erforderlich.",
+        text="Python 3.12 and 3.13 (64-bit) installations are detected. The Python Launcher (py.exe) is not required.",
     ).pack(anchor="w", pady=(0, 10))
 
     columns = ("version", "architecture", "path")
     table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=6)
-    table.heading("version", text="Python-Version")
+    table.heading("version", text="Python version")
     table.heading("architecture", text="Architektur")
-    table.heading("path", text="Installationspfad")
+    table.heading("path", text="Installation path")
     table.column("version", width=120, stretch=False)
     table.column("architecture", width=100, stretch=False)
     table.column("path", width=490, stretch=True)
@@ -260,7 +260,7 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
             "",
             "end",
             iid=item_id,
-            values=(option["version"], "64-Bit", str(option["path"])),
+            values=(option["version"], "64-bit", str(option["path"])),
         )
         entries[item_id] = option
     if options:
@@ -281,8 +281,8 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
     def cancel() -> None:
         root.destroy()
 
-    ttk.Button(buttons, text="Auswahl verwenden", command=accept).pack(side="right")
-    ttk.Button(buttons, text="Abbrechen", command=cancel).pack(side="right", padx=(0, 8))
+    ttk.Button(buttons, text="Use selected Python", command=accept).pack(side="right")
+    ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right", padx=(0, 8))
     table.bind("<Double-1>", lambda _event: accept())
     root.protocol("WM_DELETE_WINDOW", cancel)
     root.mainloop()
@@ -303,28 +303,28 @@ def _run_build_bootstrap() -> int:
     import zipfile
 
     if os.name != "nt":
-        _show_bootstrap_message("error", "Windows erforderlich", "Der Windows-Build kann nur unter Windows gestartet werden.")
+        _show_bootstrap_message("error", "Windows required", "The Windows build can only be started on Windows.")
         return 2
 
     try:
         options = _find_build_pythons()
     except Exception as exc:
-        _show_bootstrap_message("error", "Python-Erkennung fehlgeschlagen", str(exc))
+        _show_bootstrap_message("error", "Python detection failed", str(exc))
         return 2
 
     if not options:
         _show_bootstrap_message(
             "error",
-            "Keine passende Python-Installation",
-            "Python 3.12 oder 3.13 (64 Bit) wurde nicht gefunden.\n\n"
-            "Installiere eine dieser Versionen von python.org und starte den Bootstrap erneut.",
+            "No supported Python installation found",
+            "Python 3.12 or 3.13 (64-bit) was not found.\n\n"
+            "Install one of these versions from python.org and run the bootstrap again.",
         )
         return 2
 
     try:
         selected = _choose_build_python(options)
     except Exception as exc:
-        _show_bootstrap_message("error", "Python-Auswahl fehlgeschlagen", str(exc))
+        _show_bootstrap_message("error", "Python selection failed", str(exc))
         return 2
     if selected is None:
         return 1
@@ -342,7 +342,7 @@ def _run_build_bootstrap() -> int:
         with urllib.request.urlopen(request, timeout=60) as response, source_zip.open("wb") as target:
             shutil.copyfileobj(response, target)
         if not source_zip.is_file() or source_zip.stat().st_size < 1000:
-            raise RuntimeError("Das GitHub-Quellcodearchiv wurde nicht korrekt heruntergeladen.")
+            raise RuntimeError("The GitHub source archive was not downloaded correctly.")
 
         extraction_root = extract_root.resolve()
         with zipfile.ZipFile(source_zip, "r") as archive:
@@ -351,7 +351,7 @@ def _run_build_bootstrap() -> int:
                 try:
                     destination.relative_to(extraction_root)
                 except ValueError as exc:
-                    raise RuntimeError("Das Quellcodearchiv enthält einen ungültigen Dateipfad.") from exc
+                    raise RuntimeError("The source archive contains an invalid file path.") from exc
             archive.extractall(extract_root)
 
         project_root = None
@@ -360,7 +360,7 @@ def _run_build_bootstrap() -> int:
                 project_root = directory
                 break
         if project_root is None:
-            raise RuntimeError("Im heruntergeladenen Quellcode wurden pyproject.toml und build_windows.ps1 nicht gefunden.")
+            raise RuntimeError("The downloaded source does not contain pyproject.toml and build_windows.ps1.")
 
         powershell = shutil.which("powershell.exe")
         if not powershell:
@@ -369,7 +369,7 @@ def _run_build_bootstrap() -> int:
             if fallback.is_file():
                 powershell = str(fallback)
         if not powershell:
-            raise RuntimeError("Windows PowerShell wurde nicht gefunden.")
+            raise RuntimeError("Windows PowerShell was not found.")
 
         build_script = project_root / "build_windows.ps1"
         python_exe = str(selected["path"])
@@ -412,18 +412,18 @@ def _run_build_bootstrap() -> int:
     except Exception as exc:
         _show_bootstrap_message(
             "error",
-            "Build konnte nicht gestartet werden",
-            f"{exc}\n\nTemporäre Dateien für die Fehlersuche:\n{work_root}",
+            "Could not start the build",
+            f"{exc}\n\nTemporary files retained for troubleshooting:\n{work_root}",
         )
         return 2
 
     _show_bootstrap_message(
         "info",
-        "Build gestartet",
-        "Der Build läuft in einem neuen PowerShell-Fenster.\n\n"
-        f"Ausgewählte Python-Version: {selected['version']} (64 Bit)\n"
-        f"Python-Pfad: {selected['path']}\n\n"
-        "Am Ende zeigt PowerShell den Speicherort des Programmordners und der ZIP-Datei an.",
+        "Build started",
+        "The build is running in a new PowerShell window.\n\n"
+        f"Ausgewählte Python version: {selected['version']} (64 Bit)\n"
+        f"Python path: {selected['path']}\n\n"
+        "At the end, PowerShell displays the application folder and ZIP archive locations.",
     )
     return 0
 

@@ -1,8 +1,6 @@
 # Building Mod Manager Toolkit on Windows
 
-This document explains how to build the Windows application yourself from the repository source. The build creates **both distributable outputs** on your own PC: the runnable application folder (including the EXE) and a portable ZIP archive containing that application.
-
-For a beginner-friendly German quick-start, see [BUILDING_SIMPLE_DE.md](BUILDING_SIMPLE_DE.md).
+This guide documents two separate local packaging workflows. The Windows application build creates a runnable application folder (including the EXE) and a portable ZIP containing that application. The source-package workflow creates a source-only ZIP with project files, tests, documentation and resources; it does not create an EXE or bundle a Python runtime.
 
 ## 1. Build methods and outputs
 
@@ -63,7 +61,47 @@ A long multi-line script pasted into the interactive Windows PowerShell console 
 
 The command does not pipe downloaded text into Invoke-Expression. It saves the .pyw file and starts it through the Windows file association. Visual wrapping caused by a narrow console window does not insert a newline into the copied command.
 
-## 4. Build from a local source checkout
+## 4. Create a source-only ZIP package
+
+The source-package mode is separate from the PyInstaller application build. It creates a source-only ZIP. **It does not run PyInstaller, create an EXE, install project dependencies or bundle Python.**
+
+The `.pyw` bootstrap resolves the current `main` branch to one exact commit SHA, downloads that immutable snapshot, selects files through an explicit allowlist, verifies required source/resources, and creates a ZIP plus a SHA256 sidecar.
+
+The archive includes the application entry point, `src/`, `languages/` (including `languages/de.json`), `cleanup_rules/`, `docs/`, `tests/`, the Windows workflow, build files, project metadata, licenses and English documentation. It excludes executables, PyInstaller output, Python runtimes, virtual environments, caches, Git internals and duplicate German project documentation.
+
+### Requirements
+
+- Windows 10/11.
+- Python 3.10 or later with the standard Tcl/Tk component.
+- Internet access to `api.github.com` and `codeload.github.com`.
+- No Git installation, Python Launcher, PyInstaller or third-party Python package is required.
+
+### One-line source-package bootstrap
+
+Copy this complete command as **one physical line** into Windows PowerShell. It works from any current directory.
+
+~~~powershell
+$ErrorActionPreference='Stop'; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'Mod_Manager_Toolkit.pyw'; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force}; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/Mod_Manager_Toolkit.pyw' -OutFile $p -ErrorAction Stop; if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Source package bootstrap download failed.'}; Start-Process -FilePath $p -ArgumentList '--package-source'
+~~~
+
+### Normal instructions
+
+1. Download `Mod_Manager_Toolkit.pyw` from the [main branch](https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/Mod_Manager_Toolkit.pyw).
+2. Save it locally and open PowerShell in that folder.
+3. Run:
+
+~~~powershell
+python .\Mod_Manager_Toolkit.pyw --package-source
+~~~
+
+4. Choose the output ZIP location in the Save dialog. The default filename is `Mod_Manager_Toolkit_vX.YZ_source.zip`.
+5. Keep the matching `.sha256` file to verify the ZIP later.
+
+The package represents the latest `main` commit resolved when the bootstrap starts. It does not include uncommitted local changes. Commit and push changes before creating a package.
+
+The ZIP uses a maintained allowlist rather than copying the complete repository archive. File paths are sorted and ZIP timestamps are fixed, so repeated packaging of the same source commit is consistent. Its SHA256 is not expected to match the older v0.120 release asset because the selected revision, file set and ZIP metadata differ.
+
+## 5. Build from a local source checkout
 
 ### Option A: clone the repository
 
@@ -105,7 +143,7 @@ You can also constrain automatic detection to one supported version:
 
 py.exe is not required for either command. The direct Python executable is used to create the isolated build environment.
 
-## 5. Build output
+## 6. Build output
 
 The build script resolves the actual Windows Downloads known folder, including redirected Downloads locations. For application version X.YZ, it creates both outputs:
 
@@ -118,7 +156,7 @@ The script prints the full paths after a successful build. Both outputs are crea
 
 The build environment is isolated in .build-venv. PyInstaller temporary files are stored in .build-temp and removed after packaging. The .pyw bootstrap removes its temporary source tree after verifying that the build script completed successfully.
 
-## 6. What the build script installs and runs
+## 7. What the build script installs and runs
 
 The repository's build_windows.ps1:
 
@@ -133,7 +171,7 @@ The repository's build_windows.ps1:
 
 No administrator rights are normally required. An internet connection is required to install Python packages.
 
-## 7. GitHub Actions Windows build
+## 8. GitHub Actions Windows build
 
 The repository workflow is stored at [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml). It uses a GitHub-hosted Windows runner and:
 
@@ -149,7 +187,7 @@ The workflow does **not** create or overwrite a GitHub Release. To get the artif
 
 The Windows packaging workflow does not run the Python unit-test suite. The existing suite has platform-specific path assumptions and is intended to be handled in a separate cross-platform test workflow. A successful package build therefore confirms the Windows packaging path, not that every unit test has passed. The build workflow requests only contents: read and uses version-pinned GitHub-maintained actions.
 
-## 8. PowerShell script authoring and copy/paste rules
+## 9. PowerShell script authoring and copy/paste rules
 
 The project uses these rules for Windows PowerShell compatibility and reliable copy/paste:
 
@@ -164,7 +202,7 @@ The project uses these rules for Windows PowerShell compatibility and reliable c
 
 The Git attributes set repository text files to normalized line endings. The one-line beginner launcher avoids any need to copy the contents of a multi-line PowerShell script out of Markdown.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 **The Python selection window does not open**
 
@@ -194,7 +232,7 @@ The PowerShell build window displays the error and the path to the temporary sou
 
 Use the one-line launcher above. It starts the build script in a PowerShell process with execution-policy bypass scoped to that process. For a manually extracted repository, run Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass in the same PowerShell window before starting the build.
 
-## 10. References
+## 11. References
 
 - [GitHub Actions: choosing a runner](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job)
 - [GitHub Actions: building and testing Python](https://docs.github.com/en/actions/tutorials/build-and-test-code/python)

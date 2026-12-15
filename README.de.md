@@ -144,9 +144,9 @@ Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbie
 
 ## Selbst bauen
 
-Nutze den Einfüge-Start in [BUILDING.md](BUILDING.md), um immer den **aktuellsten Quellcode des GitHub-main-Branches** selbst zu bauen. Der komplette PowerShell-Block funktioniert aus jedem Ordner – auch aus C:\\Windows\\System32 – und benötigt keine Git-Installation oder manuelle Projekt-Entpackung.
+Nutze den kurzen PowerShell-Einfügeblock in [BUILDING.md](BUILDING.md). Er funktioniert aus jedem Ordner – auch aus `C:\Windows\System32` – lädt das aktuelle Build-Hilfsskript und den neuesten Quellcode des GitHub-Branches `main`, baut die Anwendung lokal und speichert Programmordner sowie ZIP im Windows-Downloadordner.
 
-Das Skript lädt vorübergehend den aktuellen Quellstand von GitHub, baut daraus lokal die Anwendung und speichert den fertigen Programmordner sowie die ZIP-Datei im Windows-Downloadordner. Es lädt **nicht** das Release-Archiv Mod_Manager_Toolkit_v0.120.zip und auch kein fertiges Programm herunter. Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer, Python 3.12 oder 3.13 (64 Bit) inklusive Python Launcher sowie Internetzugang.
+Es wird **nicht** das Release-ZIP `Mod_Manager_Toolkit_v0.120.zip` und auch keine fertige EXE heruntergeladen. Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer, Python 3.12 oder 3.13 (64 Bit) inklusive Python Launcher sowie Internetzugang. Git muss nicht installiert sein.
 
 ## Lizenz und modifizierte Versionen
 

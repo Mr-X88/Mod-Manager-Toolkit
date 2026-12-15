@@ -161,9 +161,9 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-Use the short one-paste PowerShell block in [BUILDING.md](BUILDING.md). It works from any working directory, downloads the current build helper and latest source from the GitHub `main` branch, builds the application locally, and saves the portable program folder and ZIP in your Windows Downloads folder.
+The detailed English Windows build documentation is [BUILDING.md](BUILDING.md). The beginner one-line German quick-start is [BUILDING_SIMPLE_DE.md](BUILDING_SIMPLE_DE.md).
 
-It does **not** download the v0.120 release ZIP or a prebuilt application. Requirements: Windows 10/11, PowerShell 5.1 or later, Python 3.12 or 3.13 (64-bit) with the Python Launcher, and internet access. Git is not required.
+Both local build methods use the latest source from the GitHub main branch and create the portable Windows application on the user's PC. They do not download the v0.120 release ZIP or a prebuilt executable. A separate GitHub Actions workflow also builds the Windows package and uploads it as a temporary Actions artifact.
 
 ## License, attribution and modified versions
 

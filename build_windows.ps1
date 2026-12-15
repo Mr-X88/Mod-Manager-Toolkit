@@ -1,6 +1,7 @@
 param(
     [ValidateSet("Auto", "3.12", "3.13")]
-    [string]$PythonVersion = "Auto"
+    [string]$PythonVersion = "Auto",
+    [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,26 +10,174 @@ Set-StrictMode -Version Latest
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ProjectRoot
 
-$PythonLauncher = Get-Command "py.exe" -ErrorAction SilentlyContinue
-if (-not $PythonLauncher) {
-    throw "Python Launcher (py.exe) was not found. Install Python 3.12 or 3.13 (64-bit), including the Python Launcher."
-}
+function Get-PythonRuntimeInfo {
+    param([Parameter(Mandatory = $true)][string]$Executable)
 
-if ($PythonVersion -eq "Auto") {
-    $LauncherList = & $PythonLauncher.Source -0p 2>&1
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        return $null
+    }
+
+    $InfoOutput = & $Executable -c "import json,struct,sys; print(json.dumps({'version':'%d.%d' % (sys.version_info[0],sys.version_info[1]),'bits':struct.calcsize('P')*8,'executable':sys.executable}))" 2>$null
     if ($LASTEXITCODE -ne 0) {
-        throw "Could not list Python installations using 'py -0p'. Install Python 3.12 or 3.13 (64-bit)."
+        return $null
     }
 
-    $AvailableText = $LauncherList | Out-String
-    $PythonVersion = @("3.12", "3.13") |
-        Where-Object { $AvailableText -match ("(?<!\d)" + [regex]::Escape($_) + "(?!\d)") } |
-        Select-Object -First 1
-
-    if (-not $PythonVersion) {
-        throw "No supported Python installation was detected. Install Python 3.12 or 3.13 (64-bit). Detected installations: $AvailableText"
+    $InfoLine = [string]($InfoOutput | Select-Object -Last 1)
+    try {
+        return ($InfoLine | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        return $null
     }
 }
+
+function Get-InstalledPythonPaths {
+    $Paths = New-Object System.Collections.Generic.List[string]
+
+    $PathCommand = Get-Command -Name "python.exe" -ErrorAction SilentlyContinue
+    if ($PathCommand -and $PathCommand.Source) {
+        $Paths.Add([string]$PathCommand.Source)
+    }
+
+    $RegistryRoots = @(
+        "HKCU:\Software\Python\PythonCore",
+        "HKLM:\Software\Python\PythonCore",
+        "HKLM:\Software\WOW6432Node\Python\PythonCore"
+    )
+
+    foreach ($RegistryRoot in $RegistryRoots) {
+        if (-not (Test-Path -LiteralPath $RegistryRoot)) {
+            continue
+        }
+
+        foreach ($VersionKey in (Get-ChildItem -LiteralPath $RegistryRoot -ErrorAction SilentlyContinue)) {
+            $InstallKeyPath = Join-Path $VersionKey.PSPath "InstallPath"
+            if (-not (Test-Path -LiteralPath $InstallKeyPath)) {
+                continue
+            }
+
+            try {
+                $InstallKey = Get-Item -LiteralPath $InstallKeyPath -ErrorAction Stop
+                $ExecutablePath = [string]$InstallKey.GetValue("ExecutablePath")
+                $InstallDirectory = [string]$InstallKey.GetValue("")
+
+                if (-not [string]::IsNullOrWhiteSpace($ExecutablePath)) {
+                    $Paths.Add($ExecutablePath)
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($InstallDirectory)) {
+                    $Paths.Add((Join-Path $InstallDirectory "python.exe"))
+                }
+            }
+            catch {
+                # Ignore incomplete or inaccessible Python registry entries.
+            }
+        }
+    }
+
+    $UniquePaths = @{}
+    foreach ($CandidatePath in $Paths) {
+        if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
+            continue
+        }
+        $ExpandedPath = [Environment]::ExpandEnvironmentVariables($CandidatePath.Trim('"'))
+        if (Test-Path -LiteralPath $ExpandedPath -PathType Leaf) {
+            $UniquePaths[$ExpandedPath.ToLowerInvariant()] = $ExpandedPath
+        }
+    }
+
+    return @($UniquePaths.Values)
+}
+
+function Resolve-PythonExecutable {
+    param(
+        [string]$RequestedVersion,
+        [string]$RequestedExecutable
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($RequestedExecutable)) {
+        $Resolved = $RequestedExecutable
+        if (-not (Test-Path -LiteralPath $Resolved -PathType Leaf)) {
+            $Command = Get-Command -Name $RequestedExecutable -ErrorAction SilentlyContinue
+            if ($Command -and $Command.Source) {
+                $Resolved = $Command.Source
+            }
+        }
+
+        if (-not (Test-Path -LiteralPath $Resolved -PathType Leaf)) {
+            throw "The selected Python executable does not exist: $RequestedExecutable"
+        }
+
+        $ExplicitInfo = Get-PythonRuntimeInfo -Executable $Resolved
+        if (-not $ExplicitInfo) {
+            throw "The selected Python executable could not be started: $Resolved"
+        }
+        if ($ExplicitInfo.version -notin @("3.12", "3.13") -or [int]$ExplicitInfo.bits -ne 64) {
+            throw "The build requires Python 3.12 or 3.13 (64-bit). Selected runtime: Python $($ExplicitInfo.version), $($ExplicitInfo.bits)-bit."
+        }
+        if ($RequestedVersion -ne "Auto" -and $ExplicitInfo.version -ne $RequestedVersion) {
+            throw "The selected executable is Python $($ExplicitInfo.version), but Python $RequestedVersion was requested."
+        }
+
+        return [PSCustomObject]@{
+            Executable = [string]$ExplicitInfo.executable
+            Version = [string]$ExplicitInfo.version
+            Bits = [int]$ExplicitInfo.bits
+        }
+    }
+
+    $Matches = New-Object System.Collections.Generic.List[object]
+    foreach ($CandidatePath in (Get-InstalledPythonPaths)) {
+        $Info = Get-PythonRuntimeInfo -Executable $CandidatePath
+        if (-not $Info) {
+            continue
+        }
+        if ($Info.version -notin @("3.12", "3.13") -or [int]$Info.bits -ne 64) {
+            continue
+        }
+        if ($RequestedVersion -ne "Auto" -and $Info.version -ne $RequestedVersion) {
+            continue
+        }
+
+        $Matches.Add([PSCustomObject]@{
+            Executable = [string]$Info.executable
+            Version = [string]$Info.version
+            Bits = [int]$Info.bits
+        })
+    }
+
+    if ($Matches.Count -gt 0) {
+        return ($Matches | Sort-Object @{ Expression = { if ($_.Version -eq "3.13") { 0 } else { 1 } } } | Select-Object -First 1)
+    }
+
+    # The Python Launcher is an optional fallback, not a build requirement.
+    $PythonLauncher = Get-Command -Name "py.exe" -ErrorAction SilentlyContinue
+    if ($PythonLauncher) {
+        $VersionsToTry = if ($RequestedVersion -eq "Auto") { @("3.13", "3.12") } else { @($RequestedVersion) }
+        foreach ($VersionToTry in $VersionsToTry) {
+            $LauncherOutput = & $PythonLauncher.Source "-$VersionToTry" -c "import sys; print(sys.executable)" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                continue
+            }
+            $LauncherPython = [string]($LauncherOutput | Select-Object -Last 1)
+            $LauncherInfo = Get-PythonRuntimeInfo -Executable $LauncherPython
+            if ($LauncherInfo -and $LauncherInfo.version -eq $VersionToTry -and [int]$LauncherInfo.bits -eq 64) {
+                return [PSCustomObject]@{
+                    Executable = [string]$LauncherInfo.executable
+                    Version = [string]$LauncherInfo.version
+                    Bits = [int]$LauncherInfo.bits
+                }
+            }
+        }
+    }
+
+    $DetectedPaths = (Get-InstalledPythonPaths) -join [Environment]::NewLine
+    throw "No supported Python installation was detected. Install Python 3.12 or 3.13 (64-bit), or pass -PythonExe with its full python.exe path. Detected candidates: $DetectedPaths"
+}
+
+$SelectedPython = Resolve-PythonExecutable -RequestedVersion $PythonVersion -RequestedExecutable $PythonExe
+$PythonVersion = $SelectedPython.Version
+$BasePythonExe = $SelectedPython.Executable
+Write-Host "Selected Python: $BasePythonExe" -ForegroundColor Green
 
 $BuildVenv = Join-Path $ProjectRoot ".build-venv"
 $BuildPython = Join-Path $BuildVenv "Scripts\python.exe"
@@ -94,8 +243,8 @@ elseif (Test-Path -LiteralPath $BuildVenv) {
 
 if ($CreateVenv) {
     Write-Host "Creating an isolated Python $PythonVersion x64 build environment..." -ForegroundColor Cyan
-    & $PythonLauncher.Source "-$PythonVersion" -m venv $BuildVenv
-    if ($LASTEXITCODE -ne 0) { throw "Could not create the build virtual environment with Python $PythonVersion." }
+    & $BasePythonExe -m venv $BuildVenv
+    if ($LASTEXITCODE -ne 0) { throw "Could not create the build virtual environment with $BasePythonExe." }
 }
 
 $PythonInfo = & $BuildPython -c "import struct,sys; print('%d.%d;%d' % (sys.version_info[0],sys.version_info[1],struct.calcsize('P')*8))" 2>&1

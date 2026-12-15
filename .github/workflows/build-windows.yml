@@ -17,6 +17,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tests:
+    name: Run unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies and run tests
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -e ".[direct-vortex]"
+          python -m unittest discover -s tests -v
+
   build:
     name: Build portable Windows application
     runs-on: windows-latest
@@ -68,25 +87,13 @@ jobs:
             }
           }
 
-      - name: Install application dependencies and run tests
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          if ($LASTEXITCODE -ne 0) { throw "Could not update Python build tooling." }
-
-          python -m pip install -e ".[direct-vortex]"
-          if ($LASTEXITCODE -ne 0) { throw "Could not install application dependencies." }
-
-          python -m unittest discover -s tests -v
-          if ($LASTEXITCODE -ne 0) { throw "The unit test suite failed." }
-
       - name: Build portable Windows application
         run: |
           .\build_windows.ps1 -PythonVersion 3.13
 
-      - name: Stage build artifact
+      - name: Stage and verify build artifact
         run: |
           $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
-
           if (-not $versionMatch) {
             throw "Could not read application version."
           }
@@ -110,11 +117,28 @@ jobs:
             $downloadsRoot = Join-Path $env:USERPROFILE "Downloads"
           }
 
-          $archiveName = "Mod-Manager-Toolkit-v$version-Windows-x64.zip"
+          $folderName = "Mod-Manager-Toolkit-v$version-Windows-x64"
+          $appExe = Join-Path (Join-Path (Join-Path $downloadsRoot $folderName) "Mod Manager Toolkit") "Mod Manager Toolkit.exe"
+          $archiveName = "$folderName.zip"
           $archivePath = Join-Path $downloadsRoot $archiveName
 
+          if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+            throw "The built application EXE was not found: $appExe"
+          }
           if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
-            throw "The expected build archive was not created: $archivePath"
+            throw "The portable ZIP archive was not found: $archivePath"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+          try {
+            $entry = $zip.Entries | Where-Object { $_.FullName -match '(^|/)Mod Manager Toolkit\.exe$' } | Select-Object -First 1
+            if (-not $entry) {
+              throw "The portable ZIP does not contain Mod Manager Toolkit.exe."
+            }
+          }
+          finally {
+            $zip.Dispose()
           }
 
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null

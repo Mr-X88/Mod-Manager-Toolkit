@@ -65,7 +65,9 @@ The command does not pipe downloaded text into Invoke-Expression. It saves the .
 
 The source-package mode is separate from the PyInstaller application build. It creates a source-only ZIP. **It does not run PyInstaller, create an EXE, install project dependencies or bundle Python.**
 
-The `.pyw` bootstrap resolves the current `main` branch to one exact commit SHA, downloads that immutable snapshot, selects files through an explicit allowlist, verifies required source/resources, and creates a ZIP plus a SHA256 sidecar. Commit lookup tries GitHub's Git-ref endpoint first, then the commit and branch endpoints as fallbacks. If GitHub cannot supply a valid SHA, the error includes the endpoint, HTTP status or API response details so rate limits and connectivity issues can be identified.
+The `.pyw` bootstrap downloads the current `main` branch directly from GitHub's codeload service as one ZIP snapshot. It does not call the GitHub REST API, so GitHub API rate limits do not affect source packaging. The downloaded archive is hashed, then the bootstrap selects files through an explicit allowlist, verifies required source/resources, and creates a source-only ZIP plus its own SHA256 sidecar.
+
+The success dialog displays both the SHA256 of the downloaded GitHub source snapshot and the SHA256 of the generated source package. The downloaded ZIP is one consistent input snapshot; if `main` changes later, a later run may of course contain newer files.
 
 The archive includes the application entry point, `src/`, `languages/` (including `languages/de.json`), `cleanup_rules/`, `docs/`, `tests/`, the Windows workflow, build files, project metadata, licenses and English documentation. It excludes executables, PyInstaller output, Python runtimes, virtual environments, caches, Git internals and duplicate German project documentation.
 
@@ -73,7 +75,7 @@ The archive includes the application entry point, `src/`, `languages/` (includin
 
 - Windows 10/11.
 - Python 3.10 or later with the standard Tcl/Tk component.
-- Internet access to `api.github.com` and `codeload.github.com`.
+- Internet access to `raw.githubusercontent.com` for the one-line bootstrap and `codeload.github.com` for the source snapshot.
 - No Git installation, Python Launcher, PyInstaller or third-party Python package is required.
 
 ### One-line source-package bootstrap
@@ -97,9 +99,9 @@ python .\Mod_Manager_Toolkit.pyw --package-source
 4. Choose the output ZIP location in the Save dialog. The default filename is `Mod_Manager_Toolkit_vX.YZ_source.zip`.
 5. Keep the matching `.sha256` file to verify the ZIP later.
 
-The package represents the latest `main` commit resolved when the bootstrap starts. It does not include uncommitted local changes. Commit and push changes before creating a package.
+The package represents the `main` branch ZIP snapshot downloaded when the bootstrap starts. It does not include uncommitted local changes. Commit and push changes before creating a package.
 
-The ZIP uses a maintained allowlist rather than copying the complete repository archive. File paths are sorted and ZIP timestamps are fixed, so repeated packaging of the same source commit is consistent. Its SHA256 is not expected to match the older v0.120 release asset because the selected revision, file set and ZIP metadata differ.
+The output ZIP uses a maintained allowlist rather than copying the complete repository archive. File paths are sorted and ZIP timestamps are fixed, so repeated packaging of the same downloaded snapshot is deterministic. Its SHA256 is not expected to match the older v0.120 release asset because the selected revision, file set and ZIP metadata differ.
 
 ## 5. Build from a local source checkout
 

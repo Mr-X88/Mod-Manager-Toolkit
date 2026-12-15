@@ -146,9 +146,9 @@ Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbie
 
 Der vollständige Anwendungscode von v0.120 liegt direkt in diesem Repository. Über **Code > Download ZIP** oder durch Klonen erhältst du alle Dateien zum eigenen Bauen. Die vollständige Anleitung steht in [BUILDING.md](BUILDING.md).
 
-Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer und Python 3.12 (64 Bit).
+Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer und Python 3.12 oder 3.13 (64 Bit).
 
-Erstelle eine virtuelle Umgebung, installiere die Projektabhängigkeiten und starte Mod_Manager_Toolkit.pyw. Für das portable Windows-Build führe build_windows.ps1 mit Python 3.12 aus. Tests startest du mit python -m unittest discover -s tests -v.
+Führe im entpackten Projektordner `build_windows.ps1` aus. Das Skript wählt automatisch Python 3.12, falls vorhanden, ansonsten Python 3.13, erstellt eine isolierte Build-Umgebung, installiert alle Abhängigkeiten und erzeugt das portable Windows-ZIP im Ordner `dist\`. Eine vorher erstellte virtuelle Umgebung ist nicht erforderlich.
 
 ## Lizenz und modifizierte Versionen
 

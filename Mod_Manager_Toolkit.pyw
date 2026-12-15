@@ -89,7 +89,7 @@ def _candidate_python_paths() -> list[Path]:
                     index = 0
                     while True:
                         try:
-                            version_key, _ = winreg.EnumKey(root_key, index)
+                            version_key = winreg.EnumKey(root_key, index)
                         except OSError:
                             break
                         index += 1

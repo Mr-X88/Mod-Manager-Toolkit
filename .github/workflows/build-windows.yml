@@ -54,6 +54,13 @@ jobs:
             throw "The source package selection tests failed."
           }
 
+      - name: Test release source package builder
+        run: |
+          python -m unittest discover -s tests -p "test_release_packaging.py" -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "The deterministic release source package test failed."
+          }
+
       - name: Verify GitHub main source snapshot download
         run: |
           python .\tests\verify_github_source_archive.py

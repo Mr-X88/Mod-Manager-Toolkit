@@ -210,7 +210,60 @@ The workflow does **not** create or overwrite a GitHub Release. To get the artif
 
 The Windows packaging workflow does not run the Python unit-test suite. The existing suite has platform-specific path assumptions and is intended to be handled in a separate cross-platform test workflow. A successful package build therefore confirms the Windows packaging path, not that every unit test has passed. The build workflow requests only contents: read and uses version-pinned GitHub-maintained actions.
 
-## 9. PowerShell script authoring and copy/paste rules
+## 9. Publishing a GitHub Release
+
+The repository includes an automated **Publish release assets** workflow. It creates a source-only ZIP using the same maintained allowlist as the source-package bootstrap, builds the portable Windows application, generates SHA256 sidecars and attaches the four standard assets to a GitHub Release.
+
+### Standard asset names
+
+Every release must use these exact, version-independent filenames:
+
+- `Mod_Manager_Toolkit_source.zip`
+- `Mod_Manager_Toolkit_source.zip.sha256`
+- `Mod_Manager_Toolkit_Windows-x64.zip`
+- `Mod_Manager_Toolkit_Windows-x64.zip.sha256`
+
+The version is recorded in the Git tag and release title, not in the asset filename. This allows README download links to stay unchanged:
+
+- [Latest source ZIP](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_source.zip)
+- [Latest source checksum](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_source.zip.sha256)
+- [Latest Windows ZIP](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_Windows-x64.zip)
+- [Latest Windows checksum](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_Windows-x64.zip.sha256)
+
+### Steps for each new version
+
+1. Update `APP_VERSION` in `src/mo2_vortex_bridge/version.py`.
+2. Update the current-version line and latest-change summary in `README.md`.
+3. Update the current documented version and release notes in `docs/FEATURES.md`.
+4. Update the expected version in `tests/test_project_identity_and_license.py`.
+5. Review version-specific documentation. Update `docs/POLICY_COMPLIANCE.md` only after a new policy review; retain historical version references that describe older feature changes.
+6. Run the tests and verify the source-package and Windows build workflows on the new commit.
+7. Commit and push the release-ready code to `main`.
+8. Create and push a version tag matching `APP_VERSION`, for example:
+
+~~~powershell
+git tag v0.121
+git push origin v0.121
+~~~
+
+9. The `Publish release assets` workflow runs automatically. It creates or updates the release for that tag, attaches the four standard assets and generates release notes for a new release.
+10. Open the release page and verify all four assets and their SHA256 sidecars. Then test the four `releases/latest/download/` links.
+
+Do not rename the standard assets to include a version number. Each release has its own tag, so previous versions remain available in the release history while the same stable download URLs resolve to the latest release.
+
+### One-time migration for the existing v0.120 release
+
+The current v0.120 release has the legacy tag `Mod_Manager_Toolkit_v0.120.zip` and an older version-specific source asset. To add the four standard assets without deleting that historical file:
+
+1. Open the repository's **Actions** tab.
+2. Select **Publish release assets** and choose **Run workflow** from the `main` branch.
+3. Enter `Mod_Manager_Toolkit_v0.120.zip` in the `release_tag` field.
+4. Start the workflow and verify that it completes successfully.
+5. Check that the four standard assets appear on the existing v0.120 release page.
+
+This one-time run adds the stable asset names to the existing release. Afterward, normal `vX.YZ` tags will publish the stable assets automatically.
+
+## 10. PowerShell script authoring and copy/paste rules
 
 The project uses these rules for Windows PowerShell compatibility and reliable copy/paste:
 
@@ -225,7 +278,7 @@ The project uses these rules for Windows PowerShell compatibility and reliable c
 
 The Git attributes set repository text files to normalized line endings. The one-line commands avoid any need to copy the contents of a multi-line PowerShell script out of Markdown.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 **The source-package dialog does not open**
 
@@ -259,7 +312,7 @@ The PowerShell build window displays the error and the path to the temporary sou
 
 For the one-line Windows application build, use the command in section 4; it scopes execution-policy bypass to the spawned PowerShell process. For a manually extracted repository, run Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass in the same PowerShell window before starting build_windows.ps1.
 
-## 11. References
+## 12. References
 
 - [GitHub Actions: choosing a runner](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job)
 - [GitHub Actions: building and testing Python](https://docs.github.com/en/actions/tutorials/build-and-test-code/python)

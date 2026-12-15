@@ -11,9 +11,20 @@ It does not replace MO2 or Vortex, install itself as a Vortex extension, or act 
 ## Downloads and release status
 
 - **Repository:** [Mod Manager Toolkit on GitHub](https://github.com/Mr-X88/Mod-Manager-Toolkit)
-- **Releases:** [GitHub Releases](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases)
+- **Release history and notes:** [GitHub Releases](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases)
 
-The complete **v0.120 application source is now committed directly to the main branch**. You can get the buildable project using **Code > Download ZIP** or by cloning this repository. The verified v0.120 source archive is also available on the GitHub Releases page. A ready-built Windows executable package is a separate release asset and is not implied by the source-code download.
+### Latest downloads
+
+These permanent links point to the latest published release containing the standard asset names:
+
+- **Source package:** [Mod_Manager_Toolkit_source.zip](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_source.zip)
+- **Source SHA256:** [Mod_Manager_Toolkit_source.zip.sha256](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_source.zip.sha256)
+- **Portable Windows application:** [Mod_Manager_Toolkit_Windows-x64.zip](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_Windows-x64.zip)
+- **Windows ZIP SHA256:** [Mod_Manager_Toolkit_Windows-x64.zip.sha256](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_Windows-x64.zip.sha256)
+
+The `Publish release assets` GitHub Actions workflow attaches these fixed filenames to each release. The existing v0.120 release uses a legacy tag and asset name; run that workflow once manually from the `main` branch with release tag `Mod_Manager_Toolkit_v0.120.zip` to add the stable aliases and Windows build. New releases use tags such as `v0.121` and publish the standard assets automatically.
+
+The complete **v0.120 application source is committed directly to the main branch**. You can also get the buildable project using **Code > Download ZIP** or by cloning this repository. A ready-built Windows executable package is a separate release asset and is not implied by the source-code download.
 
 ## Find a feature
 

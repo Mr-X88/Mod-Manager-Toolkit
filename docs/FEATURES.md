@@ -2,7 +2,9 @@
 
 **Current documented version:** 0.120  
 **Platform:** Windows 10/11  
-**Project:** https://github.com/Mr-X88/Mod-Manager-Toolkit
+**Project:** https://github.com/Mr-X88/Mod-Manager-Toolkit  
+**Latest source ZIP:** https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_source.zip  
+**Latest Windows ZIP:** https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/latest/download/Mod_Manager_Toolkit_Windows-x64.zip
 
 This page summarizes what Mod Manager Toolkit does and maps common English feature names to the relevant documentation.
 

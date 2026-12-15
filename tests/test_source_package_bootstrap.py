@@ -25,6 +25,8 @@ class SourcePackageSelectionTests(unittest.TestCase):
             "tests/test_localization.py",
             "tests/verify_github_source_archive.py",
             ".github/workflows/build-windows.yml",
+            ".github/workflows/release.yml",
+            "tools/build_release_packages.py",
         ):
             with self.subTest(path=path):
                 self.assertEqual(select_path(f"{self.root}/{path}", self.root), path)

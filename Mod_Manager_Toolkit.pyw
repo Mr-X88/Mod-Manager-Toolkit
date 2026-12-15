@@ -437,7 +437,7 @@ SOURCE_PACKAGE_ROOT_FILES = frozenset({
     "requirements-build.txt",
 })
 SOURCE_PACKAGE_PREFIXES = (
-    ".github/workflows/", "cleanup_rules/", "docs/", "languages/", "src/", "tests/",
+    ".github/workflows/", "cleanup_rules/", "docs/", "languages/", "src/", "tests/", "tools/",
 )
 SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
     "BUILDING.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md",
@@ -447,7 +447,8 @@ SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
     "cleanup_rules/gamefolder_protection.txt", "docs/FEATURES.md",
     "docs/POLICY_COMPLIANCE.md", "tests/test_localization.py",
     "tests/test_source_package_bootstrap.py", "tests/verify_github_source_archive.py",
-    ".github/workflows/build-windows.yml",
+    ".github/workflows/build-windows.yml", ".github/workflows/release.yml",
+    "tools/build_release_packages.py",
 })
 
 

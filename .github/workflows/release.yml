@@ -1,0 +1,144 @@
+name: Publish release assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to refresh (for v0.120, enter Mod_Manager_Toolkit_v0.120.zip)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build and publish stable release assets
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    env:
+      GH_TOKEN: \${{ github.token }}
+      RELEASE_TAG_INPUT: \${{ github.event.inputs.release_tag }}
+
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: \${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+
+      - name: Build source ZIP and SHA256
+        run: |
+          python .\tools\build_release_packages.py --output-dir .\dist
+          if ($LASTEXITCODE -ne 0) {
+            throw "The source release package could not be created."
+          }
+
+      - name: Build portable Windows application
+        run: |
+          .\build_windows.ps1 -PythonVersion 3.13
+
+      - name: Stage Windows ZIP and SHA256
+        run: |
+          $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
+          if (-not $versionMatch) {
+            throw "Could not read APP_VERSION."
+          }
+          $version = $versionMatch.Matches[0].Groups[1].Value
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:RELEASE_TAG_INPUT
+          }
+          else {
+            $tag = $env:GITHUB_REF_NAME
+          }
+
+          $tagVersion = [regex]::Match($tag, 'v(?<version>\d+\.\d+(?:\.\d+)?)')
+          if (-not $tagVersion.Success -or $tagVersion.Groups["version"].Value -ne $version) {
+            throw "Release tag '$tag' does not match APP_VERSION '$version'."
+          }
+
+          $downloadsRoot = $null
+          $downloadsKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+          $downloadsGuid = "{374DE290-123F-4565-9164-39C4925E467B}"
+          try {
+            $downloadsValue = (Get-ItemProperty -LiteralPath $downloadsKey -Name $downloadsGuid -ErrorAction Stop).$downloadsGuid
+            if ($downloadsValue) {
+              $downloadsRoot = [Environment]::ExpandEnvironmentVariables([string]$downloadsValue)
+            }
+          }
+          catch {
+            $downloadsRoot = $null
+          }
+          if ([string]::IsNullOrWhiteSpace($downloadsRoot)) {
+            $downloadsRoot = Join-Path $env:USERPROFILE "Downloads"
+          }
+
+          $buildName = "Mod-Manager-Toolkit-v$version-Windows-x64.zip"
+          $buildPath = Join-Path $downloadsRoot $buildName
+          if (-not (Test-Path -LiteralPath $buildPath -PathType Leaf)) {
+            throw "Expected portable Windows ZIP was not created: $buildPath"
+          }
+
+          $stableWindowsZip = Join-Path "dist" "Mod_Manager_Toolkit_Windows-x64.zip"
+          Copy-Item -LiteralPath $buildPath -Destination $stableWindowsZip -Force
+          $digest = (Get-FileHash -LiteralPath $stableWindowsZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath ($stableWindowsZip + ".sha256") -Value ($digest + "  " + (Split-Path -Leaf $stableWindowsZip)) -Encoding ASCII
+
+          Write-Host "Release version: $version"
+          Write-Host "Release tag: $tag"
+          Write-Host "Windows asset: $stableWindowsZip"
+          Write-Host "Windows SHA256: $digest"
+
+      - name: Create or update GitHub release
+        run: |
+          $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
+          $version = $versionMatch.Matches[0].Groups[1].Value
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:RELEASE_TAG_INPUT
+          }
+          else {
+            $tag = $env:GITHUB_REF_NAME
+          }
+
+          $assetFiles = @(
+            "dist\Mod_Manager_Toolkit_source.zip",
+            "dist\Mod_Manager_Toolkit_source.zip.sha256",
+            "dist\Mod_Manager_Toolkit_Windows-x64.zip",
+            "dist\Mod_Manager_Toolkit_Windows-x64.zip.sha256"
+          )
+          foreach ($asset in $assetFiles) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "Release asset is missing: $asset"
+            }
+          }
+
+          gh release view $tag --repo Mr-X88/Mod-Manager-Toolkit --json tagName | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --repo Mr-X88/Mod-Manager-Toolkit --title "Mod Manager Toolkit v$version" --latest
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not update the existing GitHub release metadata."
+            }
+            gh release upload $tag @assetFiles --repo Mr-X88/Mod-Manager-Toolkit --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not upload the stable assets to the existing release."
+            }
+          }
+          else {
+            gh release create $tag @assetFiles --repo Mr-X88/Mod-Manager-Toolkit --title "Mod Manager Toolkit v$version" --generate-notes --latest
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not create the GitHub release and upload its assets."
+            }
+          }
+
+          Write-Host "Published stable source and Windows assets to release $tag."

@@ -55,9 +55,12 @@ Or use Python 3.12:
 .\build_windows.ps1 -PythonVersion 3.12
 ```
 
-The resulting package is saved in:
+The build script detects the Windows Downloads known folder (including a redirected Downloads location) and saves both outputs there. For version 0.120, the results are:
 
-`dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
+- Portable application folder: `Downloads\Mod-Manager-Toolkit-v0.120-Windows-x64\Mod Manager Toolkit\`
+- Portable ZIP package: `Downloads\Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
+
+The version number in both names is read automatically from the application source. When the build succeeds, PowerShell prints the full paths to the build folder, ZIP archive, and Downloads folder.
 
 ## Run the application from source (optional)
 

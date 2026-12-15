@@ -448,7 +448,7 @@ SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
     "docs/POLICY_COMPLIANCE.md", "tests/test_localization.py",
     "tests/test_source_package_bootstrap.py", "tests/verify_github_source_archive.py",
     ".github/workflows/build-windows.yml", ".github/workflows/release.yml",
-    "tools/build_release_packages.py",
+    "tools/build_release_packages.py", "tests/test_release_packaging.py",
 })
 
 

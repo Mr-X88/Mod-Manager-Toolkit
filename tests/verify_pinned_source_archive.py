@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix="mmt-source-archive-check-") as director
             relative_path = select_path(entry.filename, archive_root)
             if relative_path:
                 available.add(relative_path)
+    archive_size = archive_path.stat().st_size
 
 missing = sorted(required_paths - available)
 if missing:
@@ -68,5 +69,5 @@ if missing:
 
 print(
     f"Verified pinned GitHub source archive: commit={commit}, "
-    f"size={archive_path.stat().st_size} bytes, approved_files={len(available)}"
+    f"size={archive_size} bytes, approved_files={len(available)}"
 )

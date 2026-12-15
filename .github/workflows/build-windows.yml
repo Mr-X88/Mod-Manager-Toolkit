@@ -54,6 +54,36 @@ jobs:
             throw "The source package selection tests failed."
           }
 
+      - name: Verify pinned GitHub source archive download
+        run: |
+          $sourceCheck = @'
+          import io
+          import runpy
+          import urllib.request
+          import zipfile
+
+          state = runpy.run_path("Mod_Manager_Toolkit.pyw", run_name="mmt_source_archive_ci")
+          commit = state["_resolve_github_main_commit"]("Mr-X88/Mod-Manager-Toolkit")
+          url = f"https://codeload.github.com/Mr-X88/Mod-Manager-Toolkit/zip/{commit}"
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "Mod-Manager-Toolkit-source-package-CI"},
+          )
+          with urllib.request.urlopen(request, timeout=120) as response:
+              payload = response.read()
+          with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("The downloaded GitHub source ZIP failed its CRC check.")
+              names = set(archive.namelist())
+              if not any(name.endswith("/pyproject.toml") for name in names):
+                  raise SystemExit("The pinned GitHub archive does not contain pyproject.toml.")
+          print(f"Verified pinned source archive for commit {commit}: {len(payload)} bytes")
+          '@
+          python -c $sourceCheck
+          if ($LASTEXITCODE -ne 0) {
+            throw "The pinned GitHub source archive download check failed."
+          }
+
       - name: Check PowerShell script syntax
         run: |
           $scriptFiles = Get-ChildItem -LiteralPath . -Filter "*.ps1" -File -Recurse |

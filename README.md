@@ -163,9 +163,9 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 The complete v0.120 application source is stored directly in this repository. Use **Code > Download ZIP** or clone the repository; both provide the files required to build the application. See [BUILDING.md](BUILDING.md) for the complete instructions.
 
-Requirements: Windows 10/11, PowerShell 5.1 or later, and Python 3.12 (64-bit).
+Requirements: Windows 10/11, PowerShell 5.1 or later, and Python 3.12 or 3.13 (64-bit).
 
-Create a virtual environment, install the project dependencies, and run Mod_Manager_Toolkit.pyw. To create the portable Windows package, run build_windows.ps1 with Python 3.12. Run the tests with python -m unittest discover -s tests -v.
+From the extracted project directory, run `build_windows.ps1`. It automatically selects Python 3.12 when installed, otherwise Python 3.13, creates an isolated build environment, installs the dependencies, and creates the portable Windows ZIP under `dist\`. No pre-existing virtual environment is required.
 
 ## License, attribution and modified versions
 

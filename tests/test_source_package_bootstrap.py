@@ -31,6 +31,7 @@ class SourcePackageSelectionTests(unittest.TestCase):
             "cleanup_rules/gamefolder_protection.txt",
             "docs/FEATURES.md",
             "tests/test_localization.py",
+            "tests/verify_pinned_source_archive.py",
             ".github/workflows/build-windows.yml",
         ):
             with self.subTest(path=path):

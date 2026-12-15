@@ -56,7 +56,7 @@ jobs:
 
       - name: Verify pinned GitHub source archive download
         run: |
-          python .\tests\verify_pinned_source_archive.py
+          python .\tests\verify_github_source_archive.py
           if ($LASTEXITCODE -ne 0) {
             throw "The pinned GitHub source archive download check failed."
           }

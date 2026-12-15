@@ -17,7 +17,7 @@ Du musst nicht in einen bestimmten Ordner wechseln. Auch wenn dort **PS C:\WINDO
 Kopiere diese **eine komplette Zeile**:
 
 ~~~powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; $p=Join-Path $env:TEMP 'MMT-Build.ps1'; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/build_latest.ps1' -OutFile $p; & $p
+$ErrorActionPreference='Stop'; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'MMT-Build.ps1'; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force}; Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Mr-X88/Mod-Manager-Toolkit/main/build_latest.ps1' -OutFile $p -ErrorAction Stop; if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Build helper download failed.'}; & $p
 ~~~
 
 Fuege die Zeile in PowerShell ein und druecke Enter.

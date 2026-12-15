@@ -1,0 +1,222 @@
+name: Vendor verified v0.120 source into main
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vendor-v0.120-source.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vendor-v0.120-source
+  cancel-in-progress: false
+
+jobs:
+  vendor-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download and verify the published v0.120 source archive
+        shell: bash
+        env:
+          SOURCE_URL: https://github.com/Mr-X88/Mod-Manager-Toolkit/releases/download/Mod_Manager_Toolkit_v0.120.zip/Mod_Manager_Toolkit_v0.120.zip
+          EXPECTED_SHA256: e5c519ace4bdb20a36f87b8b575e0a38467be573af5f12bb9cba40d3d0b7ed45
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 4 --retry-all-errors \
+            --user-agent "Mod-Manager-Toolkit-source-vendor" \
+            "$SOURCE_URL" \
+            --output "$RUNNER_TEMP/mmt-v0.120-source.zip"
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/mmt-v0.120-source.zip" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/mmt-v0.120-extract"
+          unzip -q "$RUNNER_TEMP/mmt-v0.120-source.zip" -d "$RUNNER_TEMP/mmt-v0.120-extract"
+          SOURCE_ROOT="$RUNNER_TEMP/mmt-v0.120-extract/Mod-Manager-Toolkit-v0.120"
+          test -f "$SOURCE_ROOT/pyproject.toml"
+          test -f "$SOURCE_ROOT/build_windows.ps1"
+          test -f "$SOURCE_ROOT/src/mo2_vortex_bridge/version.py"
+          grep -q 'APP_VERSION = "0.120"' "$SOURCE_ROOT/src/mo2_vortex_bridge/version.py"
+          echo "SOURCE_ROOT=$SOURCE_ROOT" >> "$GITHUB_ENV"
+
+      - name: Add application source files to repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='README.md' \
+            --exclude='README.de.md' \
+            --exclude='BUILDING.md' \
+            --exclude='.gitignore' \
+            --exclude='.gitattributes' \
+            --exclude='__pycache__/' \
+            --exclude='.pytest_cache/' \
+            --exclude='.mypy_cache/' \
+            --exclude='.ruff_cache/' \
+            --exclude='.venv/' \
+            --exclude='.build-venv/' \
+            --exclude='build/' \
+            --exclude='dist/' \
+            --exclude='*.pyc' \
+            --exclude='*.pyo' \
+            --exclude='*.log' \
+            --exclude='*.tmp' \
+            --exclude='*.spec' \
+            "$SOURCE_ROOT/" "$GITHUB_WORKSPACE/"
+
+          cat > BUILDING.md <<'EOF'
+          # Building Mod Manager Toolkit from the GitHub repository
+
+          The complete Mod Manager Toolkit v0.120 application source is stored directly in the repository root. You can build from either a Git clone or the ZIP downloaded using Code > Download ZIP.
+
+          ## Requirements
+
+          - Windows 10 or Windows 11
+          - Python 3.12, 64-bit
+          - PowerShell 5.1 or later
+          - Internet access to install Python dependencies
+
+          ## Get the source
+
+          Either clone the repository:
+
+              git clone https://github.com/Mr-X88/Mod-Manager-Toolkit.git
+              cd Mod-Manager-Toolkit
+
+          Or use Code > Download ZIP, extract the archive, and open PowerShell in the extracted project directory.
+
+          ## Install and run from source
+
+              py -3.12 -m venv .venv
+              .\.venv\Scripts\Activate.ps1
+              python -m pip install --upgrade pip setuptools wheel
+              python -m pip install -e ".[direct-vortex]"
+              python .\Mod_Manager_Toolkit.pyw
+
+          ## Build the portable Windows package
+
+              Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+              .\build_windows.ps1 -PythonVersion 3.12
+
+          The script creates the portable one-folder application with PyInstaller and packages it as:
+
+              dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip
+
+          ## Run the tests
+
+              python -m unittest discover -s tests -v
+
+          Build output, virtual environments, Python bytecode and test caches are excluded from the repository. See the project README and LICENSE/NOTICE files for feature, license and attribution details.
+          EOF
+
+          cat > source/README.md <<'EOF'
+          # Version 0.120 application source
+
+          The complete v0.120 application source is now stored directly in the repository root.
+
+          Use Code > Download ZIP or clone the repository, then follow ../BUILDING.md to install dependencies, run the application, execute tests, or create the portable Windows build.
+
+          The original verified source archive remains available in the GitHub Releases section.
+          EOF
+
+      - name: Update repository build guidance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          readme = Path("README.md")
+          text = readme.read_text(encoding="utf-8")
+          old_status = re.compile(
+              r"The newest locally verified application source is \*\*v0\.120\*\*\..*?The older v0\.113 release remains available until the v0\.120 workflow succeeds\.",
+              re.S,
+          )
+          replacement_status = (
+              "The complete **v0.120 application source is now committed directly to the main branch**. "
+              "You can get the buildable project using **Code > Download ZIP** or by cloning this repository. "
+              "The verified v0.120 source archive is also available on the GitHub Releases page. "
+              "A ready-built Windows executable package is a separate release asset and is not implied by the source-code download."
+          )
+          text, count = old_status.subn(replacement_status, text, count=1)
+          if count != 1:
+              raise SystemExit("Could not locate the expected English v0.120 release-status paragraph.")
+
+          build_section = (
+              "## Build from source\n\n"
+              "The complete v0.120 application source is stored directly in this repository. "
+              "Use **Code > Download ZIP** or clone the repository; both provide the files required to build the application. "
+              "See [BUILDING.md](BUILDING.md) for the complete instructions.\n\n"
+              "Requirements: Windows 10/11, PowerShell 5.1 or later, and Python 3.12 (64-bit).\n\n"
+              "Create a virtual environment, install the project dependencies, and run Mod_Manager_Toolkit.pyw. "
+              "To create the portable Windows package, run build_windows.ps1 with Python 3.12. "
+              "Run the tests with python -m unittest discover -s tests -v.\n"
+          )
+          text, count = re.subn(
+              r"(?ms)^## Build from source\s.*?(?=^## License, attribution and modified versions\s*$)",
+              build_section + "\n",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not locate the expected English build section.")
+          readme.write_text(text, encoding="utf-8")
+
+          readme_de = Path("README.de.md")
+          text = readme_de.read_text(encoding="utf-8")
+          old_status_de = re.compile(
+              r"Die neueste lokal geprüfte Quellversion ist \*\*v0\.120\*\*\..*?Der ältere Release v0\.113 bleibt bis dahin der letzte öffentliche Download\.",
+              re.S,
+          )
+          replacement_status_de = (
+              "Der vollständige Anwendungscode von **v0.120 ist jetzt direkt im main-Branch** enthalten. "
+              "Über **Code > Download ZIP** oder durch Klonen des Repositorys erhältst du alle Dateien zum eigenen Bauen. "
+              "Das geprüfte v0.120-Quellarchiv ist zusätzlich auf der GitHub-Releases-Seite verfügbar. "
+              "Ein fertiges Windows-Build ist ein separates Release-Asset und nicht Bestandteil des Quellcode-Downloads."
+          )
+          text, count = old_status_de.subn(replacement_status_de, text, count=1)
+          if count != 1:
+              raise SystemExit("Could not locate the expected German v0.120 release-status paragraph.")
+
+          build_section_de = (
+              "## Selbst bauen\n\n"
+              "Der vollständige Anwendungscode von v0.120 liegt direkt in diesem Repository. "
+              "Über **Code > Download ZIP** oder durch Klonen erhältst du alle Dateien zum eigenen Bauen. "
+              "Die vollständige Anleitung steht in [BUILDING.md](BUILDING.md).\n\n"
+              "Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer und Python 3.12 (64 Bit).\n\n"
+              "Erstelle eine virtuelle Umgebung, installiere die Projektabhängigkeiten und starte Mod_Manager_Toolkit.pyw. "
+              "Für das portable Windows-Build führe build_windows.ps1 mit Python 3.12 aus. "
+              "Tests startest du mit python -m unittest discover -s tests -v.\n"
+          )
+          text, count = re.subn(
+              r"(?ms)^## Selbst bauen\s.*?(?=^## Lizenz und modifizierte Versionen\s*$)",
+              build_section_de + "\n",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not locate the expected German build section.")
+          readme_de.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Commit the complete source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No source changes to commit."
+            exit 0
+          fi
+          git diff --cached --stat
+          git commit -m "Add complete Mod Manager Toolkit v0.120 source tree"
+          git push origin HEAD:main

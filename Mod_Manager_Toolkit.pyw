@@ -479,7 +479,7 @@ def _source_package_relative_path(archive_member: str, archive_root: str) -> str
 
 
 def _extract_github_commit_sha(payload: object) -> str | None:
-    """Extract a 40-character commit SHA from supported GitHub REST responses."""
+    """Extract a SHA-1 or SHA-256 commit ID from supported GitHub REST responses."""
     import re
 
     if not isinstance(payload, dict):
@@ -490,7 +490,7 @@ def _extract_github_commit_sha(payload: object) -> str | None:
         (payload.get("commit") or {}).get("sha") if isinstance(payload.get("commit"), dict) else None,
     )
     for candidate in candidates:
-        if isinstance(candidate, str) and re.fullmatch(r"[0-9a-fA-F]{40}", candidate):
+        if isinstance(candidate, str) and re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", candidate):
             return candidate.lower()
     return None
 

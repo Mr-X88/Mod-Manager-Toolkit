@@ -5,13 +5,15 @@ The complete Mod Manager Toolkit v0.120 application source is stored directly in
 ## Requirements
 
 - Windows 10 or Windows 11
-- Python 3.12 or 3.13, 64-bit (Python 3.12 remains the release-workflow baseline; 3.13 is supported for local builds)
+- Python 3.12 or 3.13, 64-bit
 - PowerShell 5.1 or later
 - Internet access to install Python dependencies
 
+The build script automatically selects Python 3.12 if installed; otherwise it selects Python 3.13. You can also explicitly select either version.
+
 ## Get the source
 
-Either clone the repository and enter the project folder:
+Either clone the repository:
 
 ```powershell
 git clone https://github.com/Mr-X88/Mod-Manager-Toolkit.git
@@ -20,7 +22,7 @@ Set-Location .\Mod-Manager-Toolkit
 
 Or use **Code > Download ZIP**, extract the archive, and open PowerShell in the extracted `Mod-Manager-Toolkit-main` folder.
 
-**Important:** Do not run the project build commands from `C:\Windows\System32`. First change to the extracted project directory. Verify that you are in the right folder:
+**Important:** Build commands must be run from the project directory, not from `C:\Windows\System32`. Verify that PowerShell is in the correct directory:
 
 ```powershell
 Get-Location
@@ -28,11 +30,38 @@ Test-Path .\pyproject.toml
 Test-Path .\build_windows.ps1
 ```
 
-Both `Test-Path` commands should return `True`.
+Both `Test-Path` commands must return `True`.
 
-## Install and run from source
+## Build the portable Windows package
 
-Use the Python version that is installed. For Python 3.13:
+No manual virtual-environment creation or dependency installation is needed for the build. The project build script creates its own isolated `.build-venv`, installs the required dependencies and creates the portable package.
+
+Run from the extracted project directory:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\build_windows.ps1
+```
+
+To select a specific Python version explicitly:
+
+```powershell
+.\build_windows.ps1 -PythonVersion 3.13
+```
+
+Or use Python 3.12:
+
+```powershell
+.\build_windows.ps1 -PythonVersion 3.12
+```
+
+The resulting package is saved in:
+
+`dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
+
+## Run the application from source (optional)
+
+This is separate from building the portable package. For Python 3.13:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -42,31 +71,14 @@ python -m pip install -e ".[direct-vortex]"
 python .\Mod_Manager_Toolkit.pyw
 ```
 
-For Python 3.12, replace `3.13` with `3.12` in the first command.
+For Python 3.12, replace `3.13` with `3.12`.
 
-## Build the portable Windows package
+## Run the tests (optional)
 
-For Python 3.13:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\build_windows.ps1 -PythonVersion 3.13
-```
-
-For Python 3.12, use `-PythonVersion 3.12`.
-
-The script creates the portable one-folder application with PyInstaller and packages it as:
-
-`dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
-
-## Run the tests
+With the source environment activated:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
 Build output, virtual environments, Python bytecode and test caches are excluded from the repository. See the project README and LICENSE/NOTICE files for feature, license and attribution details.
-
-## Run the standalone build helper
-
-A separate PowerShell helper can download the current GitHub `main` branch, detect an installed supported Python runtime, build the application, and copy the resulting ZIP to the Windows Downloads folder. Unlike the project-local build command, the helper can be started from any working directory, including `C:\Windows\System32`.

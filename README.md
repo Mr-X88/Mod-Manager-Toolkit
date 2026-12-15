@@ -13,9 +13,7 @@ It does not replace MO2 or Vortex, install itself as a Vortex extension, or act 
 - **Repository:** [Mod Manager Toolkit on GitHub](https://github.com/Mr-X88/Mod-Manager-Toolkit)
 - **Releases:** [GitHub Releases](https://github.com/Mr-X88/Mod-Manager-Toolkit/releases)
 
-The newest locally verified application source is **v0.120**. The GitHub Releases page still contains the older **v0.113** release; the v0.120 source archive has not yet been added to this repository or published as a GitHub Release asset. A ready-to-download v0.120 Windows build is therefore **not yet available from GitHub**.
-
-The verified v0.120 source archive is 4,979,481 bytes with SHA-256 `e5c519ace4bdb20a36f87b8b575e0a38467be573af5f12bb9cba40d3d0b7ed45`. The Windows release workflow is now configured for `source/Mod_Manager_Toolkit_v0.120_source.zip`. Once that exact verified archive is added, GitHub Actions will run the tests, build the portable Windows package, and publish the source and Windows ZIP as release assets. The older v0.113 release remains available until the v0.120 workflow succeeds.
+The complete **v0.120 application source is now committed directly to the main branch**. You can get the buildable project using **Code > Download ZIP** or by cloning this repository. The verified v0.120 source archive is also available on the GitHub Releases page. A ready-built Windows executable package is a separate release asset and is not implied by the source-code download.
 
 ## Find a feature
 
@@ -163,34 +161,11 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-**Current repository limitation:** the GitHub repository currently contains project documentation and the release workflow, but not the complete application source tree. Cloning this repository alone is therefore not sufficient to run or build the application.
+The complete v0.120 application source is stored directly in this repository. Use **Code > Download ZIP** or clone the repository; both provide the files required to build the application. See [BUILDING.md](BUILDING.md) for the complete instructions.
 
-The verified v0.120 archive is the current source package, but it has not yet been committed under `source/` or published as a GitHub Release asset. Once `Mod_Manager_Toolkit_v0.120_source.zip` is available there or as a release download, extract the complete source package and open PowerShell in its project root.
+Requirements: Windows 10/11, PowerShell 5.1 or later, and Python 3.12 (64-bit).
 
-Requirements: Windows 10/11, Git and Python 3.12 (64-bit recommended).
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[direct-vortex]"
-python .\Mod_Manager_Toolkit.pyw
-```
-
-Create the portable Windows build:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\build_windows.ps1 -PythonVersion 3.12
-```
-
-Run the tests:
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-See [BUILDING.md](BUILDING.md) for details. The GitHub Actions release workflow is configured for v0.120 and starts after the matching verified source archive is added.
+Create a virtual environment, install the project dependencies, and run Mod_Manager_Toolkit.pyw. To create the portable Windows package, run build_windows.ps1 with Python 3.12. Run the tests with python -m unittest discover -s tests -v.
 
 ## License, attribution and modified versions
 

@@ -1,0 +1,2 @@
+# Build tooling only; not required to run the application from source.
+PyInstaller>=6.0

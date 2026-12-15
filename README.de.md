@@ -10,9 +10,7 @@ Es ersetzt weder MO2 noch Vortex, installiert keine Vortex-Erweiterung und ist k
 
 ## Download- und Release-Status
 
-Die neueste lokal geprüfte Quellversion ist **v0.120**. Auf GitHub ist derzeit noch der ältere Release **v0.113** veröffentlicht; das v0.120-Quellarchiv wurde noch nicht in dieses Repository hochgeladen und ist noch kein GitHub-Release-Download. Ein fertiger Windows-Build v0.120 steht deshalb auf GitHub noch nicht bereit.
-
-Das geprüfte Quellarchiv v0.120 ist 4.979.481 Bytes groß; SHA-256: `e5c519ace4bdb20a36f87b8b575e0a38467be573af5f12bb9cba40d3d0b7ed45`. Der Windows-Release-Workflow ist bereits auf `source/Mod_Manager_Toolkit_v0.120_source.zip` umgestellt. Sobald genau dieses geprüfte Archiv hinzugefügt wurde, führt GitHub Actions Tests und Windows-Build aus und veröffentlicht anschließend Quellcode- und Windows-ZIP als Release-Assets. Der ältere Release v0.113 bleibt bis dahin der letzte öffentliche Download.
+Der vollständige Anwendungscode von **v0.120 ist jetzt direkt im main-Branch** enthalten. Über **Code > Download ZIP** oder durch Klonen des Repositorys erhältst du alle Dateien zum eigenen Bauen. Das geprüfte v0.120-Quellarchiv ist zusätzlich auf der GitHub-Releases-Seite verfügbar. Ein fertiges Windows-Build ist ein separates Release-Asset und nicht Bestandteil des Quellcode-Downloads.
 
 ## Funktionen schnell finden
 
@@ -146,34 +144,11 @@ Nutzer müssen die Lizenzen und Erlaubnisse der Mod-Autoren beachten. Drittanbie
 
 ## Selbst bauen
 
-**Aktuelle Einschränkung des Repositorys:** Das GitHub-Repository enthält derzeit Projektdokumentation und den Release-Workflow, aber noch nicht den vollständigen Anwendungscode. Ein bloßer Klon dieses Repositorys reicht daher noch nicht aus, um die Anwendung auszuführen oder zu bauen.
+Der vollständige Anwendungscode von v0.120 liegt direkt in diesem Repository. Über **Code > Download ZIP** oder durch Klonen erhältst du alle Dateien zum eigenen Bauen. Die vollständige Anleitung steht in [BUILDING.md](BUILDING.md).
 
-Das geprüfte v0.120-Archiv ist die aktuelle Quellversion, wurde aber noch nicht unter `source/` eingecheckt oder als GitHub-Release-Asset veröffentlicht. Sobald `Mod_Manager_Toolkit_v0.120_source.zip` dort oder als Release-Download verfügbar ist, das vollständige Quellcodepaket entpacken und PowerShell im Projektverzeichnis öffnen.
+Voraussetzungen: Windows 10/11, PowerShell 5.1 oder neuer und Python 3.12 (64 Bit).
 
-Voraussetzungen: Windows 10/11, Git und Python 3.12 (64 Bit empfohlen).
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[direct-vortex]"
-python .\Mod_Manager_Toolkit.pyw
-```
-
-Portablen Windows-Build erstellen:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\build_windows.ps1 -PythonVersion 3.12
-```
-
-Tests ausführen:
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-Weitere Details stehen in [BUILDING.md](BUILDING.md). Der GitHub-Actions-Workflow ist auf v0.120 eingestellt und startet, sobald das passende geprüfte Quellcodearchiv hinzugefügt wurde.
+Erstelle eine virtuelle Umgebung, installiere die Projektabhängigkeiten und starte Mod_Manager_Toolkit.pyw. Für das portable Windows-Build führe build_windows.ps1 mit Python 3.12 aus. Tests startest du mit python -m unittest discover -s tests -v.
 
 ## Lizenz und modifizierte Versionen
 

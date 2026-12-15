@@ -1,106 +1,108 @@
 # External platform policy and integration review
 
-**Project:** Mod Manager Toolkit · **Documented release:** 0.113 · **Update date:** 2026-12-14
+**Project:** Mod Manager Toolkit · **Reviewed release:** 0.112 · **Review date:** 2026-12-13
 
-This is a technical source-code and public-policy review, not legal advice or an approval by Nexus Mods or Vortex maintainers. Recheck the linked policies before each public release.
+This is a technical source-code and public-policy review, not legal advice or approval by Nexus Mods or Vortex maintainers. Policies can change; recheck them before each public release.
 
 ## Executive summary
 
-| Platform | Current documented state | Release impact |
+| Platform | Current state | Finding |
 |---|---|---|
-| Nexus API | The GUI API-key workflow, `MVTB_NEXUS_API_KEY` path and key-based REST lookup path described in the older review were removed. Keyless GraphQL v2 metadata access remains for selected profile/Collection data. | Do not claim Nexus approval. Verify the current AUP and public application registration/approval requirements before broad distribution. |
-| Nexus website | The automated Files-page/widget parser and automatic reachability request were removed from the documented v0.112/v0.113 changes. Version 0.113 uses a bundled offline catalog with 18 selected SSEVSS patch mappings. | The catalog is a local curated subset, not an automated Nexus scraper or a full mirror. Browser-based manual download remains user-initiated. |
-| Vortex | Uses Vortex CLI operations where supported and an offline direct LevelDB compatibility path for older Vortex state stores. | No direct prohibition was identified in the earlier review; the LevelDB path remains unofficial, version-sensitive and safety-critical. |
-| Mod-file redistribution | The Toolkit can package installed mod files locally but does not grant redistribution rights. | Do not distribute third-party mod payloads unless author permissions/licenses allow it. |
+| Nexus website | No automated Files-page, widget or Nexus HEAD requests remain in the Skyrim version workflow. The official page opens only in the user's browser after an explicit action. | The previously identified website-scraping path has been removed. |
+| Nexus API | Personal API-key UI, environment-variable support, validation and key-backed REST file lookups have been removed. Optional keyless GraphQL v2 mod-page metadata lookup remains. | No personal API keys are used. Public-application registration requirements should still be confirmed because API use remains. |
+| Vortex | Uses Vortex CLI where supported and an offline local LevelDB compatibility path for older versions. | No direct violation of the public Vortex rules reviewed was identified; direct database access remains unofficial and version-sensitive. |
+| Mod files | Mod-file transfer/backup is described in the UI as a local operation between the user's own managers on the same PC. | This notice does not grant redistribution rights; users remain responsible for mod-author licenses. |
 
-This page records the v0.113 behavior and the previously documented policy findings. The complete v0.113 application source archive is not yet present in this repository, so the v0.113 source changes have **not been independently re-audited from the repository contents**. This document is not legal advice or an approval by Nexus Mods or Vortex maintainers. Recheck the linked policies before each public release.
+## 1. Nexus Mods
 
-## 1. Nexus Mods integration
+### 1.1 Automated website access
 
-### 1.1 Current implementation as documented for v0.113
+The previous automated SSEVSS public Files-page fetch, internal `ModFilesTab` widget request and HTML/JSON response parser have been removed from the Skyrim version workflow. The former HTTP HEAD reachability probe against Nexus pages has also been removed: `test_https_source()` rejects Nexus URLs rather than sending a request.
 
-The v0.112/v0.113 project changes remove the following older paths:
+The current SSEVSS flow uses an offline file-ID catalog:
 
-- GUI entry for a Nexus API key.
-- Reading `MVTB_NEXUS_API_KEY` from the environment.
-- API-key-based REST lookups for the Skyrim Files list and related optional metadata.
-- Automated requests to the Nexus Files page and the `Core/Libs/Common/Widgets/ModFilesTab` endpoint, including HTML/JSON parsing for file IDs.
-- The automated HTTP HEAD reachability probe against the Nexus Files page.
+- `src/mo2_vortex_bridge/data/ssevss-file-id-map.json` is the bundled catalog file. It intentionally contains no guessed IDs or IDs copied from unit-test fixtures.
+- The application also reads the user's existing local `ssevss-file-id-map.json` in the Toolkit's user-data folder, preserving mappings from prior local installations.
+- When no mapping exists, a user action opens the official Nexus Files page in the normal browser. The user selects the exact patch, copies its numeric `file_id` from the URL and can enter it once in the Toolkit. After confirmation, only the store/source-version/target-version/File-ID/filename mapping is written to the local cache.
+- On later runs, the saved mapping is used without a network lookup. The Toolkit opens the official file-specific Manual Download page in the browser (`?tab=files&file_id=...&nmm=0`). It does not retrieve the mod archive through that browser link.
 
-Version 0.113 adds a bundled **offline SSEVSS patch catalog** with 18 selected source-to-target mappings (12 Steam and 6 GOG). It stores only the data required by the Skyrim Special Edition Version Manager, including the relevant Nexus mod/file identity and patch metadata. Existing user-defined File-ID mappings take precedence over built-in entries.
+Opening an official page in the user's normal browser after an explicit action is technically different from an automated page fetch and parser. Nexus Terms section 11 prohibits automated web scraping and data mining. The previously implemented automated Files-page/widget access was removed for that reason. Browser activity performed by the user is not a request sent by the Toolkit itself.
 
-The catalog is a curated local dataset, not a full copy of the 65-entry SSEVSS file listing. The Toolkit uses the bundled entries locally and does not periodically retrieve or scrape the Nexus Files page. For a known catalog entry it opens the corresponding file page in the user's browser; the user performs the manual download there. Non-catalog entries continue to use a normal browser/manual-selection path.
+Policy: https://help.nexusmods.com/article/18-terms-of-service (section 11).
 
-**Important verification limitation:** the full v0.113 source archive has not yet been committed to this GitHub repository. The removal/addition statements above reflect the recorded v0.112/v0.113 project changes and still need source-archive verification before a formal release audit.
+### 1.2 Personal API keys and remaining GraphQL usage
 
-### 1.2 Remaining API and public-application questions
+Removed from the application:
 
-The current application is still documented as using keyless Nexus GraphQL v2 for selected profile/Collection metadata. The earlier review found no evidence in the repository of Nexus application registration or approval. The fact that the API-key UI and API-key environment variable have been removed does not itself establish that GraphQL use is approved or exempt from Nexus policies.
+- The API-key entry field and related GUI settings.
+- Reading the `MVTB_NEXUS_API_KEY` environment variable.
+- API-key validation and key-backed REST lookups for optional file/dependency details.
+- The `nexus_dependencies.py` implementation and key-backed Skyrim REST download/File-list functions.
 
-Before broad public distribution, verify the current API documentation and Acceptable Use Policy, and contact Nexus support if the public-facing application registration or permission requirements are unclear. Do not describe the integration as officially approved unless Nexus has confirmed that status.
+The Toolkit therefore no longer asks for, accepts or stores a personal Nexus API key.
+
+**Remaining:** Optional profile/Collection metadata enrichment still uses `src/mo2_vortex_bridge/nexus_mod_requirements.py` and the Nexus GraphQL v2 endpoint. These requests do not require a personal API key and are made for selected mod/profile export operations. They can retrieve mod-page requirements and, when requested, mod-file identity metadata for exact mapping. This remains Nexus API usage.
+
+Nexus' API Acceptable Use Policy describes personal API keys as intended for experimentation and tolerated for development/testing or personal-use applications. For public-facing applications intended for a wider audience, the policy describes an application registration process and contacting Nexus support. Because this Toolkit still makes optional GraphQL requests, the developer should confirm with Nexus whether and how the application needs to be registered before general public distribution. Removing personal API keys does not automatically remove potential registration requirements.
 
 Policy: https://help.nexusmods.com/article/114-api-acceptable-use-policy
 
-### 1.3 User data and manual downloads
+### 1.3 Download and entitlement behavior
 
-- Keep manual downloads user-initiated in the normal browser.
-- Do not automate browser sessions, circumvent Cloudflare, bypass Premium restrictions or infer hidden CDN URLs.
-- Do not reintroduce automatic Files-page/widget scraping without written permission from Nexus.
-- Keep any future API requests bounded and rate-limit aware, and follow the current registered-application requirements if they apply.
-- Users must not share exported mod payloads unless the respective mod authors' permissions allow redistribution. Nexus Terms section 22 requires uploaders to have the rights and permissions needed for uploaded material.
-
-Policy: https://help.nexusmods.com/article/18-terms-of-service
-
-## 2. Vortex integration
+- Skyrim SSEVSS file pages are opened only in the normal browser after user action.
+- The Toolkit does not discover a hidden CDN URL or use an automated browser session to fetch a Nexus payload.
+- No intentional bypass of Nexus Premium download entitlement was identified.
+- Optional GraphQL enrichment is user-triggered and limited to selected mod IDs; it does not mirror the Nexus catalogue or host a Nexus mod database on a Toolkit server.
 
 ## 2. Vortex integration
 
 The Toolkit is a standalone Windows companion, not a Vortex extension and not an official Vortex component.
 
-For supported file-backed Vortex state, the code uses Vortex CLI commands such as --get and --merge. For older Vortex installations with a LevelDB directory under state.v2, it also has a direct local database implementation via optional plyvel-next. That path operates only after Vortex is confirmed closed and includes snapshots/backups, targeted patches, read-after-write verification and lock-file checks.
+For supported file-backed Vortex databases, the code uses Vortex CLI commands such as `--get` and `--merge`. For older Vortex versions with a LevelDB directory under `state.v2`, it also has direct local access through the optional `plyvel-next` dependency. That path is used only when Vortex is closed and includes snapshots/backups, targeted patches, read-after-write verification and lock-file checks.
 
-No public Vortex policy or license provision reviewed for this audit expressly prohibits a standalone local utility from invoking the Vortex CLI or managing a closed local Vortex database. The Toolkit does not appear to bundle Vortex itself or redistribute its source code.
+No public Vortex rule reviewed for this audit expressly prohibits a standalone local utility from invoking the Vortex CLI or managing a closed local database. The Toolkit does not bundle Vortex or redistribute its source code.
 
-**Finding: no direct Vortex policy violation was identified.** This is not official support or endorsement. Directly writing Vortex's internal LevelDB representation is an implementation-level integration, not the same as using a documented public extension API. It can become incompatible when Vortex changes its internal schema or storage engine.
+**Finding: no direct Vortex policy violation was identified.** This is not official support or endorsement. Direct LevelDB writes are an unofficial, version-sensitive compatibility layer, not a documented public extension API.
 
 Safety requirements:
 - Prefer Vortex CLI operations for supported file-backed databases.
-- Restrict direct LevelDB writes to specifically tested legacy Vortex versions.
-- Require Vortex to be fully closed.
-- Create a verified snapshot before writes and read back/verify afterward.
-- Stop safely on an unknown database format rather than guessing.
-- Do not redistribute Vortex binaries or source without following its license.
+- Limit direct LevelDB writes to specifically tested legacy Vortex versions.
+- Require Vortex to be fully closed before modifying its database.
+- Create a verified snapshot before changes and verify the data after writes.
+- Stop safely on an unknown database format.
 
 Reference: https://github.com/Nexus-Mods/Vortex
 
 ## 3. Mod files and user-generated content
 
-Collection .mods.zip files and Backup/Restore payload sidecars can contain complete third-party mods. The Toolkit's GPL license applies to Toolkit code, not to mod files created by other authors. A user's ability to download a mod does not automatically grant redistribution rights.
+Collection `.mods.zip` files and optional backup sidecars can contain third-party installed mod files. Visible notices in Transfer, Collections and Backup/Restore explain that these options are intended for local transfer and personal backup between mod managers used on the same PC. The application does not upload those mod payloads to Nexus Mods or another third-party server, and it does not publish them.
 
-Do not include third-party mod files or downloads in public GitHub Releases. Users should only share payload archives where the relevant authors' permissions and licenses allow it. Nexus Terms section 22 requires uploaders to ensure they have the rights and permissions needed for uploaded content.
+This application notice does not replace a mod license or grant redistribution rights. The Toolkit's GPL license applies to Toolkit code, not third-party mod files. Permission to download a mod does not automatically permit redistribution or public sharing. Nexus Terms require uploaders to have the rights and permissions needed for material they upload.
+
+Do not include third-party mod payloads in public GitHub releases unless the relevant rights holders explicitly allow it. Users should keep `.mods.zip` and backup sidecars local unless they have permission to share them.
+
+Policy: https://help.nexusmods.com/article/18-terms-of-service (section 22).
 
 ## 4. Release checklist
 
-Before describing Nexus integration as public-release compliant:
-- [ ] Obtain Nexus application registration or written confirmation from Nexus support.
-- [ ] Verify whether the remaining keyless GraphQL v2 use requires application registration or further approval.
-- [ ] Confirm from the complete v0.113 source archive that the Files-page/widget scraper, reachability probe and API-key paths are absent.
-- [ ] Recheck API versions and endpoints against current official documentation.
-- [ ] Keep requests bounded, user-initiated and rate-limit aware.
-- [ ] Keep API keys local and out of logs, backups and exports.
-- [ ] Keep mod payloads out of public release assets unless authors explicitly allow redistribution.
+- [x] Removed automated Nexus Files-page/widget requests and HTML/JSON parsing from the Skyrim version workflow.
+- [x] Removed automated HEAD probes against Nexus pages.
+- [x] SSEVSS File-ID mappings are loaded locally and saved locally after manual user confirmation.
+- [x] Removed personal API-key entry, environment-variable support and key-backed REST lookups.
+- [ ] Confirm with Nexus Mods whether the remaining public GraphQL API use requires application registration.
+- [x] Added a UI notice identifying mod-file transfer as a local operation between the user's own managers on the same PC.
+- [x] Added a notice that mod-author licenses and redistribution rights still apply.
 
 For Vortex:
-- [ ] Prefer Vortex CLI for supported file-backed state.
-- [ ] Limit direct LevelDB writes to tested legacy versions.
-- [ ] Close Vortex and snapshot/verify state before and after writes.
-- [ ] Abort safely on unknown database formats.
+- [ ] Limit direct LevelDB writes to specifically tested legacy Vortex versions.
+- [ ] Close Vortex and snapshot/verify its database around write operations.
+- [ ] Stop safely on unknown database formats.
 
 ## 5. Conclusion
 
-Based on the public Vortex material reviewed, the local MO2/Vortex functionality shows no obvious direct Vortex policy violation; the legacy direct database path remains unofficial and version-sensitive.
+The previous automated Nexus Files-page request and parser have been removed. Official Files/Manual Download pages are opened only in the user's normal browser after a user action; exact File IDs come from a local mapping that the user confirms once. Personal Nexus API keys are no longer used.
 
-The Nexus integration is **not yet cleared for unrestricted public use**. The previously documented website-scraping path has been removed according to the v0.112/v0.113 change record, but this still requires verification against the complete source archive. Keyless GraphQL v2 access remains, and public application registration/permission requirements have not been confirmed.
+Optional keyless GraphQL API use remains. The application should therefore not be described as unconditionally approved by Nexus; registration requirements for public use of this API should be confirmed with Nexus. No direct Vortex policy violation was found in the reviewed material, but the local LevelDB compatibility path remains unofficial and version-sensitive.
 
 ## Official sources
 

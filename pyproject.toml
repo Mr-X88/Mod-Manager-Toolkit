@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mod-manager-toolkit"
+dynamic = ["version"]
+description = "Windows toolkit for managing, transferring, backing up and maintaining mod-manager setups"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.10"
+authors = [{ name = "Mod Manager Toolkit contributors" }]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+]
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+direct-vortex = ["plyvel-next>=2.1.2; python_version >= '3.12'"]
+
+[project.scripts]
+mmt = "mo2_vortex_bridge.cli:main"
+mmt-companion = "mo2_vortex_bridge.companion_cli:main"
+mmt-vortex-gui = "mo2_vortex_bridge.gui:main"
+# Legacy command aliases retained for existing scripts.
+mvtb = "mo2_vortex_bridge.cli:main"
+mvtb-companion = "mo2_vortex_bridge.companion_cli:main"
+mvtb-vortex-gui = "mo2_vortex_bridge.gui:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mo2_vortex_bridge = ["data/*.json"]
+
+[tool.setuptools.dynamic]
+version = {attr = "mo2_vortex_bridge.version.APP_VERSION"}

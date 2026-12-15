@@ -1,0 +1,251 @@
+# MVTB Game-folder cleanup protection list — reviewed vanilla inventory
+# IMPORTANT: Only files matching KEEP entries are preserved. Other regular files
+# below the selected game folder are cleanup candidates and appear in the preview.
+# Built-in entries are limited to known files shipped by the corresponding game depots.
+# First-run user settings under Documents\My Games, caches, logs, crash dumps,
+# temporary files and mod / script-extender files are intentionally NOT protected.
+# Do not add broad *.ini, *.dll, Data/Strings/* or Data/*.bsa protection patterns.
+# Some shipped default templates (for example High.ini) are protected because they
+# are present in the official depot; user-generated settings are not.
+# Format: [game_id|variant], then require= and keep=relative/path or glob entries.
+# Every require= file must exist and is automatically protected.
+# Paths use forward slashes and are relative to the selected game installation.
+# Custom entries are preserved when MVTB upgrades this list; missing built-in keep=
+# entries are merged into existing game/store sections without replacing custom rules.
+
+[skyrimse|steam]
+require=SkyrimSE.exe
+require=steam_api64.dll
+keep=SkyrimSE.exe
+keep=SkyrimSELauncher.exe
+keep=steam_api64.dll
+keep=binkw64.dll
+keep=bink2w64.dll
+keep=High.ini
+keep=Low.ini
+keep=Medium.ini
+keep=Ultra.ini
+keep=Skyrim_Default.ini
+keep=Skyrim/SkyrimPrefs.ini
+keep=Skyrim.ccc
+keep=installscript.vdf
+keep=Data/Skyrim.esm
+keep=Data/Update.esm
+keep=Data/Dawnguard.esm
+keep=Data/HearthFires.esm
+keep=Data/Dragonborn.esm
+keep=Data/Skyrim - Animations.bsa
+keep=Data/Skyrim - Interface.bsa
+keep=Data/Skyrim - Meshes0.bsa
+keep=Data/Skyrim - Meshes1.bsa
+keep=Data/Skyrim - Misc.bsa
+keep=Data/Skyrim - Patch.bsa
+keep=Data/Skyrim - Shaders.bsa
+keep=Data/Skyrim - Sounds.bsa
+keep=Data/Skyrim - Textures0.bsa
+keep=Data/Skyrim - Textures1.bsa
+keep=Data/Skyrim - Textures2.bsa
+keep=Data/Skyrim - Textures3.bsa
+keep=Data/Skyrim - Textures4.bsa
+keep=Data/Skyrim - Textures5.bsa
+keep=Data/Skyrim - Textures6.bsa
+keep=Data/Skyrim - Textures7.bsa
+keep=Data/Skyrim - Textures8.bsa
+keep=Data/Skyrim - Voices_en0.bsa
+keep=Data/Skyrim - Voices_de0.bsa
+keep=Data/Skyrim - Voices_fr0.bsa
+keep=Data/Skyrim - Voices_it0.bsa
+keep=Data/Skyrim - Voices_es0.bsa
+keep=Data/Skyrim - Voices_ru0.bsa
+keep=Data/Skyrim - Voices_pl0.bsa
+keep=Data/Skyrim - Voices_jp0.bsa
+keep=Data/Dawnguard.bsa
+keep=Data/HearthFires.bsa
+keep=Data/Dragonborn.bsa
+keep=Data/Video/BGS_Logo.bik
+
+[skyrimse|epic]
+require=SkyrimSE.exe
+require=EOSSDK-Win64-Shipping.dll
+keep=SkyrimSE.exe
+keep=SkyrimSELauncher.exe
+keep=EOSSDK-Win64-Shipping.dll
+keep=binkw64.dll
+keep=bink2w64.dll
+keep=High.ini
+keep=Low.ini
+keep=Medium.ini
+keep=Ultra.ini
+keep=Skyrim_Default.ini
+keep=Skyrim/SkyrimPrefs.ini
+keep=Skyrim.ccc
+keep=Data/Skyrim.esm
+keep=Data/Update.esm
+keep=Data/Dawnguard.esm
+keep=Data/HearthFires.esm
+keep=Data/Dragonborn.esm
+keep=Data/Skyrim - Animations.bsa
+keep=Data/Skyrim - Interface.bsa
+keep=Data/Skyrim - Meshes0.bsa
+keep=Data/Skyrim - Meshes1.bsa
+keep=Data/Skyrim - Misc.bsa
+keep=Data/Skyrim - Patch.bsa
+keep=Data/Skyrim - Shaders.bsa
+keep=Data/Skyrim - Sounds.bsa
+keep=Data/Skyrim - Textures0.bsa
+keep=Data/Skyrim - Textures1.bsa
+keep=Data/Skyrim - Textures2.bsa
+keep=Data/Skyrim - Textures3.bsa
+keep=Data/Skyrim - Textures4.bsa
+keep=Data/Skyrim - Textures5.bsa
+keep=Data/Skyrim - Textures6.bsa
+keep=Data/Skyrim - Textures7.bsa
+keep=Data/Skyrim - Textures8.bsa
+keep=Data/Skyrim - Voices_en0.bsa
+keep=Data/Skyrim - Voices_de0.bsa
+keep=Data/Skyrim - Voices_fr0.bsa
+keep=Data/Skyrim - Voices_it0.bsa
+keep=Data/Skyrim - Voices_es0.bsa
+keep=Data/Skyrim - Voices_ru0.bsa
+keep=Data/Skyrim - Voices_pl0.bsa
+keep=Data/Skyrim - Voices_jp0.bsa
+keep=Data/Dawnguard.bsa
+keep=Data/HearthFires.bsa
+keep=Data/Dragonborn.bsa
+keep=Data/Video/BGS_Logo.bik
+
+[skyrimvr|steam]
+require=SkyrimVR.exe
+require=steam_api64.dll
+keep=SkyrimVR.exe
+keep=steam_api64.dll
+keep=atimgpud.dll
+keep=binkw64.dll
+# Skyrim.ini is shipped in the official Skyrim VR depot (unlike the user-generated
+# Skyrim.ini under Documents\My Games\\Skyrim VR, which is outside this game folder).
+keep=Skyrim.ini
+keep=Data/Skyrim.esm
+keep=Data/Update.esm
+keep=Data/Dawnguard.esm
+keep=Data/HearthFires.esm
+keep=Data/Dragonborn.esm
+keep=Data/Skyrim - Animations.bsa
+keep=Data/Skyrim - Interface.bsa
+keep=Data/Skyrim - Meshes0.bsa
+keep=Data/Skyrim - Meshes1.bsa
+keep=Data/Skyrim - Misc.bsa
+keep=Data/Skyrim - Patch.bsa
+keep=Data/Skyrim - Shaders.bsa
+keep=Data/Skyrim - Sounds.bsa
+keep=Data/Skyrim - Textures0.bsa
+keep=Data/Skyrim - Textures1.bsa
+keep=Data/Skyrim - Textures2.bsa
+keep=Data/Skyrim - Textures3.bsa
+keep=Data/Skyrim - Textures4.bsa
+keep=Data/Skyrim - Textures5.bsa
+keep=Data/Skyrim - Textures6.bsa
+keep=Data/Skyrim - Textures7.bsa
+keep=Data/Skyrim - Textures8.bsa
+keep=Data/Skyrim - Voices_en0.bsa
+keep=Data/Dawnguard.bsa
+keep=Data/HearthFires.bsa
+keep=Data/Dragonborn.bsa
+keep=Data/Video/BGS_Logo.bik
+keep=Data/Interface/Translate_*.txt
+keep=Data/Strings/Skyrim_*.STRINGS
+keep=Data/Strings/Skyrim_*.ILSTRINGS
+keep=Data/Strings/Skyrim_*.DLSTRINGS
+keep=Data/Strings/Dawnguard_*.STRINGS
+keep=Data/Strings/Dawnguard_*.ILSTRINGS
+keep=Data/Strings/Dawnguard_*.DLSTRINGS
+keep=Data/Strings/HearthFires_*.STRINGS
+keep=Data/Strings/HearthFires_*.ILSTRINGS
+keep=Data/Strings/HearthFires_*.DLSTRINGS
+keep=Data/Strings/Dragonborn_*.STRINGS
+keep=Data/Strings/Dragonborn_*.ILSTRINGS
+keep=Data/Strings/Dragonborn_*.DLSTRINGS
+keep=Data/Strings/Update_*.STRINGS
+keep=Data/Strings/Update_*.ILSTRINGS
+keep=Data/Strings/Update_*.DLSTRINGS
+keep=Data/Strings/dragonborn_polish.strings
+keep=Data/Strings/dragonborn_polish.ilstrings
+keep=Data/Strings/dragonborn_polish.dlstrings
+
+[skyrim|steam]
+require=TESV.exe
+require=steam_api.dll
+keep=TESV.exe
+keep=SkyrimLauncher.exe
+keep=steam_api.dll
+keep=atimgpud.dll
+keep=binkw32.dll
+keep=high.ini
+keep=low.ini
+keep=medium.ini
+keep=VeryHigh.ini
+keep=Skyrim/SkyrimPrefs.ini
+keep=installscript.vdf
+keep=Data/Skyrim.esm
+keep=Data/Update.esm
+keep=Data/Update.bsa
+keep=Data/Dawnguard.esm
+keep=Data/HearthFires.esm
+keep=Data/Dragonborn.esm
+keep=Data/Skyrim - Animations.bsa
+keep=Data/Skyrim - Interface.bsa
+keep=Data/Skyrim - Meshes.bsa
+keep=Data/Skyrim - Misc.bsa
+keep=Data/Skyrim - Shaders.bsa
+keep=Data/Skyrim - Sounds.bsa
+keep=Data/Skyrim - Textures.bsa
+keep=Data/Skyrim - Voices_*.bsa
+keep=Data/Dawnguard.bsa
+keep=Data/HearthFires.bsa
+keep=Data/Dragonborn.bsa
+keep=Data/Video/BGS_Logo.bik
+
+[falloutnv|steam]
+require=FalloutNV.exe
+require=steam_api.dll
+keep=FalloutNV.exe
+keep=FalloutNVLauncher.exe
+keep=steam_api.dll
+keep=GDFFalloutNV.dll
+keep=atimgpud.dll
+keep=binkw32.dll
+keep=libvorbis.dll
+keep=libvorbisfile.dll
+keep=Fallout_default.ini
+keep=VeryHigh.ini
+keep=high.ini
+keep=medium.ini
+keep=low.ini
+keep=installscript.vdf
+keep=Data/FalloutNV.esm
+keep=Data/DeadMoney.esm
+keep=Data/HonestHearts.esm
+keep=Data/OldWorldBlues.esm
+keep=Data/LonesomeRoad.esm
+keep=Data/GunRunnersArsenal.esm
+keep=Data/CaravanPack.esm
+keep=Data/ClassicPack.esm
+keep=Data/MercenaryPack.esm
+keep=Data/TribalPack.esm
+keep=Data/Fallout - *.bsa
+keep=Data/DeadMoney - *.bsa
+keep=Data/HonestHearts - *.bsa
+keep=Data/OldWorldBlues - *.bsa
+keep=Data/LonesomeRoad - *.bsa
+
+# Add-on protection uses its own category and does not affect game/store detection.
+# These are official optional Skyrim SE Anniversary / Creation Club / Marketplace assets.
+[addon|skyrimse|anniversary_edition]
+name=Skyrim Anniversary Edition / Creation Club / Marketplace
+keep=Data/cc*
+keep=Data/_ResourcePack.bsa
+keep=Data/_ResourcePack.esl
+keep=Data/MarketplaceTextures.bsa
+
+# Generated user settings, caches, logs and crash dumps are intentionally not
+# protected. Skyrim SE first-run user settings belong under Documents\My Games,
+# outside the selected game installation. No wildcard protects arbitrary INI/DLL files.

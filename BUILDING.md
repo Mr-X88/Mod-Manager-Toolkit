@@ -1,54 +1,42 @@
-# Building Mod Manager Toolkit on Windows
+# Building Mod Manager Toolkit from the GitHub repository
 
-## Current repository status
-
-The GitHub repository currently contains the project documentation and release automation. The complete application source archive `source/Mod_Manager_Toolkit_v0.120_source.zip` has not yet been added, so this repository checkout alone cannot currently build the application.
-
-Once the verified v0.120 source archive is committed under `source/`, the Windows release workflow will extract it, install dependencies, run the tests, build the portable package, and publish both ZIP assets as a GitHub Release.
+The complete Mod Manager Toolkit v0.120 application source is stored directly in the repository root. You can build from either a Git clone or the ZIP downloaded using Code > Download ZIP.
 
 ## Requirements
 
 - Windows 10 or Windows 11
-- Python 3.12 (64-bit recommended)
+- Python 3.12, 64-bit
 - PowerShell 5.1 or later
-- Git
+- Internet access to install Python dependencies
 
-## Build locally from the complete source archive
+## Get the source
 
-Extract the complete source archive and open PowerShell in the extracted project root:
+Either clone the repository:
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e ".[direct-vortex]"
-python .\Mod_Manager_Toolkit.pyw
-```
+    git clone https://github.com/Mr-X88/Mod-Manager-Toolkit.git
+    cd Mod-Manager-Toolkit
 
-Create the portable Windows build:
+Or use Code > Download ZIP, extract the archive, and open PowerShell in the extracted project directory.
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\build_windows.ps1 -PythonVersion 3.12
-```
+## Install and run from source
 
-The build script creates an isolated build environment, installs the application and build dependencies, runs PyInstaller in one-folder mode, copies required data and license notices, and creates:
+    py -3.12 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip setuptools wheel
+    python -m pip install -e ".[direct-vortex]"
+    python .\Mod_Manager_Toolkit.pyw
 
-`dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
+## Build the portable Windows package
 
-Extract the complete folder before running the executable.
+    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+    .\build_windows.ps1 -PythonVersion 3.12
 
-## Run tests
+The script creates the portable one-folder application with PyInstaller and packages it as:
 
-```powershell
-python -m unittest discover -s tests -v
-```
+    dist\Mod-Manager-Toolkit-v0.120-Windows-x64.zip
 
-## Automated GitHub release
+## Run the tests
 
-The workflow at `.github/workflows/windows-release.yml` runs when `source/Mod_Manager_Toolkit_v0.113_source.zip` is added to the `main` branch, or by manual dispatch. It extracts the source archive, installs Python 3.12, runs the test suite, creates the portable Windows build, and publishes these assets:
+    python -m unittest discover -s tests -v
 
-- `Mod-Manager-Toolkit-v0.120-Windows-x64.zip`
-- `Mod-Manager-Toolkit-v0.120-source.zip`
-
-It uses the repository-scoped `GITHUB_TOKEN` with `contents: write` permission. A release is created only after the workflow has successfully built and tested the assets.
+Build output, virtual environments, Python bytecode and test caches are excluded from the repository. See the project README and LICENSE/NOTICE files for feature, license and attribution details.

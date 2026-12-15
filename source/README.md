@@ -1,11 +1,7 @@
-# Version 0.120 source package
+# Version 0.120 application source
 
-Place the complete, verified v0.120 application source archive here using this exact filename:
+The complete v0.120 application source is now stored directly in the repository root.
 
-`Mod_Manager_Toolkit_v0.120_source.zip`
+Use Code > Download ZIP or clone the repository, then follow ../BUILDING.md to install dependencies, run the application, execute tests, or create the portable Windows build.
 
-The archive is not present in this repository yet. Do not add a placeholder or an incomplete package under this name: the workflow will treat it as the authoritative source for the Windows release.
-
-After the verified archive is committed to this folder, the Windows release workflow extracts it, runs the full test suite, builds the portable Windows application, and publishes both the Windows ZIP and source ZIP to GitHub Releases.
-
-Do not put the ready-built Windows ZIP here; the workflow creates that file itself.
+The original verified source archive remains available in the GitHub Releases section.

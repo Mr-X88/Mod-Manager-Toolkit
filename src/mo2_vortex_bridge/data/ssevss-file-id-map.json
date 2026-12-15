@@ -1,0 +1,149 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "store": "gog",
+      "source_version": "1.6.1170",
+      "target_version": "1.6.659",
+      "file_id": "830792",
+      "file_name": "GOG-1.6.1170-To-1.6.659",
+      "size_label": "108.3MB"
+    },
+    {
+      "store": "gog",
+      "source_version": "1.6.1179",
+      "target_version": "1.6.659",
+      "file_id": "830711",
+      "file_name": "GOG-1.6.1179-To-1.6.659",
+      "size_label": "104.8MB"
+    },
+    {
+      "store": "gog",
+      "source_version": "1.6.659",
+      "target_version": "1.6.1170",
+      "file_id": "830800",
+      "file_name": "GOG-1.6.659-To-1.6.1170",
+      "size_label": "551.6MB"
+    },
+    {
+      "store": "gog",
+      "source_version": "1.6.1179",
+      "target_version": "1.6.1170",
+      "file_id": "830794",
+      "file_name": "GOG-1.6.1179-To-1.6.1170",
+      "size_label": "8.8MB"
+    },
+    {
+      "store": "gog",
+      "source_version": "1.6.659",
+      "target_version": "1.6.1179",
+      "file_id": "830729",
+      "file_name": "GOG-1.6.659-To-1.6.1179",
+      "size_label": "548.3MB"
+    },
+    {
+      "store": "gog",
+      "source_version": "1.6.1170",
+      "target_version": "1.6.1179",
+      "file_id": "830793",
+      "file_name": "GOG-1.6.1170-To-1.6.1179",
+      "size_label": "8.8MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.640",
+      "target_version": "1.5.97",
+      "file_id": "830767",
+      "file_name": "Steam-1.6.640-To-1.5.97",
+      "size_label": "675.6MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.1170",
+      "target_version": "1.5.97",
+      "file_id": "830732",
+      "file_name": "Steam-1.6.1170-To-1.5.97",
+      "size_label": "755.7MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.7.104",
+      "target_version": "1.5.97",
+      "file_id": "830019",
+      "file_name": "Steam-1.7.104-To-1.5.97",
+      "size_label": "1.7GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.5.97",
+      "target_version": "1.6.640",
+      "file_id": "830788",
+      "file_name": "Steam-1.5.97-To-1.6.640",
+      "size_label": "1.6GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.1170",
+      "target_version": "1.6.640",
+      "file_id": "830048",
+      "file_name": "Steam-1.6.1170-To-1.6.640",
+      "size_label": "125.6MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.7.104",
+      "target_version": "1.6.640",
+      "file_id": "830001",
+      "file_name": "Steam-1.7.104-To-1.6.640",
+      "size_label": "1.1GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.5.97",
+      "target_version": "1.6.1170",
+      "file_id": "830777",
+      "file_name": "Steam-1.5.97-To-1.6.1170",
+      "size_label": "2.1GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.640",
+      "target_version": "1.6.1170",
+      "file_id": "830765",
+      "file_name": "Steam-1.6.640-To-1.6.1170",
+      "size_label": "568.0MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.7.104",
+      "target_version": "1.6.1170",
+      "file_id": "829987",
+      "file_name": "Steam-1.7.104-To-1.6.1170",
+      "size_label": "1,023.9MB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.5.97",
+      "target_version": "1.7.104",
+      "file_id": "830772",
+      "file_name": "Steam-1.5.97-To-1.7.104",
+      "size_label": "3.0GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.640",
+      "target_version": "1.7.104",
+      "file_id": "830761",
+      "file_name": "Steam-1.6.640-To-1.7.104",
+      "size_label": "1.5GB"
+    },
+    {
+      "store": "steam",
+      "source_version": "1.6.1170",
+      "target_version": "1.7.104",
+      "file_id": "830042",
+      "file_name": "Steam-1.6.1170-To-1.7.104",
+      "size_label": "1,006.0MB"
+    }
+  ]
+}

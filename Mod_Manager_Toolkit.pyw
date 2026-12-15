@@ -1,9 +1,8 @@
-"""Windows GUI entry point and optional one-file source-build bootstrap.
+"""Windows GUI entry point and standalone source/build bootstraps.
 
-Normal use starts the Mod Manager Toolkit GUI. The special
---build-bootstrap mode is self-contained and uses only the Python standard
-library to find/select Python 3.12 or 3.13 x64, download the source, and start
-the PowerShell build script in a visible build window.
+Normal use starts the Mod Manager Toolkit GUI. --package-source creates a
+source-only ZIP from one pinned GitHub main commit. --build-bootstrap starts
+the portable Windows application build.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
@@ -429,6 +428,187 @@ def _run_build_bootstrap() -> int:
     return 0
 
 
+
+SOURCE_PACKAGE_ROOT_FILES = frozenset({
+    ".gitattributes", ".gitignore", "BUILDING.md", "CONTRIBUTING.md",
+    "FORKING.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md",
+    "README.md", "THIRD_PARTY_NOTICES.md", "UPSTREAM_REPOSITORY_URL.txt",
+    "build_latest.ps1", "build_windows.ps1", "pyproject.toml",
+    "requirements-build.txt",
+})
+SOURCE_PACKAGE_PREFIXES = (
+    ".github/workflows/", "cleanup_rules/", "docs/", "languages/", "src/", "tests/",
+)
+SOURCE_PACKAGE_EXCLUDED_PATHS = frozenset({
+    "README.de.md", "BUILDING_SIMPLE_DE.md", "docs/POLICY_COMPLIANCE.de.md",
+})
+SOURCE_PACKAGE_REQUIRED_PATHS = frozenset({
+    "BUILDING.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md",
+    "README.md", "build_windows.ps1", "pyproject.toml",
+    "src/mo2_vortex_bridge/gui.py", "src/mo2_vortex_bridge/version.py",
+    "languages/en.json", "languages/de.json",
+    "cleanup_rules/gamefolder_protection.txt", "docs/FEATURES.md",
+    "docs/POLICY_COMPLIANCE.md", "tests/test_localization.py",
+    "tests/test_source_package_bootstrap.py", ".github/workflows/build-windows.yml",
+})
+
+
+def _source_package_relative_path(archive_member: str, archive_root: str) -> str | None:
+    from pathlib import PurePosixPath
+    normalized = str(archive_member).replace("\\", "/")
+    if "//" in normalized:
+        return None
+    member = PurePosixPath(normalized)
+    parts = member.parts
+    if member.is_absolute() or len(parts) < 2 or parts[0] != archive_root:
+        return None
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    relative = "/".join(parts[1:])
+    if relative in SOURCE_PACKAGE_EXCLUDED_PATHS or relative.endswith(".de.md"):
+        return None
+    if any(part in {".git", ".venv", ".build-venv", ".build-temp",
+                    "__pycache__", ".pytest_cache", ".mypy_cache",
+                    ".ruff_cache", "build", "dist"} for part in parts[1:-1]):
+        return None
+    if PurePosixPath(relative).suffix.casefold() in {".pyc", ".pyo"}:
+        return None
+    if relative in SOURCE_PACKAGE_ROOT_FILES or relative.startswith(SOURCE_PACKAGE_PREFIXES):
+        return relative
+    return None
+
+
+def _run_source_package_bootstrap() -> int:
+    """Create a source-only ZIP from one immutable snapshot of GitHub main."""
+    import hashlib
+    import json
+    import os
+    import re
+    import stat
+    import tempfile
+    import urllib.request
+    import zipfile
+    import tkinter as tk
+    from pathlib import PurePosixPath
+    from tkinter import filedialog
+
+    repository = "Mr-X88/Mod-Manager-Toolkit"
+    try:
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{repository}/commits/main",
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "Mod-Manager-Toolkit-source-package"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            commit = json.load(response).get("sha", "")
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            raise RuntimeError("GitHub did not return a valid main commit SHA.")
+
+        with tempfile.TemporaryDirectory(prefix="mmt-source-package-") as temp:
+            archive_path = Path(temp) / "source.zip"
+            request = urllib.request.Request(
+                f"https://codeload.github.com/{repository}/zip/{commit}",
+                headers={"User-Agent": "Mod-Manager-Toolkit-source-package"},
+            )
+            with urllib.request.urlopen(request, timeout=120) as response:
+                with archive_path.open("wb") as target:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        target.write(chunk)
+                        if target.tell() > 100 * 1024 * 1024:
+                            raise RuntimeError("Repository archive exceeds the 100 MB safety limit.")
+
+            selected = {}
+            with zipfile.ZipFile(archive_path) as source:
+                entries = source.infolist()
+                roots = {PurePosixPath(e.filename.replace("\\", "/")).parts[0]
+                         for e in entries
+                         if len(PurePosixPath(e.filename.replace("\\", "/")).parts) > 1}
+                if len(roots) != 1:
+                    raise RuntimeError("The GitHub archive has no unique project root.")
+                archive_root = next(iter(roots))
+                for entry in entries:
+                    if entry.is_dir():
+                        continue
+                    relative = _source_package_relative_path(entry.filename, archive_root)
+                    if relative is None:
+                        continue
+                    mode = (entry.external_attr >> 16) & 0xFFFF
+                    if stat.S_ISLNK(mode):
+                        raise RuntimeError(f"Symbolic links are not allowed: {relative}")
+                    if relative in selected:
+                        raise RuntimeError(f"Duplicate source path: {relative}")
+                    selected[relative] = source.read(entry)
+
+        missing = sorted(SOURCE_PACKAGE_REQUIRED_PATHS - selected.keys())
+        if missing:
+            raise RuntimeError("Required source files are missing:\n" + "\n".join(missing))
+        version_match = re.search(
+            rb'(?m)^APP_VERSION\s*=\s*["\']([^"\']+)["\']',
+            selected["src/mo2_vortex_bridge/version.py"],
+        )
+        if not version_match:
+            raise RuntimeError("Could not read the application version.")
+        version = version_match.group(1).decode("ascii")
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            output = filedialog.asksaveasfilename(
+                parent=root,
+                title="Save source-only ZIP package",
+                initialdir=str(Path.home() / "Downloads"),
+                initialfile=f"Mod_Manager_Toolkit_v{version}_source.zip",
+                defaultextension=".zip",
+                filetypes=[("ZIP archives", "*.zip")],
+            )
+        finally:
+            root.destroy()
+        if not output:
+            return 1
+
+        destination = Path(output).expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=destination.name + ".", suffix=".tmp",
+            dir=destination.parent, delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            with zipfile.ZipFile(temporary_path, "w", zipfile.ZIP_DEFLATED,
+                                 compresslevel=9, allowZip64=True) as package:
+                for relative, data in sorted(selected.items()):
+                    info = zipfile.ZipInfo(
+                        "Mod-Manager-Toolkit/" + relative,
+                        date_time=(2020, 1, 1, 0, 0, 0),
+                    )
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | 0o644) << 16
+                    package.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED,
+                                     compresslevel=9)
+            os.replace(temporary_path, destination)
+        finally:
+            if temporary_path.exists():
+                temporary_path.unlink()
+
+        digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+        checksum_path = Path(str(destination) + ".sha256")
+        checksum_path.write_text(f"{digest}  {destination.name}\n", encoding="ascii")
+        _show_bootstrap_message(
+            "info", "Source package created",
+            f"Archive: {destination}\nFiles: {len(selected)}\nCommit: {commit}\n"
+            f"SHA256: {digest}\nChecksum: {checksum_path}\n\n"
+            "Source only: no EXE and no bundled Python runtime.",
+        )
+        return 0
+    except Exception as exc:
+        _show_bootstrap_message("error", "Source package creation failed", str(exc))
+        return 2
+
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 SOURCE_DIRECTORY = PROJECT_ROOT / "src"
 source_text = str(SOURCE_DIRECTORY)
@@ -436,6 +616,8 @@ if source_text not in sys.path:
     sys.path.insert(0, source_text)
 
 if __name__ == "__main__":
+    if "--package-source" in sys.argv[1:]:
+        raise SystemExit(_run_source_package_bootstrap())
     if "--build-bootstrap" in sys.argv[1:]:
         raise SystemExit(_run_build_bootstrap())
 

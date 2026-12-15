@@ -559,7 +559,7 @@ def _run_source_package_bootstrap() -> int:
             output = filedialog.asksaveasfilename(
                 parent=root,
                 title="Save source-only ZIP package",
-                initialdir=str(Path.home() / "Downloads"),
+                initialdir=str((Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else Path.home()),
                 initialfile=f"Mod_Manager_Toolkit_v{version}_source.zip",
                 defaultextension=".zip",
                 filetypes=[("ZIP archives", "*.zip")],

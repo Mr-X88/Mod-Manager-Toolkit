@@ -249,7 +249,10 @@ def _choose_build_python(options: list[dict[str, object]]) -> dict[str, object] 
     table.column("version", width=120, stretch=False)
     table.column("architecture", width=100, stretch=False)
     table.column("path", width=490, stretch=True)
-    table.pack(fill="both", expand=True)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+    table.configure(yscrollcommand=scrollbar.set)
+    table.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
 
     entries: dict[str, dict[str, object]] = {}
     for index, option in enumerate(options):
@@ -400,7 +403,6 @@ def _run_build_bootstrap() -> int:
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-NoExit",
                 "-Command",
                 command,
             ],

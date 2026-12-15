@@ -67,6 +67,6 @@ python -m unittest discover -s tests -v
 
 Build output, virtual environments, Python bytecode and test caches are excluded from the repository. See the project README and LICENSE/NOTICE files for feature, license and attribution details.
 
-## Build directly from PowerShell in any folder
+## Run the standalone build helper
 
-The helper script `Build-Mod-Manager-Toolkit.ps1` downloads the current GitHub `main` branch, detects an installed supported Python runtime, builds the application, and copies the resulting ZIP to the Windows Downloads folder. It is designed to work even when PowerShell starts in `C:\Windows\System32`.
+A separate PowerShell helper can download the current GitHub `main` branch, detect an installed supported Python runtime, build the application, and copy the resulting ZIP to the Windows Downloads folder. Unlike the project-local build command, the helper can be started from any working directory, including `C:\Windows\System32`.

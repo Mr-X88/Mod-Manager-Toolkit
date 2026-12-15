@@ -125,7 +125,7 @@ function Resolve-PythonExecutable {
         }
     }
 
-    $Matches = New-Object System.Collections.Generic.List[object]
+    $CandidateMatches = New-Object System.Collections.Generic.List[object]
     foreach ($CandidatePath in (Get-InstalledPythonPaths)) {
         $Info = Get-PythonRuntimeInfo -Executable $CandidatePath
         if (-not $Info) {
@@ -138,15 +138,15 @@ function Resolve-PythonExecutable {
             continue
         }
 
-        $Matches.Add([PSCustomObject]@{
+        $CandidateMatches.Add([PSCustomObject]@{
             Executable = [string]$Info.executable
             Version = [string]$Info.version
             Bits = [int]$Info.bits
         })
     }
 
-    if ($Matches.Count -gt 0) {
-        return ($Matches | Sort-Object @{ Expression = { if ($_.Version -eq "3.13") { 0 } else { 1 } } } | Select-Object -First 1)
+    if ($CandidateMatches.Count -gt 0) {
+        return ($CandidateMatches | Sort-Object @{ Expression = { if ($_.Version -eq "3.13") { 0 } else { 1 } } } | Select-Object -First 1)
     }
 
     # The Python Launcher is an optional fallback, not a build requirement.

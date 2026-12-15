@@ -26,7 +26,7 @@ This project may also be relevant when searching for:
 - **Mod manager backup and restore:** save and restore MO2/Vortex manager state, with optional separate archives for installed mod files and downloads.
 - **Skyrim SE version manager / Skyrim downgrade and upgrade patches:** manage supported Skyrim Special Edition versions and compatible Steam/GOG patch pairs.
 
-A bilingual feature overview is available in [docs/FEATURES.md](docs/FEATURES.md).
+A feature and search overview is available in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Latest changes in v0.120
 
@@ -161,9 +161,9 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-The detailed English Windows build documentation is [BUILDING.md](BUILDING.md). The beginner one-line German quick-start is [BUILDING_SIMPLE_DE.md](BUILDING_SIMPLE_DE.md).
+The English Windows build documentation is [BUILDING.md](BUILDING.md). It describes two independent outputs: the portable Windows application (EXE plus runtime files) and a source-only ZIP package. The source-package mode collects approved source files from one pinned GitHub `main` commit and includes a SHA256 sidecar. It does not create an EXE or bundle a Python runtime.
 
-Both local build methods use the latest source from the GitHub main branch and create the portable Windows application on the user's PC. They do not download the v0.120 release ZIP or a prebuilt executable. A separate GitHub Actions workflow also builds the Windows package and uploads it as a temporary Actions artifact.
+The `.pyw` bootstrap provides one-line and manual instructions for both workflows. The Windows application build uses PyInstaller; source packaging uses only the Python standard library and Tcl/Tk.
 
 ## License, attribution and modified versions
 

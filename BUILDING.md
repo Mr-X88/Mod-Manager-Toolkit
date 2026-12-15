@@ -65,7 +65,7 @@ The command does not pipe downloaded text into Invoke-Expression. It saves the .
 
 The source-package mode is separate from the PyInstaller application build. It creates a source-only ZIP. **It does not run PyInstaller, create an EXE, install project dependencies or bundle Python.**
 
-The `.pyw` bootstrap resolves the current `main` branch to one exact commit SHA, downloads that immutable snapshot, selects files through an explicit allowlist, verifies required source/resources, and creates a ZIP plus a SHA256 sidecar.
+The `.pyw` bootstrap resolves the current `main` branch to one exact commit SHA, downloads that immutable snapshot, selects files through an explicit allowlist, verifies required source/resources, and creates a ZIP plus a SHA256 sidecar. Commit lookup tries GitHub's Git-ref endpoint first, then the commit and branch endpoints as fallbacks. If GitHub cannot supply a valid SHA, the error includes the endpoint, HTTP status or API response details so rate limits and connectivity issues can be identified.
 
 The archive includes the application entry point, `src/`, `languages/` (including `languages/de.json`), `cleanup_rules/`, `docs/`, `tests/`, the Windows workflow, build files, project metadata, licenses and English documentation. It excludes executables, PyInstaller output, Python runtimes, virtual environments, caches, Git internals and duplicate German project documentation.
 

@@ -47,6 +47,13 @@ jobs:
           python -m py_compile .\Mod_Manager_Toolkit.pyw
           python -c "import runpy; state=runpy.run_path('Mod_Manager_Toolkit.pyw', run_name='mmt_bootstrap_check'); found=state['_find_build_pythons'](); print(found); assert any(item['minor'] == '3.13' and item['bits'] == 64 for item in found), 'Python 3.13 x64 was not detected.'"
 
+      - name: Test source package file selection
+        run: |
+          python -m unittest discover -s tests -p "test_source_package_bootstrap.py" -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "The source package selection tests failed."
+          }
+
       - name: Check PowerShell script syntax
         run: |
           $scriptFiles = Get-ChildItem -LiteralPath . -Filter "*.ps1" -File -Recurse |

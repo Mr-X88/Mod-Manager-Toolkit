@@ -26,29 +26,8 @@ $BuildSucceeded = $false
 try {
     Write-Host ""
     Write-Host "Mod Manager Toolkit - latest source build" -ForegroundColor Cyan
-    Write-Host "Checking Python..." -ForegroundColor Cyan
-
-    $PythonLauncher = Get-Command -Name "py.exe" -ErrorAction SilentlyContinue
-    if (-not $PythonLauncher) {
-        throw "Python Launcher (py.exe) was not found. Install Python 3.12 or 3.13 (64-bit) with the Python Launcher, then reopen PowerShell."
-    }
-
-    $PythonList = & $PythonLauncher.Source -0p 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not list Python installations with py.exe -0p."
-    }
-
-    $SupportedPython = @("3.12", "3.13") |
-        Where-Object {
-            $PythonList -match ("(?<!\d)" + [regex]::Escape($_) + "(?!\d)")
-        } |
-        Select-Object -First 1
-
-    if (-not $SupportedPython) {
-        throw "Python 3.12 or 3.13 (64-bit) was not found. Install one of these versions with the Python Launcher."
-    }
-
-    Write-Host "Python selected: $SupportedPython" -ForegroundColor Green
+    Write-Host "Python selection will be handled by build_windows.ps1." -ForegroundColor Cyan
+    Write-Host "The Python Launcher (py.exe) is optional; a registered Python 3.12 or 3.13 x64 installation is sufficient." -ForegroundColor DarkGray
     Write-Host "Downloading the current source from GitHub branch main..." -ForegroundColor Cyan
 
     New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
@@ -105,7 +84,7 @@ try {
 
     # The build script throws on failed native build steps. Do not inspect
     # LASTEXITCODE here: it can contain a stale value after a PowerShell script.
-    & $BuildScript -PythonVersion $SupportedPython
+    & $BuildScript -PythonVersion "Auto"
 
     $DownloadsRoot = $null
     $DownloadsRegistryPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"

@@ -478,10 +478,76 @@ def _source_package_relative_path(archive_member: str, archive_root: str) -> str
     return None
 
 
+def _extract_github_commit_sha(payload: object) -> str | None:
+    """Extract a 40-character commit SHA from supported GitHub REST responses."""
+    import re
+
+    if not isinstance(payload, dict):
+        return None
+    candidates = (
+        payload.get("sha"),
+        (payload.get("object") or {}).get("sha") if isinstance(payload.get("object"), dict) else None,
+        (payload.get("commit") or {}).get("sha") if isinstance(payload.get("commit"), dict) else None,
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and re.fullmatch(r"[0-9a-fA-F]{40}", candidate):
+            return candidate.lower()
+    return None
+
+
+def _resolve_github_main_commit(repository: str) -> str:
+    """Resolve main through GitHub's ref, commit and branch endpoints."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    endpoints = (
+        ("git ref", f"https://api.github.com/repos/{repository}/git/ref/heads/main"),
+        ("commit", f"https://api.github.com/repos/{repository}/commits/main"),
+        ("branch", f"https://api.github.com/repos/{repository}/branches/main"),
+    )
+    failures = []
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "Mod-Manager-Toolkit-source-package",
+    }
+    for endpoint_name, url in endpoints:
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.load(response)
+            sha = _extract_github_commit_sha(payload)
+            if sha:
+                return sha
+            if isinstance(payload, dict):
+                api_message = payload.get("message")
+                keys = ", ".join(sorted(str(key) for key in payload.keys())[:12])
+                failures.append(
+                    f"{endpoint_name} endpoint returned no commit SHA"
+                    + (f" (GitHub: {api_message})" if api_message else "")
+                    + (f" (response fields: {keys})" if keys else "")
+                )
+            else:
+                failures.append(f"{endpoint_name} endpoint returned an unexpected response type")
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(1200).decode("utf-8", errors="replace")
+            except Exception:
+                detail = str(exc)
+            failures.append(f"{endpoint_name} endpoint returned HTTP {exc.code}: {detail[:500]}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            failures.append(f"{endpoint_name} endpoint failed: {exc}")
+
+    raise RuntimeError(
+        "GitHub could not provide the main-branch commit SHA. "
+        + " | ".join(failures)
+    )
+
+
 def _run_source_package_bootstrap() -> int:
     """Create a source-only ZIP from one immutable snapshot of GitHub main."""
     import hashlib
-    import json
     import os
     import re
     import stat
@@ -494,15 +560,7 @@ def _run_source_package_bootstrap() -> int:
 
     repository = "Mr-X88/Mod-Manager-Toolkit"
     try:
-        request = urllib.request.Request(
-            f"https://api.github.com/repos/{repository}/commits/main",
-            headers={"Accept": "application/vnd.github+json",
-                     "User-Agent": "Mod-Manager-Toolkit-source-package"},
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            commit = json.load(response).get("sha", "")
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
-            raise RuntimeError("GitHub did not return a valid main commit SHA.")
+        commit = _resolve_github_main_commit(repository)
 
         with tempfile.TemporaryDirectory(prefix="mmt-source-package-") as temp:
             archive_path = Path(temp) / "source.zip"

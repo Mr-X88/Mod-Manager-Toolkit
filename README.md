@@ -161,11 +161,9 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-The complete v0.120 application source is stored directly in this repository. Use **Code > Download ZIP** or clone the repository; both provide the files required to build the application. See [BUILDING.md](BUILDING.md) for the complete instructions.
+Use the one-paste PowerShell quick-start in [BUILDING.md](BUILDING.md) to build the **latest source on the GitHub main branch**. You can paste it from any PowerShell working directory; no Git installation or manual repository extraction is required.
 
-Requirements: Windows 10/11, PowerShell 5.1 or later, and Python 3.12 or 3.13 (64-bit).
-
-From the extracted project directory, run `build_windows.ps1`. It automatically selects Python 3.12 when installed, otherwise Python 3.13, creates an isolated build environment, installs the dependencies, and creates the portable Windows ZIP under `dist\`. No pre-existing virtual environment is required.
+The script downloads a temporary source snapshot from the current main-branch commit, builds the application locally, and saves the portable application folder and ZIP file in your Windows Downloads folder. It does **not** download the v0.120 release archive or a prebuilt application. Requirements: Windows 10/11, PowerShell 5.1 or later, Python 3.12 or 3.13 (64-bit) with the Python Launcher, and internet access.
 
 ## License, attribution and modified versions
 

@@ -55,8 +55,12 @@ class SourcePackageSelectionTests(unittest.TestCase):
 
 
 class GitHubCommitResolutionTests(unittest.TestCase):
-    def test_extracts_sha_from_commit_response(self):
+    def test_extracts_64_character_sha_from_commit_response(self):
         self.assertEqual(extract_sha({"sha": VALID_SHA}), VALID_SHA)
+
+    def test_accepts_classic_40_character_sha(self):
+        classic_sha = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(extract_sha({"sha": classic_sha}), classic_sha)
 
     def test_extracts_sha_from_git_ref_response(self):
         self.assertEqual(

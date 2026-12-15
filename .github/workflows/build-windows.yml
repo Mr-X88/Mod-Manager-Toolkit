@@ -1,0 +1,129 @@
+name: Windows build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build portable Windows application
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+
+      - name: Verify Python Launcher
+        run: |
+          $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+          if (-not $launcher) {
+            throw "Python Launcher (py.exe) is missing on the Windows runner."
+          }
+          & $launcher.Source -3.13 -c "import struct,sys; print(sys.version); print(struct.calcsize('P') * 8)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python 3.13 could not be started through py.exe."
+          }
+
+      - name: Check PowerShell script syntax
+        run: |
+          $scriptFiles = Get-ChildItem -LiteralPath . -Filter "*.ps1" -File -Recurse |
+            Where-Object {
+              $_.FullName -notmatch "[\\/]([.]git|[.]build-venv|[.]venv|dist)[\\/]"
+            }
+
+          foreach ($scriptFile in $scriptFiles) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $scriptFile.FullName,
+              [ref]$tokens,
+              [ref]$parseErrors
+            ) | Out-Null
+
+            if ($parseErrors.Count -gt 0) {
+              $details = $parseErrors | Format-List | Out-String
+              throw ("PowerShell syntax error in " + $scriptFile.FullName + [Environment]::NewLine + $details)
+            }
+          }
+
+      - name: Install application dependencies and run tests
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          if ($LASTEXITCODE -ne 0) { throw "Could not update Python build tooling." }
+
+          python -m pip install -e ".[direct-vortex]"
+          if ($LASTEXITCODE -ne 0) { throw "Could not install application dependencies." }
+
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw "The unit test suite failed." }
+
+      - name: Build portable Windows application
+        run: |
+          .\build_windows.ps1 -PythonVersion 3.13
+
+      - name: Stage build artifact
+        run: |
+          $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
+
+          if (-not $versionMatch) {
+            throw "Could not read application version."
+          }
+
+          $version = $versionMatch.Matches[0].Groups[1].Value
+          $downloadsRoot = $null
+          $downloadsKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+          $downloadsGuid = "{374DE290-123F-4565-9164-39C4925E467B}"
+
+          try {
+            $downloadsValue = (Get-ItemProperty -LiteralPath $downloadsKey -Name $downloadsGuid -ErrorAction Stop).$downloadsGuid
+            if ($downloadsValue) {
+              $downloadsRoot = [Environment]::ExpandEnvironmentVariables([string]$downloadsValue)
+            }
+          }
+          catch {
+            $downloadsRoot = $null
+          }
+
+          if ([string]::IsNullOrWhiteSpace($downloadsRoot)) {
+            $downloadsRoot = Join-Path $env:USERPROFILE "Downloads"
+          }
+
+          $archiveName = "Mod-Manager-Toolkit-v$version-Windows-x64.zip"
+          $archivePath = Join-Path $downloadsRoot $archiveName
+
+          if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
+            throw "The expected build archive was not created: $archivePath"
+          }
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Copy-Item -LiteralPath $archivePath -Destination (Join-Path "dist" $archiveName) -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Mod-Manager-Toolkit-Windows-x64-\${{ github.run_number }}
+          path: dist/Mod-Manager-Toolkit-*-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

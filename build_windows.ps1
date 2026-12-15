@@ -130,7 +130,21 @@ if (Test-Path -LiteralPath $BuildTempRoot) {
 New-Item -ItemType Directory -Path $BuildOutputFolder -Force | Out-Null
 New-Item -ItemType Directory -Path $BuildTempRoot -Force | Out-Null
 
-& $BuildPython -m PyInstaller --noconfirm --clean --windowed --onedir --name "Mod Manager Toolkit" --distpath $BuildOutputFolder --workpath $BuildTempRoot --specpath $BuildTempRoot --paths "src" --collect-all "mo2_vortex_bridge" --collect-all "yaml" --collect-all "plyvel_next" --add-data "languages;languages" --add-data "cleanup_rules;cleanup_rules" --add-data "docs;docs" "Mod_Manager_Toolkit.pyw"
+# Use absolute source paths because PyInstaller resolves data paths in the spec file
+# relative to the spec directory, which is the temporary .build-temp folder.
+$AppEntryPoint = Join-Path $ProjectRoot "Mod_Manager_Toolkit.pyw"
+$SourcePath = Join-Path $ProjectRoot "src"
+$LanguagesPath = "$(Join-Path $ProjectRoot 'languages');languages"
+$CleanupRulesPath = "$(Join-Path $ProjectRoot 'cleanup_rules');cleanup_rules"
+$DocsPath = "$(Join-Path $ProjectRoot 'docs');docs"
+
+foreach ($RequiredPath in @($AppEntryPoint, $SourcePath, (Join-Path $ProjectRoot "languages"), (Join-Path $ProjectRoot "cleanup_rules"), (Join-Path $ProjectRoot "docs"))) {
+    if (-not (Test-Path -LiteralPath $RequiredPath)) {
+        throw "Required PyInstaller input path not found: $RequiredPath"
+    }
+}
+
+& $BuildPython -m PyInstaller --noconfirm --clean --windowed --onedir --name "Mod Manager Toolkit" --distpath $BuildOutputFolder --workpath $BuildTempRoot --specpath $BuildTempRoot --paths $SourcePath --collect-all "mo2_vortex_bridge" --collect-all "yaml" --collect-all "plyvel_next" --add-data $LanguagesPath --add-data $CleanupRulesPath --add-data $DocsPath $AppEntryPoint
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
 if (-not (Test-Path -LiteralPath $AppDist -PathType Container)) {

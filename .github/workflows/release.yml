@@ -63,9 +63,9 @@ jobs:
             $tag = $env:GITHUB_REF_NAME
           }
 
-          $tagVersion = [regex]::Match($tag, 'v(?<version>\d+\.\d+(?:\.\d+)?)')
-          if (-not $tagVersion.Success -or $tagVersion.Groups["version"].Value -ne $version) {
-            throw "Release tag '$tag' does not match APP_VERSION '$version'."
+          $legacyTag = "Mod_Manager_Toolkit_v$version.zip"
+          if ($tag -ne "v$version" -and $tag -ne $legacyTag) {
+            throw "Release tag '$tag' must be v$version (or the known legacy tag '$legacyTag')."
           }
 
           $downloadsRoot = $null
@@ -139,7 +139,7 @@ jobs:
             }
           }
           else {
-            gh release create $tag @assetFiles --repo Mr-X88/Mod-Manager-Toolkit --title "Mod Manager Toolkit v$version" --generate-notes --latest
+            gh release create $tag @assetFiles --repo Mr-X88/Mod-Manager-Toolkit --title "Mod Manager Toolkit v$version" --generate-notes --latest --verify-tag
             if ($LASTEXITCODE -ne 0) {
               throw "Could not create the GitHub release and upload its assets."
             }

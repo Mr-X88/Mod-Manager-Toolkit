@@ -123,8 +123,12 @@ jobs:
             }
           }
 
-          gh release view $tag --repo Mr-X88/Mod-Manager-Toolkit --json tagName | Out-Null
-          if ($LASTEXITCODE -eq 0) {
+          $existingReleaseTags = gh release list --repo Mr-X88/Mod-Manager-Toolkit --limit 1000 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not query the repository's existing releases."
+          }
+          $releaseExists = @($existingReleaseTags) -contains $tag
+          if ($releaseExists) {
             gh release edit $tag --repo Mr-X88/Mod-Manager-Toolkit --title "Mod Manager Toolkit v$version" --latest
             if ($LASTEXITCODE -ne 0) {
               throw "Could not update the existing GitHub release metadata."

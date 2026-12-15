@@ -102,7 +102,7 @@ def _candidate_python_paths() -> list[Path]:
                                 except OSError:
                                     pass
                                 try:
-                                    directory, _ = winreg.QueryValueEx(install_key, None)
+                                    directory, _ = winreg.QueryValueEx(install_key, "")
                                     add(Path(directory) / "python.exe")
                                 except OSError:
                                     pass

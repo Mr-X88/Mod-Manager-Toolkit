@@ -123,7 +123,9 @@ The repository workflow is stored at [**.github/workflows/build-windows.yml**](.
 
 The workflow does **not** create or overwrite a GitHub Release. To get the artifact, open the repository's **Actions** tab, open a successful **Windows build** run, and download its artifact. Artifacts are temporary CI outputs and expire according to the retention setting in the workflow; they are not permanent release assets.
 
-The workflow requests only **contents: read**, uses version-pinned GitHub-maintained actions, and runs on **windows-latest**. GitHub recommends **actions/setup-python** for selecting a consistent Python version on hosted runners and supports Windows-hosted runners for Windows jobs. See the references below.
+The workflow separates the platform-neutral unit-test job from the Windows packaging job. Unit tests run on **ubuntu-latest** because the current test suite contains POSIX-path assumptions that fail when executed on Windows. The actual PyInstaller packaging, PowerShell 5.1 syntax parse, EXE verification, ZIP-content verification, and artifact upload run on **windows-latest**.
+
+The workflow requests only **contents: read** and uses version-pinned GitHub-maintained actions. GitHub recommends **actions/setup-python** for selecting a consistent Python version on hosted runners and supports Windows-hosted runners for Windows jobs. See the references below.
 
 ## 8. PowerShell script authoring and copy/paste rules
 

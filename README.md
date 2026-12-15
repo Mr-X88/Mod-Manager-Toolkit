@@ -161,7 +161,7 @@ Users remain responsible for mod-author licenses and permissions when exporting 
 
 ## Build from source
 
-The English Windows build documentation is [BUILDING.md](BUILDING.md). It describes two independent outputs: the portable Windows application (EXE plus runtime files) and a source-only ZIP package. The source-package mode collects approved source files from one pinned GitHub `main` commit and includes a SHA256 sidecar. It does not create an EXE or bundle a Python runtime.
+The English Windows build documentation is [BUILDING.md](BUILDING.md). It describes two independent outputs: the portable Windows application (EXE plus runtime files) and a source-only ZIP package. The source-package mode collects approved source files from one downloaded GitHub `main` branch ZIP snapshot and includes a SHA256 sidecar. It does not use the GitHub REST API, create an EXE or bundle a Python runtime.
 
 The `.pyw` bootstrap provides one-line and manual instructions for both workflows. The Windows application build uses PyInstaller; source packaging uses only the Python standard library and Tcl/Tk.
 

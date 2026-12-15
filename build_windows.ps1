@@ -17,13 +17,13 @@ function Get-PythonRuntimeInfo {
         return $null
     }
 
-    $InfoOutput = & $Executable -c "import json,struct,sys; print(json.dumps({'version':'%d.%d' % (sys.version_info[0],sys.version_info[1]),'bits':struct.calcsize('P')*8,'executable':sys.executable}))" 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return $null
-    }
-
-    $InfoLine = [string]($InfoOutput | Select-Object -Last 1)
     try {
+        $InfoOutput = & $Executable -c "import json,struct,sys; print(json.dumps({'version':'%d.%d' % (sys.version_info[0],sys.version_info[1]),'bits':struct.calcsize('P')*8,'executable':sys.executable}))" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return $null
+        }
+
+        $InfoLine = [string]($InfoOutput | Select-Object -Last 1)
         return ($InfoLine | ConvertFrom-Json -ErrorAction Stop)
     }
     catch {

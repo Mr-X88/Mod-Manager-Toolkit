@@ -303,7 +303,6 @@ if (-not (Test-Path -LiteralPath $AppDist -PathType Container)) {
 foreach ($File in @(
     "README.md",
     "BUILDING.md",
-    "BUILDING_SIMPLE_DE.md",
     "LICENSE",
     "NOTICE.md",
     "FORKING.md",

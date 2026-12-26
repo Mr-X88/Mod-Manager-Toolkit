@@ -26,18 +26,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .bundle import create_bundle, inspect_bundle, read_bundle_contents
-from .selection import (apply_manifest_selection, mod_status_selected, normalize_selection,
-                        source_manifest_is_trusted_active_only)
-from .profile_data import (write_profile_payload_to_mo2, apply_loot_member,
-                           selected_loot_userlist_member, loot_import_issue_message,
+from .selection import (apply_manifest_selection, include_profile_member,
+                        mod_status_selected,
+                        normalize_selection, source_manifest_is_trusted_active_only)
+from .profile_data import (write_profile_payload_to_mo2,
                            profile_data_metadata, read_mo2_priority_snapshot, _build_mo2_priority_snapshot,
                            _persist_mo2_priority_snapshot, MO2_PRIORITY_MEMBER,
-                           _parse_bethesda_plugins_text)
+                           _parse_bethesda_plugins_text, _vortex_plugins_txt_format)
 from .mod_order import build_source_to_target_mapping, vortex_rules_to_mo2_order
 from .companion import (
-    _find_mo2_target,
+    _find_mo2_target_by_matching_rows,
+    _mo2_fomod_from_ini,
     _read_ini,
     _patch_ini_sections,
+    with_general_header,
     _slug,
     _get,
     _metadata_section,
@@ -50,14 +52,22 @@ from .mod_matching import (
 )
 from .game_identity import normalize_game_domain
 from .versioning import versions_equivalent
+from .archive_preflight import installs_from_archive
+from .fomod_matching import MATCH as FOMOD_MATCH, MISMATCH as FOMOD_MISMATCH, UNKNOWN as FOMOD_UNKNOWN, choose_equal_variant, compare_fomod_selections, fomod_signature, normalize_fomod_for_comparison, preserve_raw_fomod
+from .mo2_archive_installer import (
+    find_mo2_download_archive, find_archives_for_records,
+    deploy_mo2_archive_installer, write_mo2_archive_queue,
+)
 from .version import APP_VERSION
 from .mo2_instance import (
     resolve_mo2_instance, mo2_instance_paths, discover_mo2_instances,
     detect_mo2_instance, discover_mo2_executable,
 )
 from .worker_runtime import OperationCancelled
+from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file
 from .privacy import sanitize_diagnostic_value
 from .logging_setup import mod_issue_group_extra
+from .mod_tools import register_mo2_tools_after_transfer
 from .root_injector import (
     copy_vortex_mod_to_mo2_root_builder,
     install_vortex_root_mod_direct,
@@ -70,7 +80,7 @@ from .root_injector import (
 
 
 _BETHESDA_PLUGIN_GAME_DOMAINS = {
-    "skyrim", "skyrimspecialedition", "oblivion", "morrowind",
+    "skyrim", "skyrimspecialedition", "oblivion",
     "fallout3", "falloutnv", "newvegas", "fallout4", "starfield",
     "enderal", "enderalspecialedition",
 }
@@ -130,7 +140,7 @@ Das Zielprofil muss anschließend in Vortex erstellt bzw. aktiviert werden.
    Fehler abgeschlossen ist.
 
 8. PLUGINS UND KONFLIKTE PRÜFEN
-   Öffne "Plugins", lasse die Sortierung mit "Sort Now" / LOOT ausführen
+   Öffne "Plugins" und lasse Vortex seine native Plugin-Sortierung ausführen
    und kontrolliere Warnungen, fehlende Masters sowie Konfliktregeln. Die im
    Paket enthaltenen Profil-/Plugin-Daten sind Transfer-Referenzen; Vortex muss
    die endgültige Plugin-Reihenfolge selbst anwenden bzw. neu sortieren.
@@ -148,6 +158,18 @@ WEITERE DATEIEN IN DIESEM PAKET
 Die Profileinrichtung und Aktivierung erfolgen absichtlich in Vortex. Das
 Transfer-Tool schreibt nicht direkt in Vortex' state.v2-Datenbank.
 """.strip() + "\n"
+
+
+def _enabled_mo2_mods_by_profile(profiles_dir: Path) -> dict[str, set[str]]:
+    """Return the names of the enabled mods of every profile."""
+    result: dict[str, set[str]] = {}
+    for modlist in profiles_dir.glob("*/modlist.txt"):
+        try:
+            lines = modlist.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            continue
+        result[modlist.parent.name] = {line.strip()[1:] for line in lines if line.startswith("+")}
+    return result
 
 
 def inspect_mo2_instance(path: str | Path, logger: logging.Logger | None = None) -> dict[str, Any]:
@@ -439,9 +461,10 @@ def _repair_vortex_to_mo2_archive_state(
     """Verify/repair MO2 installationFile links and global download Installed flags.
 
     The operation is limited to source Vortex mods that received a unique MO2
-    target match. It never replaces an existing archive file. When the source
-    Vortex archive is available and the target download is missing, it is copied
-    into MO2's configured download directory before the MO2 metadata is updated.
+    target match, or to the mods that MMT installed from a Wabbajack list. It
+    never replaces an existing archive file. When the source archive is available
+    and the target download is missing, it is copied into MO2's configured
+    download directory before the MO2 metadata is updated.
     """
     result: dict[str, Any] = {
         "enabled": bool(archive_selected),
@@ -484,11 +507,6 @@ def _repair_vortex_to_mo2_archive_state(
             if not key:
                 key = path.name.casefold()
             source_by_name.setdefault(key, []).append(path)
-            # The exporter's Vortex fileName and localPath basename are
-            # normally equal, but legacy records can differ. Keep both aliases
-            # for a conservative exact-name lookup; ambiguity is still rejected.
-            if path.name.casefold() != key:
-                source_by_name.setdefault(path.name.casefold(), []).append(path)
         except (TypeError, ValueError, OSError):
             continue
 
@@ -785,6 +803,12 @@ def _repair_vortex_to_mo2_archive_state(
                 result["items"].append(item_result)
                 result["unresolved"].append(item_result)
                 continue
+            source_sidecar = source_archive.with_name(source_archive.name + ".meta") if source_archive else None
+            if source_sidecar is not None and source_sidecar.is_file() and not sidecar_path.exists():
+                # Wabbajack keeps the Nexus IDs there; "removed" would hide the archive in MO2.
+                _write_text_atomic(sidecar_path, _patch_ini_sections(
+                    source_sidecar.read_text(encoding="utf-8-sig", errors="replace"),
+                    {"General": {"removed": "false"}}))
             sidecar_existed = sidecar_path.is_file()
             before_sidecar = _read_ini(sidecar_path) if sidecar_existed else configparser.ConfigParser(interpolation=None)
             before_sidecar.optionxform = str.lower
@@ -1137,6 +1161,23 @@ def annotate_bundle_root_mods(bundle: str | Path, nexus_ids: set[str],
 
 
 
+
+def _append_mo2_transfer_comment(meta_ini_path: Path, profile_name: str) -> None:
+    """Append the Bridge provenance tag to MO2's ``comments`` value in ``[General]``.
+
+    Preserve every other key/section and an existing user comment.
+    """
+    tag = "{transfer:" + str(profile_name or "Unknown Profile").replace("{", "").replace("}", "") + "}"
+    try:
+        text = meta_ini_path.read_text(encoding="utf-8-sig", errors="replace") if meta_ini_path.is_file() else ""
+    except OSError:
+        text = ""
+    current = _read_ini(meta_ini_path).get("General", "comments", fallback="").strip()
+    if tag.casefold() not in current.casefold():
+        _write_text_atomic(meta_ini_path, _patch_ini_sections(
+            with_general_header(text), {"General": {"comments": (current + " " + tag).strip()}}))
+
+
 def _copy_missing_mod_folder_to_mo2(
     source_folder: Path,
     target_folder: Path,
@@ -1194,7 +1235,7 @@ def _copy_missing_mod_folder_to_mo2(
                         break
                     if stat.S_ISDIR(info.st_mode):
                         pending_move.append(candidate)
-                    elif entry.name.casefold() == "meta.ini" or entry.name.casefold().endswith(".mohidden"):
+                    elif is_mo2_metadata_file(entry.name) or entry.name.casefold().endswith(".mohidden"):
                         metadata_files.append(candidate)
                     else:
                         move_files += 1
@@ -1222,12 +1263,14 @@ def _copy_missing_mod_folder_to_mo2(
             )
 
     temporary = Path(tempfile.mkdtemp(prefix=".mvtb-mod-transfer-", dir=target_folder.parent))
-    copied = byte_count = skipped_reparse = 0
-    files_to_copy: list[tuple[Path, Path, int]] = []
+    files_to_copy: list[tuple[Path, str, int]] = []
+    skipped_reparse = 0
+    inventory_started = time.perf_counter()
     pending = [source_folder]
     try:
-        # Inventory safely before creating the destination payload. This gives
-        # the worker a stable byte denominator for file-copy status updates.
+        # Inventory once. The Windows worker then lets Robocopy process the
+        # ordinary tree with a bounded /MT pool instead of issuing one Python
+        # read/write/progress cycle for every 1-MiB chunk of every file.
         while pending:
             if cancel_check is not None:
                 cancel_check()
@@ -1258,43 +1301,30 @@ def _copy_missing_mod_folder_to_mo2(
                 if not stat.S_ISREG(info.st_mode):
                     logger.warning("Skipping non-regular source mod entry while copying to MO2: %s", source_entry)
                     continue
-                if entry.name.casefold() == "meta.ini" or entry.name.casefold().endswith(".mohidden"):
+                if is_mo2_metadata_file(entry.name) or entry.name.casefold().endswith(".mohidden"):
                     continue
-                relative = source_entry.relative_to(source_folder)
+                relative = source_entry.relative_to(source_folder).as_posix()
                 files_to_copy.append((source_entry, relative, int(info.st_size)))
 
-        total_bytes = max(1, sum(size for _source, _relative, size in files_to_copy))
-        copied_bytes = 0
-        chunk_size = 1024 * 1024
-        for source_entry, relative, _size in files_to_copy:
-            if cancel_check is not None:
-                cancel_check()
-            destination = temporary / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with source_entry.open("rb") as source_stream, destination.open("wb") as destination_stream:
-                while True:
-                    if cancel_check is not None:
-                        cancel_check()
-                    chunk = source_stream.read(chunk_size)
-                    if not chunk:
-                        break
-                    destination_stream.write(chunk)
-                    copied_bytes += len(chunk)
-                    if progress_callback is not None:
-                        progress_callback(
-                            min(copied_bytes, total_bytes), total_bytes,
-                            f"Copying MO2 mod file: {source_entry.name}", "mod_file_copy",
-                        )
-            shutil.copystat(source_entry, destination)
-            copied += 1
-            byte_count += int(destination.stat().st_size)
-            if progress_callback is not None:
-                progress_callback(
-                    min(copied_bytes, total_bytes), total_bytes,
-                    f"Copied MO2 mod file: {source_entry.name}", "mod_file_copy",
-                )
-        if copied == 0:
+        inventory_elapsed = max(0.0, time.perf_counter() - inventory_started)
+        if not files_to_copy:
             raise ValueError(f"Source mod folder contains no transferable regular files: {source_folder}")
+        logger.info(
+            "MO2 destination mod-file inventory complete: mod=%s files=%d bytes=%d elapsed=%.3fs skipped_reparse=%d",
+            target_folder.name, len(files_to_copy), sum(size for _path, _relative, size in files_to_copy),
+            inventory_elapsed, skipped_reparse,
+        )
+        copy_stats = copy_mod_file_inventory(
+            source_folder, temporary, files_to_copy, logger,
+            allow_robocopy=(skipped_reparse == 0),
+            skipped_reparse_points=skipped_reparse,
+            cancel_check=cancel_check,
+            progress_callback=(
+                (lambda current, total, label, unit: progress_callback(
+                    current, total, f"Staging {target_folder.name}: {label}", unit,
+                )) if progress_callback is not None else None
+            ),
+        )
         if target_folder.exists():
             raise FileExistsError(f"MO2 target folder appeared during copy; refusing to overwrite: {target_folder}")
         os.replace(temporary, target_folder)
@@ -1302,10 +1332,23 @@ def _copy_missing_mod_folder_to_mo2(
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     logger.info(
-        "Copied missing mod into MO2: %s -> %s (files=%d bytes=%d skipped_reparse=%d)",
-        source_folder, target_folder, copied, byte_count, skipped_reparse,
+        "Copied missing mod into MO2 with independent files: %s -> %s (files=%d bytes=%d method=%s threads=%d elapsed=%.3fs throughput=%.2f MiB/s skipped_reparse=%d)",
+        source_folder, target_folder,
+        int(copy_stats["filesCopied"]), int(copy_stats["bytesCopied"]),
+        copy_stats.get("copyMethod"), int(copy_stats.get("copyThreads", 1)),
+        float(copy_stats.get("elapsedSeconds", 0.0)),
+        float(copy_stats.get("throughputMiBs", 0.0)), skipped_reparse,
     )
-    return {"filesCopied": copied, "bytesCopied": byte_count, "skippedReparsePoints": skipped_reparse}
+    return {
+        "filesCopied": int(copy_stats["filesCopied"]),
+        "bytesCopied": int(copy_stats["bytesCopied"]),
+        "skippedReparsePoints": skipped_reparse,
+        "copyMethod": copy_stats.get("copyMethod"),
+        "copyThreads": copy_stats.get("copyThreads"),
+        "inventoryElapsedSeconds": inventory_elapsed,
+        "elapsedSeconds": copy_stats.get("elapsedSeconds"),
+        "throughputMiBs": copy_stats.get("throughputMiBs"),
+    }
 
 
 def rollback_created_mo2_mod_folders(
@@ -1344,7 +1387,7 @@ def rollback_created_mo2_mod_folders(
             shutil.rmtree(candidate)
             removed += 1
             if logger:
-                logger.warning("Removed newly-created MO2 mod folder during transaction rollback: %s", candidate)
+                logger.info("Removed newly-created MO2 mod folder during transaction rollback: %s", candidate)
         except OSError:
             preserved += 1
             if logger:
@@ -1600,6 +1643,7 @@ def _cleanup_unused_vortex_requirement_separators(
     return result
 
 
+
 def _cleanup_all_mo2_separators(
     mods_dir: Path, profiles_dir: Path,
 ) -> dict[str, Any]:
@@ -1835,7 +1879,8 @@ def _build_vortex_requires_modlist_entries(
              for item in run["items"]), default=10**9,
         ))
     else:
-        # Compatibility path for direct/helper callers without sorter details.
+        # When no explicit inter-group sequence is present, keep the current
+        # deterministic level/block order derived from the native rule graph.
         runs.sort(key=lambda run: (
             run["level"] is None,
             run["level"] or 0,
@@ -1952,7 +1997,7 @@ def _vortex_transfer_trace_identity(record: Any, *, record_key: str | None = Non
     download_meta = mod_info.get("meta") if isinstance(mod_info.get("meta"), dict) else {}
     archive = record.get("archive") if isinstance(record.get("archive"), dict) else {}
     identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
-    other = identifiers.get("other") if isinstance(identifiers.get("other"), dict) else {}
+    other_identifiers = identifiers.get("other") if isinstance(identifiers.get("other"), dict) else {}
     provenance = vortex.get("provenance") if isinstance(vortex.get("provenance"), dict) else {}
     return {
         "recordId": record.get("id"),
@@ -1969,8 +2014,8 @@ def _vortex_transfer_trace_identity(record: Any, *, record_key: str | None = Non
         "nexusModId": identifiers.get("nexusModId") or attrs.get("modId"),
         "nexusFileId": identifiers.get("nexusFileId") or attrs.get("fileId"),
         "vortexModKey": (vortex.get("vortexModKey") or provenance.get("vortexModKey")
-                         or other.get("vortexModKey") or identifiers.get("vortexModKey")
-                         or record_key),
+                         or other_identifiers.get("vortexModKey") or other_identifiers.get("modId")
+                         or record.get("vortexModKey") or record_key),
         "allIdentifiers": deepcopy(identifiers),
         "selectedVortexAttributes": {
             key: deepcopy(attrs.get(key)) for key in (
@@ -2011,8 +2056,84 @@ def _first_alphabetical_active_vortex_sample(
     }
 
 
+def _find_mo2_archive_for_matching(
+    archive_name: Any, downloads_dir: str | Path | None, *, context: ModMatchingContext | None = None,
+) -> Path | None:
+    """Resolve one MO2 download archive for both size and hash matching.
+
+    Prefer a direct child in the configured downloads directory. If MO2 keeps
+    downloads in nested folders, a basename is accepted only when it resolves
+    to exactly one safe regular file. The same context cache is shared by the
+    size and hash IDs so they cannot accidentally inspect different copies.
+    """
+    name = str(archive_name or "").strip().replace("\\", "/")
+    if not name or Path(name).name != name or not downloads_dir:
+        return None
+    root = Path(downloads_dir).expanduser()
+    direct_path = root / name
+    try:
+        if (direct_path.is_file() and not direct_path.is_symlink()
+                and not _path_has_symlink_component(direct_path)):
+            return direct_path
+
+        cache = getattr(context, "_mvtb_archive_path_index", None) if context is not None else None
+        if cache is None:
+            index: dict[str, list[Path]] = {}
+            if root.is_dir() and not root.is_symlink() and not _path_has_symlink_component(root):
+                for current, directory_names, file_names in os.walk(root, topdown=True, followlinks=False):
+                    current_path = Path(current)
+                    directory_names[:] = [
+                        child for child in directory_names
+                        if not (current_path / child).is_symlink()
+                        and not getattr(current_path / child, "is_junction", lambda: False)()
+                    ]
+                    for file_name in file_names:
+                        candidate = current_path / file_name
+                        try:
+                            if (candidate.is_file() and not candidate.is_symlink()
+                                    and not _path_has_symlink_component(candidate)):
+                                index.setdefault(candidate.name.casefold(), []).append(candidate)
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+            cache = index
+            if context is not None:
+                setattr(context, "_mvtb_archive_path_index", cache)
+        matches = cache.get(name.casefold(), []) if isinstance(cache, dict) else []
+        return matches[0] if len(matches) == 1 else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _matching_archive_hash_for_mo2(
+    archive_name: Any, downloads_dir: str | Path | None, *, context: ModMatchingContext | None = None,
+) -> str | None:
+    """Return a stored or freshly calculated Wabbajack xxHash64 archive hash."""
+    archive_path = _find_mo2_archive_for_matching(archive_name, downloads_dir, context=context)
+    if archive_path is None:
+        return None
+    try:
+        from .wabbajack import xxhash64_file_base64
+        return xxhash64_file_base64(archive_path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _matching_archive_size_for_mo2(
+    archive_name: Any, downloads_dir: str | Path | None, *, context: ModMatchingContext | None = None,
+) -> int | None:
+    """Return exact archive bytes using the same unique path resolver as hash matching."""
+    archive_path = _find_mo2_archive_for_matching(archive_name, downloads_dir, context=context)
+    if archive_path is None:
+        return None
+    try:
+        return int(archive_path.stat().st_size)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _add_mo2_target_to_matching_context(
     context: ModMatchingContext, folder: Path, ini: configparser.ConfigParser,
+    *, downloads_dir: str | Path | None = None,
 ) -> None:
     """Index one MO2 folder using the same fields as the ordinary matcher."""
     general = ini["General"] if ini.has_section("General") else None
@@ -2023,30 +2144,22 @@ def _add_mo2_target_to_matching_context(
     ):
         if alias and str(alias).strip() and str(alias).strip().casefold() not in {value.casefold() for value in name_aliases}:
             name_aliases.append(str(alias).strip())
-    context.add_target(
-        folder.name, (folder, ini), name_aliases=name_aliases,
-        version=_get(general, "version") or _get(custom, "version"),
-        archive_file_name=(_get(general, "installationfile", "archive", "archivefile", "filename")
-                           or _get(custom, "archivename", "installationfile", "filename")),
-        nexus_mod_id=(_get(general, "modid", "nexusmodid")
-                      if _get(general, "modid", "nexusmodid") is not None
-                      else _get(custom, "nexusmodid", "modid")),
-        file_id=_get(custom, "nexusfileid", "fileid") or _get(general, "fileid"),
-        vortex_mod_id=_get(custom, "vortexmodkey"),
-        field_sources={
-            "name": "MO2 mod folder name",
-            "version": "MO2 [General].version or [Bridge Metadata].version",
-            "archive_filename": "MO2 [General].installationFile/archive or [Bridge Metadata].archiveName",
-            "nexus_mod_id": "MO2 [General].modid or [Bridge Metadata].nexusModId",
-            "file_id": "MO2 [Bridge Metadata].nexusFileId or [General].fileid",
-            "vortex_mod_id": "MO2 [Bridge Metadata].vortexModKey",
-        },
+    archive_file_name = (_get(general, "installationfile", "archive", "archivefile", "filename")
+                         or _get(custom, "archivename", "installationfile", "filename"))
+    archive_hash = (_get(custom, "archivehash")
+                    or (_matching_archive_hash_for_mo2(archive_file_name, downloads_dir, context=context)
+                        if any("archive_hash" in row for row in context.rows) else None))
+    archive_file_size = (
+        _matching_archive_size_for_mo2(archive_file_name, downloads_dir, context=context)
+        if any("archive_file_size" in row for row in context.rows) else None
     )
+    context.add_target(folder.name, (folder, ini), name_aliases=name_aliases, version=_get(general, 'version') or _get(custom, 'version'), archive_hash=archive_hash, archive_file_metadata={'fileName': archive_file_name, 'format': Path(str(archive_file_name)).suffix.lstrip('.') if archive_file_name else None, 'sizeBytes': archive_file_size}, nexus_mod_id=_get(general, 'modid', 'nexusmodid') if _get(general, 'modid', 'nexusmodid') is not None else _get(custom, 'nexusmodid', 'modid'), file_id=_get(custom, 'nexusfileid', 'fileid') or _get(general, 'fileid'), field_sources={'name': 'MO2 mod folder name', 'version': 'MO2 [General].version or [Bridge Metadata].version', 'archive_filename': 'MO2 [General].installationFile/archive or [Bridge Metadata].archiveName', 'archive_hash': 'MO2 [Bridge Metadata].archiveHash or hashed file in configured downloads directory', 'archive_file_size': 'exact file size from configured MO2 downloads directory', 'nexus_mod_id': 'MO2 [General].modid or [Bridge Metadata].nexusModId', 'file_id': 'MO2 [Bridge Metadata].nexusFileId or [General].fileid'})
 
 
 def _add_vortex_to_mo2_target_catalog_entry_to_matching_context(
     context: ModMatchingContext, catalog_entry: dict[str, Any],
     folder: Path, ini: configparser.ConfigParser,
+    *, downloads_dir: str | Path | None = None,
 ) -> None:
     """Index an MO2 destination using the already captured mapping-table row.
 
@@ -2062,23 +2175,178 @@ def _add_vortex_to_mo2_target_catalog_entry_to_matching_context(
         text_value = str(value or "").strip()
         if text_value and text_value.casefold() not in {item.casefold() for item in name_aliases}:
             name_aliases.append(text_value)
+    archive_file_name = identity.get("archiveFileName")
+    archive_file_size = (
+        identity.get("archiveFileSizeBytes")
+        if identity.get("archiveFileSizeBytes") is not None else
+        (_matching_archive_size_for_mo2(archive_file_name, downloads_dir, context=context)
+         if archive_file_name and any("archive_file_size" in row for row in context.rows) else None)
+    )
+    archive_file_metadata = {
+        "fileName": archive_file_name,
+        "format": Path(str(archive_file_name)).suffix.lstrip(".") if archive_file_name else None,
+        "sizeBytes": archive_file_size,
+    }
     context.add_target(
         str(catalog_entry.get("folderName") or folder.name), (folder, ini),
         name_aliases=name_aliases or [folder.name],
         version=identity.get("version"),
-        archive_file_name=identity.get("archiveFileName"),
+        archive_file_metadata=archive_file_metadata,
+        archive_hash=(identity.get("archiveHash") or _get(_metadata_section(ini), "archivehash")
+                      or (_matching_archive_hash_for_mo2(archive_file_name, downloads_dir, context=context)
+                          if any("archive_hash" in row for row in context.rows) else None)),
         nexus_mod_id=identity.get("nexusModId"),
         file_id=identity.get("nexusFileId"),
-        vortex_mod_id=identity.get("vortexModKey"),
         field_sources={
             "name": "Vortex -> MO2 Mod Mapping targetCatalog.folderName / identity aliases",
             "version": "Vortex -> MO2 Mod Mapping targetCatalog.identity.version",
             "archive_filename": "Vortex -> MO2 Mod Mapping targetCatalog.identity.archiveFileName",
+            "archive_hash": "MO2 Bridge Metadata or configured downloads archive hash",
+            "archive_file_size": "MO2 configured downloads file size or transfer mapping snapshot",
             "nexus_mod_id": "Vortex -> MO2 Mod Mapping targetCatalog.identity.nexusModId",
             "file_id": "Vortex -> MO2 Mod Mapping targetCatalog.identity.nexusFileId",
-            "vortex_mod_id": "Vortex -> MO2 Mod Mapping targetCatalog.identity.vortexModKey",
         },
     )
+
+
+def _normalise_mo2_fomod_candidate(candidate: Any) -> tuple[Path, configparser.ConfigParser] | None:
+    """Unwrap ModMatchingContext candidate rows into their actual MO2 payload.
+
+    ``find_candidates_across_rows`` returns ``(target_key, payload)`` while an
+    MO2 target payload is itself ``(folder_path, ConfigParser)``. Keep this
+    adapter explicit so a target key is never mistaken for a folder and the
+    nested payload tuple is never mistaken for a ConfigParser.
+    """
+    if not isinstance(candidate, (tuple, list)) or len(candidate) != 2:
+        return None
+    target_key, payload = candidate
+    if isinstance(payload, (tuple, list)) and len(payload) == 2:
+        folder_value, ini_value = payload
+    elif isinstance(payload, configparser.ConfigParser):
+        folder_value, ini_value = target_key, payload
+    else:
+        return None
+    if not isinstance(folder_value, (str, Path)) or not isinstance(ini_value, configparser.ConfigParser):
+        return None
+    try:
+        folder = Path(folder_value).expanduser()
+    except (TypeError, ValueError, OSError):
+        return None
+    return folder, ini_value
+
+
+def _mo2_target_archive(
+    candidate_ini: configparser.ConfigParser, downloads_dir: str | Path | None,
+    matching_context: ModMatchingContext | None,
+) -> Path | None:
+    """Find the download archive an installed MO2 mod was made from."""
+    general = candidate_ini["General"] if candidate_ini.has_section("General") else None
+    archive_name = (
+        _get(general, "installationfile", "archive", "archivefile", "filename")
+        or _get(_metadata_section(candidate_ini), "archivename", "installationfile", "filename")
+    )
+    return _find_mo2_archive_for_matching(
+        archive_name, downloads_dir, context=matching_context,
+    ) if archive_name else None
+
+
+def _mo2_target_fomod_for_matching(
+    candidate_folder: Path, candidate_ini: configparser.ConfigParser,
+    downloads_dir: str | Path | None, logger: logging.Logger,
+    *, matching_context: ModMatchingContext | None = None,
+    require_module_config_identity: bool = False,
+) -> dict[str, Any] | None:
+    """Read exact target FOMOD data, reconstructing only from its linked archive.
+
+    A saved per-install selection is preferred and avoids archive inspection.
+    If the target has no complete saved selection, resolve its own
+    ``installationFile`` in the configured MO2 downloads directory and compare
+    the installed folder against that exact archive. Filename-only ambiguity,
+    missing files and incomplete reconstruction stay unknown rather than being
+    treated as a mismatch.
+    """
+    try:
+        saved = _mo2_fomod_from_ini(candidate_ini, logger, candidate_folder.name)
+    except Exception as exc:
+        logger.warning("Could not read saved target FOMOD data for %s: %s", candidate_folder, exc)
+        saved = None
+    saved_is_complete = (
+        isinstance(saved, dict)
+        and str(saved.get("selectionState") or "").casefold() in {"known", "complete"}
+    )
+    if saved_is_complete and not require_module_config_identity:
+        return saved
+
+    archive_path = _mo2_target_archive(candidate_ini, downloads_dir, matching_context)
+    if archive_path is None:
+        return saved
+    if saved_is_complete and require_module_config_identity:
+        try:
+            from .fomod_reconstruction import read_fomod_module_config_identity
+            identity = read_fomod_module_config_identity(archive_path, logger)
+            enriched = deepcopy(saved)
+            enriched.update(identity)
+            return enriched
+        except OperationCancelled:
+            raise
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+            logger.warning("Could not verify target ModuleConfig.xml identity for %s: %s", candidate_folder, exc)
+            return saved
+    try:
+        # The target profile is created only after this pre-install matching
+        # pass. Do not borrow the Vortex source game's Data directory or a
+        # different MO2 profile as target Runtime Context. Saved target choices
+        # and archive/file evidence remain usable; external dependencies stay
+        # Unknown until the actual target profile exists.
+        reconstructed = _mo2_fomod_from_ini(
+            candidate_ini, logger, candidate_folder.name,
+            mod_dir=candidate_folder, archive_path=archive_path,
+        )
+    except OperationCancelled:
+        raise
+    except Exception as exc:
+        logger.warning("Could not reconstruct target FOMOD data for %s from %s: %s",
+                       candidate_folder, archive_path.name, exc)
+        return saved
+    if isinstance(reconstructed, dict):
+        return reconstructed
+    return saved
+
+
+def _mo2_target_has_choice(
+    source_fomod: dict[str, Any], candidate_folder: Path, candidate_ini: configparser.ConfigParser,
+    downloads_dir: str | Path | None, logger: logging.Logger, matching_context: ModMatchingContext,
+) -> bool:
+    """True if a target without saved choice holds exactly the files of the source choice.
+
+    Files copied from Vortex follow its overwrite order. A reconstruction, which
+    uses the order of MO2, can find another choice for them.
+    """
+    from .fomod_install_check import folder_has_choice
+    from .fomod_reconstruction import read_fomod_module_config_identity
+
+    payload = source_fomod.get("rawMO2Selection")
+    if not isinstance(payload, dict) or not isinstance(payload.get("steps"), list):
+        return False
+    try:
+        saved = _mo2_fomod_from_ini(candidate_ini, logger, candidate_folder.name)
+        if isinstance(saved, dict) and str(saved.get("selectionState") or "").casefold() in {"known", "complete"}:
+            return False
+        archive_name = (_get(candidate_ini["General"], "installationfile")
+                        if candidate_ini.has_section("General") else None)
+        archive = _find_mo2_archive_for_matching(
+            archive_name, downloads_dir, context=matching_context) if archive_name else None
+        if archive is None:
+            return False
+        expected = source_fomod.get("moduleConfigSha256")
+        if expected and read_fomod_module_config_identity(archive, logger).get("moduleConfigSha256") != expected:
+            return False
+        return folder_has_choice(payload, archive, candidate_folder)
+    except OperationCancelled:
+        raise
+    except Exception as exc:  # the ordinary comparison result stays in force
+        logger.warning("Could not compare the files of %s with the source FOMOD choice: %s", candidate_folder, exc)
+        return False
 
 
 def _capture_vortex_to_mo2_match_attempt(
@@ -2105,7 +2373,7 @@ def _capture_vortex_to_mo2_match_attempt(
     sample.setdefault("matchingAttempts", []).append({
         "stage": stage,
         "matchingRows": deepcopy(context.rows),
-        "matchingFunction": "ModMatchingContext.find_candidates_across_rows(record, allow_automatic_identity=False)",
+        "matchingFunction": "ModMatchingContext.find_candidates_across_rows(record)",
         "matchingInputVariable": "record",
         "matchingContextVariable": "matching_context",
         "matchingTargetCatalogCount": context.target_count,
@@ -2134,7 +2402,7 @@ def _mo2_transfer_trace_identity(folder: Path, ini: configparser.ConfigParser) -
     custom = _metadata_section(ini)
     relevant_keys = {
         "modid", "nexusmodid", "fileid", "nexusfileid", "vortexmodkey",
-        "version", "installationfile", "archivename", "customfilename",
+        "version", "installationfile", "archivename", "archivehash", "customfilename",
         "modname", "sourcemanager", "sourcefoldername",
     }
     sections: dict[str, dict[str, str]] = {}
@@ -2152,6 +2420,7 @@ def _mo2_transfer_trace_identity(folder: Path, ini: configparser.ConfigParser) -
         "modName": _get(custom, "modname") or folder.name,
         "version": _get(general, "version") or _get(custom, "version"),
         "archiveFileName": _get(general, "installationfile") or _get(custom, "archivename"),
+        "archiveHash": _get(custom, "archivehash"),
         "nexusModId": _get(general, "modid", "nexusmodid"),
         "nexusFileId": _get(general, "fileid") or _get(custom, "nexusfileid", "fileid"),
         "vortexModKey": _get(custom, "vortexmodkey"),
@@ -2677,7 +2946,7 @@ def _log_vortex_to_mo2_transfer_sample(
             "matchingContext": {"variable": "matching_context",
                                 "matchingRows": (sample.get("matchingAttempts") or [{}])[-1].get("matchingRows")},
             "matchingInput": {"variable": "record", "value": sample.get("sourceIdentity")},
-            "matchingCall": "_find_mo2_target(record, target_index, matching_context=matching_context) -> matching_context.find_candidates_across_rows(record, allow_automatic_identity=False)",
+            "matchingCall": "_find_mo2_target_by_matching_rows(record, matching_context) -> matching_context.find_candidates_across_rows(record)",
             "matchingAttempts": sample.get("matchingAttempts", []),
             "sourceToTargetMapping": {
                 "variable": "mod_mapping_by_ref[mod_ref].transfer.matchedEntry / build_source_to_target_mapping(matched_projection)",
@@ -2755,10 +3024,8 @@ def _preserved_mo2_priority_for_vortex_record(
             or matching_entry.get("sourceOrderIndex") != source_order):
         return None, None
     expected_pane_order = len(entries) - 1 - source_order
-    if pane_order is None:
-        # Legacy metadata stored only the file-order index. Since MO2 writes
-        # modlist.txt bottom-to-top, invert that index when restoring it.
-        pane_order = expected_pane_order
+    if not isinstance(pane_order, int) or isinstance(pane_order, bool):
+        return None, None
     if (not isinstance(pane_order, int) or isinstance(pane_order, bool)
             or pane_order != expected_pane_order
             or (matching_entry.get("paneOrderIndex") is not None
@@ -2800,6 +3067,8 @@ def _vortex_requirement_plugin_inputs(
     profile: dict[str, Any],
     members: dict[str, bytes],
     logger: logging.Logger,
+    *,
+    game_id: str | None = None,
 ) -> tuple[set[str] | None, set[str]]:
     """Read explicit active plugin names and engine-managed game masters.
 
@@ -2809,6 +3078,8 @@ def _vortex_requirement_plugin_inputs(
     enabled plugins, so the resolver never has to guess.
     """
     profile_meta = profile_data_metadata(profile)
+    effective_game_id = str(game_id or profile.get("gameDomain") or "").strip()
+    plugin_format = _vortex_plugins_txt_format(effective_game_id or None)
     implicit_names = profile_meta.get("implicitPluginNames")
     game_masters = {
         Path(str(value).replace("\\", "/")).name.casefold()
@@ -2838,6 +3109,17 @@ def _vortex_requirement_plugin_inputs(
         if isinstance(fallback, str) and fallback.strip():
             payload = fallback
 
+    if plugin_format == "morrowind_game_files":
+        logger.info(
+            "Plugin master dependency checks skipped for Morrowind: Vortex stores enabled plugin order in Morrowind.ini [Game Files] and file timestamps, not in plugins.txt; no activation states were inferred"
+        )
+        return None, game_masters
+    if plugin_format == "unknown":
+        logger.warning(
+            "Plugin master dependency checks skipped: no verified Vortex plugins.txt activation format is registered for game %r; activation states were not guessed",
+            effective_game_id,
+        )
+        return None, game_masters
     if payload is None:
         logger.info(
             "Plugin master dependency checks skipped: the selected Vortex profile has no readable explicit plugins.txt activation list; optional patch plugins are not assumed active"
@@ -2846,7 +3128,8 @@ def _vortex_requirement_plugin_inputs(
 
     try:
         _listed_names, states = _parse_bethesda_plugins_text(
-            payload, "selected Vortex profile plugins.txt for requirement resolution"
+            payload, "selected Vortex profile plugins.txt for requirement resolution",
+            format=plugin_format,
         )
     except (TypeError, ValueError, UnicodeError) as exc:
         logger.warning(
@@ -2863,6 +3146,42 @@ def _vortex_requirement_plugin_inputs(
     return enabled, game_masters
 
 
+def _compare_planned_mo2_fomod(
+    record: dict[str, Any], candidates: list[Any], downloads_dir: str | Path | None,
+    logger: logging.Logger, matching_context: ModMatchingContext,
+) -> tuple[Path | None, bool | None]:
+    """Compare the FOMOD choices like the import does.
+
+    Returns the installed mod and True (same choice), False (every candidate
+    has another choice) or None (unknown, or the mod has no FOMOD data).
+    """
+    source = record.get("fomod") if isinstance(record.get("fomod"), dict) else None
+    comparable = source is not None and normalize_fomod_for_comparison(source) is not None
+    folders: list[Path] = []
+    results: list[str] = []
+    for candidate in candidates:
+        normalized = _normalise_mo2_fomod_candidate(candidate)
+        if normalized is None:
+            continue
+        folder, ini = normalized
+        result = FOMOD_UNKNOWN
+        if comparable:
+            result = compare_fomod_selections(source, _mo2_target_fomod_for_matching(
+                folder, ini, downloads_dir, logger, matching_context=matching_context,
+                require_module_config_identity=bool(source.get("moduleConfigSha256")),
+            ), lambda: _mo2_target_archive(ini, downloads_dir, matching_context))
+            if result != FOMOD_MATCH and _mo2_target_has_choice(
+                    source, folder, ini, downloads_dir, logger, matching_context):
+                result = FOMOD_MATCH
+        if result == FOMOD_MATCH:
+            return folder, True
+        folders.append(folder)
+        results.append(result)
+    if results and all(result == FOMOD_MISMATCH for result in results):
+        return folders[0], False
+    return (folders[0], None) if len(folders) == 1 else (None, None)
+
+
 def plan_collection_mo2_mod_file_refs(
     bundle: str | Path,
     target_instance: str | Path,
@@ -2870,8 +3189,14 @@ def plan_collection_mo2_mod_file_refs(
     *,
     matching_rows: list[list[str]] | None = None,
     selection: dict[str, Any] | None = None,
+    fomod_version_matching: bool = True,
+    matches: dict[str, dict[str, Any]] | None = None,
 ) -> set[str]:
     """Return Collection mod refs that need source files in the MO2 import.
+
+    ``matches`` receives the installed mod found for each ref: its name, its
+    folder, whether it has the same FOMOD choice, and all mods that matched.
+    Without a clear result the folder is None.
 
     This is a read-only preflight. It builds the same six-field target catalog
     and calls the same strict ModMatchingContext wrapper as the real importer,
@@ -2886,21 +3211,22 @@ def plan_collection_mo2_mod_file_refs(
         raise ValueError("Collection package does not contain a profile for MO2 matching preflight")
 
     raw_profile_entries = profile.get("mods") if isinstance(profile.get("mods"), list) else []
+    source_extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
+    stored_selection = source_extensions.get("transferSelection") if isinstance(source_extensions.get("transferSelection"), dict) else {}
+    chosen_selection = normalize_selection(selection if selection is not None else stored_selection)
     trusted_active_only = source_manifest_is_trusted_active_only(manifest, profile)
     active_entries = [
         entry for entry in raw_profile_entries
-        if isinstance(entry, dict) and (
-            entry.get("enabled") is True
-            or (trusted_active_only and entry.get("enabled") is None)
+        if include_profile_member(
+            entry, transfer_deactivated=chosen_selection["transfer_deactivated_mods"],
+            trusted_active_only=trusted_active_only,
         )
     ]
     if selection is not None:
         manifest = apply_manifest_selection(
             manifest, selection, logger, preserve_matching_identity=True,
         )
-        extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
-        transfer_selection = extensions.get("transferSelection") if isinstance(extensions.get("transferSelection"), dict) else {}
-        if not normalize_selection(transfer_selection).get("profile_membership", True):
+        if not chosen_selection.get("profile_membership", True):
             active_entries = []
     source_manager = str((manifest.get("source") or {}).get("manager") or "unknown").casefold()
     game_metadata = manifest.get("game") if isinstance(manifest.get("game"), dict) else {}
@@ -2911,7 +3237,9 @@ def plan_collection_mo2_mod_file_refs(
     }
 
     target_root = resolve_mo2_instance(target_instance)
-    target_mods_dir = Path(mo2_instance_paths(target_root)["mods"])
+    plan_target_paths = mo2_instance_paths(target_root)
+    target_mods_dir = Path(plan_target_paths["mods"])
+    target_downloads_dir = Path(plan_target_paths["downloads"])
     target_index: list[tuple[Path, configparser.ConfigParser]] = []
     target_scan_started = time.perf_counter()
     # A valid MO2 instance can have a configured Mods directory that has not
@@ -2947,7 +3275,7 @@ def plan_collection_mo2_mod_file_refs(
         _mapping_path_key(indexed_folder): (indexed_folder, indexed_ini)
         for indexed_folder, indexed_ini in target_index
     }
-    rows = matching_rows or [["name", "version"], ["archive_filename"]]
+    rows = matching_rows or [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
     matching_context = ModMatchingContext(rows, logger, game_id=matching_game_id)
     for catalog_entry in initial_target_catalog:
         target_path = catalog_entry.get("folderPath") if isinstance(catalog_entry, dict) else None
@@ -2955,6 +3283,7 @@ def plan_collection_mo2_mod_file_refs(
         if payload is not None:
             _add_vortex_to_mo2_target_catalog_entry_to_matching_context(
                 matching_context, catalog_entry, payload[0], payload[1],
+                downloads_dir=target_downloads_dir,
             )
 
     needed: set[str] = set()
@@ -2980,12 +3309,30 @@ def plan_collection_mo2_mod_file_refs(
             ).get("sourceRecordSnapshot")
             if isinstance(source_snapshot, dict):
                 match_record = source_snapshot
-        target, _strategy = _find_mo2_target(
-            match_record, target_index, logger=logger,
-            missing_is_expected=True, matching_rows=rows,
-            matching_context=matching_context,
+        # Only decides which files to extract; the import itself compares the
+        # FOMOD choices afterwards and warns when a match stays ambiguous.
+        target, _strategy = _find_mo2_target_by_matching_rows(
+            match_record, matching_context, logger=logger, defer_ambiguity_warning=True,
         )
-        if target is not None:
+        same_choice: bool | None = None
+        found = list(matching_context.last_ambiguous_candidates if matching_context.last_ambiguous
+                     else matching_context.last_candidate_result)
+        if fomod_version_matching:
+            installed, same_choice = _compare_planned_mo2_fomod(
+                record, found, target_downloads_dir, logger, matching_context,
+            )
+            if same_choice is not None:
+                target = installed
+        if matches is not None:
+            folders = [item[0] for item in map(_normalise_mo2_fomod_candidate, found) if item is not None]
+            if target is not None and target not in folders:
+                folders.append(target)
+            if folders:
+                matches[mod_ref] = {
+                    "name": (target or folders[0]).name, "folder": target, "same_choice": same_choice,
+                    "candidates": [(folder.name, folder.name, folder) for folder in folders],
+                }
+        if target is not None and same_choice is not False:
             matched_count += 1
             continue
         needed.add(mod_ref)
@@ -3019,8 +3366,15 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                                  source_archive_conflicts: set[str] | None = None,
                                  cancel_check: Callable[[], None] | None = None,
                                  allow_source_move: bool = False,
-                                 created_mod_folders: list[str] | None = None) -> dict[str, Any]:
+                                 created_mod_folders: list[str] | None = None,
+                                 fomod_version_matching: bool = True,
+                                 archive_file_installer: bool | frozenset[str] = False,
+                                 fomod_archive_file_installer_mode: bool = True,
+                                 target_choices: dict[str, str | None] | None = None) -> dict[str, Any]:
     """Create a new native MO2 profile from a bundle, matching already-installed mods.
+
+    ``target_choices`` holds decisions made before: the mod folder to use for a
+    ref, or None for a separate variant.
 
     Mod contents are copied only when ``include_mod_files`` is enabled. Existing
     target folders are never overwritten; only missing folders are copied from
@@ -3029,7 +3383,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     bundle_path = Path(bundle).expanduser().resolve()
     logger.info(
         "MO2 Mod Matching configuration: %s; filters within each row are AND; every configured row is an OR alternative; multiple distinct targets across rows are ambiguous",
-        matching_rows if matching_rows is not None else [["name", "version"], ["archive_filename"]],
+        matching_rows if matching_rows is not None else [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]],
     )
     target_root = resolve_mo2_instance(target_instance)
     target_paths = mo2_instance_paths(target_root)
@@ -3051,6 +3405,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     # profile is backed up/removed, so its Creation Club and DLC entries can
     # also be preserved in the replacement profile.
     existing_dlc_cc_rows = _collect_mo2_dlc_cc_entries(target_profiles_dir)
+    enabled_mods_by_profile = _enabled_mo2_mods_by_profile(target_profiles_dir)
     if target_dir.exists():
         if not overwrite_existing_profile:
             raise FileExistsError(f"Target MO2 profile already exists; choose another name: {target_dir}")
@@ -3074,40 +3429,60 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     # must still remain active-only in that case.
     source_profiles = manifest.get("profiles") if isinstance(manifest.get("profiles"), list) else []
     source_profile = next((item for item in source_profiles if isinstance(item, dict)), None)
+    source_profile_name = str((source_profile or {}).get("name") or "Unknown Profile").strip() or "Unknown Profile"
+    archive_install_jobs: list[dict[str, Any]] = []
+    queued_archive_mod_names: set[str] = set()
+    # Only persist a source FOMOD record onto a destination that was verified
+    # to use that selection, or whose files were just copied from that source.
+    # Unknown legacy targets must remain unknown rather than being labelled with
+    # the source profile's choices merely because the ordinary Mod Matching
+    # result happened to be unique.
+    fomod_persist_safe_refs: set[str] = set()
+    fomod_matching_stats = {"enabled": bool(fomod_version_matching), "checked": 0, "matched": 0, "mismatched": 0, "unknown": 0, "variantsCreated": 0}
     if source_profile is not None:
         raw_source_entries = source_profile.get("mods") if isinstance(source_profile.get("mods"), list) else []
         trusted_active_only = source_manifest_is_trusted_active_only(manifest, source_profile)
+        source_extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
+        stored_selection = source_extensions.get("transferSelection") if isinstance(source_extensions.get("transferSelection"), dict) else {}
+        prefilter_selection = normalize_selection(selection if selection is not None else stored_selection)
+        include_deactivated = prefilter_selection["transfer_deactivated_mods"]
         filtered_source_entries = [
             entry for entry in raw_source_entries
-            if isinstance(entry, dict) and (
-                entry.get("enabled") is True
-                or (trusted_active_only and entry.get("enabled") is None)
+            if include_profile_member(
+                entry, transfer_deactivated=include_deactivated,
+                trusted_active_only=trusted_active_only,
             )
         ]
         removed_disabled = sum(
-            1 for entry in raw_source_entries if isinstance(entry, dict) and not (
-                entry.get("enabled") is True
-                or (trusted_active_only and entry.get("enabled") is None)
+            1 for entry in raw_source_entries if isinstance(entry, dict) and not include_profile_member(
+                entry, transfer_deactivated=include_deactivated,
+                trusted_active_only=trusted_active_only,
             )
         )
         removed_malformed = sum(1 for entry in raw_source_entries if not isinstance(entry, dict))
         source_profile["mods"] = filtered_source_entries
-        logger.info("Source active-only prefilter before target selection: retained=%d disabled_or_unverified_excluded=%d malformed_excluded=%d trusted_active_only_provenance=%s",
-                    len(filtered_source_entries), removed_disabled, removed_malformed, trusted_active_only)
+        logger.info("Source profile-membership prefilter before target selection: retained=%d deactivated_or_unverified_excluded=%d malformed_excluded=%d trusted_active_only_provenance=%s transfer_deactivated_mods=%s",
+                    len(filtered_source_entries), removed_disabled, removed_malformed, trusted_active_only, include_deactivated)
     requirement_enabled_plugin_names: set[str] | None = None
     requirement_game_master_names: set[str] = set()
     source_manager_before_selection = str(
         (manifest.get("source") or {}).get("manager") or ""
     ).casefold()
     if source_manager_before_selection == "vortex" and source_profile is not None:
+        source_game_for_plugins = str(
+            source_profile.get("gameDomain")
+            or ((manifest.get("game") or {}).get("domain") if isinstance(manifest.get("game"), dict) else "")
+            or ""
+        )
         requirement_enabled_plugin_names, requirement_game_master_names = (
-            _vortex_requirement_plugin_inputs(source_profile, members, logger)
+            _vortex_requirement_plugin_inputs(
+                source_profile, members, logger, game_id=source_game_for_plugins,
+            )
         )
     if selection is not None:
         manifest = apply_manifest_selection(
             manifest, selection, logger, preserve_matching_identity=True,
         )
-    loot_member = selected_loot_userlist_member(manifest, members)
     source_manager = str((manifest.get("source") or {}).get("manager") or "unknown").casefold()
     target_index: list[tuple[Path, configparser.ConfigParser]] = []
     target_scan_started = time.perf_counter()
@@ -3195,31 +3570,51 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     )
     transfer_profile_membership = transfer_selection["profile_membership"]
     transfer_mod_status = mod_status_selected(transfer_selection)
-    # Source selection is active-only. Explicitly disabled entries from older
-    # bundles are excluded defensively; None remains valid for active-only
-    # bundles where the user intentionally omitted activation-state metadata.
+    transfer_deactivated_mods = transfer_selection["transfer_deactivated_mods"]
+    # Deactivated source-profile members are opt-in. Their false activation
+    # state is retained independently from membership so importing them does
+    # not accidentally enable them in the destination profile.
     trusted_active_only = source_manifest_is_trusted_active_only(manifest, profile)
     profile_entries = ([entry for entry in raw_profile_entries
-                        if isinstance(entry, dict) and (
-                            entry.get("enabled") is True
-                            or (trusted_active_only and entry.get("enabled") is None)
+                        if include_profile_member(
+                            entry, transfer_deactivated=transfer_deactivated_mods,
+                            trusted_active_only=trusted_active_only,
                         )]
                        if transfer_profile_membership else [])
     excluded_non_active = sum(
-        1 for entry in raw_profile_entries if isinstance(entry, dict) and not (
-            entry.get("enabled") is True
-            or (trusted_active_only and entry.get("enabled") is None)
+        1 for entry in raw_profile_entries if isinstance(entry, dict) and not include_profile_member(
+            entry, transfer_deactivated=transfer_deactivated_mods,
+            trusted_active_only=trusted_active_only,
         )
     )
     excluded_malformed = sum(1 for entry in raw_profile_entries if not isinstance(entry, dict))
-    logger.info("MO2 target import active-only selection: membership_included=%s selected_enabled_source_members=%d disabled_or_unverified_source_members_excluded=%d malformed_entries=%d activation_status_included=%s trusted_active_only_provenance=%s",
-                transfer_profile_membership, len(profile_entries), excluded_non_active, excluded_malformed,
-                transfer_mod_status, trusted_active_only)
+    logger.info("MO2 target import profile selection: membership_included=%s selected_members=%d deactivated_source_members_included=%d deactivated_or_unverified_source_members_excluded=%d malformed_entries=%d activation_status_included=%s trusted_active_only_provenance=%s",
+                transfer_profile_membership, len(profile_entries),
+                sum(1 for entry in profile_entries if entry.get("enabled") is False),
+                excluded_non_active, excluded_malformed, transfer_mod_status, trusted_active_only)
+    archive_preflight_by_ref: dict[str, Path] = {}
+    if archive_file_installer:
+        preflight_records: list[dict[str, Any]] = []
+        for entry in profile_entries:
+            mod_ref = str(entry.get("modRef") or entry.get("id") or "")
+            record = mods_by_id.get(mod_ref)
+            if mod_ref and isinstance(record, dict) and installs_from_archive(
+                    archive_file_installer, mod_ref, record):
+                archive_record = deepcopy(record)
+                archive_record["id"] = mod_ref
+                preflight_records.append(archive_record)
+        archive_preflight_by_ref = find_archives_for_records(
+            target_paths.get("downloads") or "", preflight_records, logger,
+        )
+        logger.info(
+            "MO2 Archive file Installer parallel preflight completed: requested=%d found=%d",
+            len(preflight_records), len(archive_preflight_by_ref),
+        )
     game_metadata = manifest.get("game") if isinstance(manifest.get("game"), dict) else {}
     matching_game_id = profile.get("gameDomain") or game_metadata.get("domain")
     matching_index_started = time.perf_counter()
     matching_context = ModMatchingContext(
-        matching_rows or [["name", "version"], ["archive_filename"]], logger,
+        matching_rows or [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]], logger,
         game_id=matching_game_id,
     )
     target_payload_by_path = {
@@ -3235,6 +3630,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             continue
         _add_vortex_to_mo2_target_catalog_entry_to_matching_context(
             matching_context, catalog_entry, payload[0], payload[1],
+            downloads_dir=target_paths.get("downloads"),
         )
     logger.info(
         "Vortex -> MO2 Mod Matching destination catalog indexed: targets=%d elapsed=%.3fs",
@@ -3449,26 +3845,113 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             if isinstance(mapping_entry, dict):
                 mapping_entry["matching"]["sourceInput"] = "mappingTable[sourceRef].source.sourceRecordSnapshot"
                 mapping_entry["matching"]["targetInput"] = "targetCatalog snapshot captured before matching"
-            target, strategy = _find_mo2_target(
-                matching_record, target_index, logger=logger,
-                missing_is_expected=include_mod_files,
-                matching_rows=matching_rows, matching_context=matching_context,
-                include_diagnostics=(
-                    transfer_trace_sample is not None
-                    and mod_ref == str(transfer_trace_sample.get("modRef") or "")
-                ),
+            target, strategy = _find_mo2_target_by_matching_rows(
+                matching_record, matching_context, logger=logger, defer_ambiguity_warning=True,
             )
             _capture_vortex_to_mo2_match_attempt(
                 transfer_trace_sample, mod_ref, matching_context, target, strategy,
                 stage="initial_target_lookup",
             )
+            candidates_for_fomod = list(matching_context.last_candidate_result)
+            if matching_context.last_ambiguous:
+                candidates_for_fomod = list(matching_context.last_ambiguous_candidates)
+            source_fomod = record.get("fomod") if isinstance(record.get("fomod"), dict) else None
+            fomod_forced_new_variant = False
+            if fomod_version_matching and source_fomod is not None and candidates_for_fomod:
+                fomod_matching_stats["checked"] += 1
+                assessed: list[tuple[Path, configparser.ConfigParser, str]] = []
+                malformed_candidate_count = 0
+                # An incomplete source selection compares as unknown with every
+                # target, so do not reconstruct the target from its archive.
+                source_fomod_comparable = normalize_fomod_for_comparison(source_fomod) is not None
+                for candidate_entry in candidates_for_fomod:
+                    normalized_candidate = _normalise_mo2_fomod_candidate(candidate_entry)
+                    if normalized_candidate is None:
+                        malformed_candidate_count += 1
+                        logger.warning(
+                            "Skipping malformed MO2 FOMOD matching candidate payload: source=%s candidate_type=%s payload_type=%s",
+                            record.get("name") or mod_ref,
+                            type(candidate_entry).__name__,
+                            type(candidate_entry[1]).__name__ if isinstance(candidate_entry, (tuple, list)) and len(candidate_entry) == 2 else "unavailable",
+                        )
+                        continue
+                    candidate_folder, candidate_ini = normalized_candidate
+                    if source_fomod_comparable:
+                        candidate_fomod = _mo2_target_fomod_for_matching(
+                            candidate_folder, candidate_ini, target_paths.get("downloads"), logger,
+                            matching_context=matching_context,
+                            require_module_config_identity=bool(source_fomod.get("moduleConfigSha256")),
+                        )
+                        comparison = compare_fomod_selections(
+                            source_fomod, candidate_fomod,
+                            lambda: _mo2_target_archive(candidate_ini, target_paths.get("downloads"), matching_context))
+                        if comparison != FOMOD_MATCH and _mo2_target_has_choice(
+                                source_fomod, candidate_folder, candidate_ini,
+                                target_paths.get("downloads"), logger, matching_context):
+                            comparison = FOMOD_MATCH
+                    else:
+                        comparison = FOMOD_UNKNOWN
+                    assessed.append((candidate_folder, candidate_ini, comparison))
+                    logger.info("FOMOD Version Matching candidate: source=%s target=%s result=%s", record.get("name") or mod_ref, candidate_folder.name, comparison)
+                if malformed_candidate_count:
+                    logger.warning(
+                        "FOMOD Version Matching ignored malformed candidate payloads without treating them as mismatches: source=%s count=%d",
+                        record.get("name") or mod_ref, malformed_candidate_count,
+                    )
+                    if not assessed:
+                        fomod_matching_stats["unknown"] += 1
+                fomod_matches = [item for item in assessed if item[2] == FOMOD_MATCH]
+                fomod_mismatches = [item for item in assessed if item[2] == FOMOD_MISMATCH]
+                fomod_unknowns = [item for item in assessed if item[2] == FOMOD_UNKNOWN]
+                if len(fomod_matches) == 1:
+                    target = fomod_matches[0][0]
+                    strategy = "fomod_version_match"
+                    fomod_matching_stats["matched"] += 1
+                    fomod_persist_safe_refs.add(str(mod_ref))
+                    logger.info("FOMOD Version Matching selected existing variant: %s", target)
+                elif len(fomod_matches) > 1:
+                    # The choice is installed more than once: reuse one variant and copy no files.
+                    chosen_name = choose_equal_variant(
+                        [item[0].name for item in fomod_matches], enabled_mods_by_profile, target_name)
+                    target = next(item[0] for item in fomod_matches if item[0].name == chosen_name)
+                    strategy = "fomod_version_match"
+                    fomod_matching_stats["matched"] += 1
+                    fomod_persist_safe_refs.add(str(mod_ref))
+                    logger.info(
+                        "Several MO2 mods have the same FOMOD choice; reused one without copying files: source=%s target=%s variants=%s",
+                        record.get("name") or mod_ref, target.name, [item[0].name for item in fomod_matches],
+                    )
+                elif assessed and len(fomod_mismatches) == len(assessed):
+                    target = None
+                    strategy = "fomod_version_mismatch"
+                    fomod_forced_new_variant = True
+                    fomod_matching_stats["mismatched"] += 1
+                    logger.info("No installed Mod Matching candidate has the source FOMOD selection; a separate variant is required: %s", record.get("name") or mod_ref)
+                elif len(candidates_for_fomod) == 1 and len(fomod_unknowns) == 1:
+                    # Historical MO2 installs may not have a persisted selection. Unknown is not a mismatch.
+                    target = fomod_unknowns[0][0]
+                    fomod_matching_stats["unknown"] += 1
+                    logger.info("FOMOD Version Matching is unknown for existing MO2 mod; preserving ordinary Mod Matching result: %s", target)
+                elif not fomod_matches and fomod_unknowns:
+                    # Do not invent a mismatch from incomplete historical FOMOD data.
+                    # The single-candidate case is handled above.
+                    target = None
+                    strategy = "fomod_version_matching_ambiguous_unknown"
+                    fomod_matching_stats["unknown"] += 1
+            if target_choices and str(mod_ref) in target_choices:
+                decided = target_choices[str(mod_ref)]
+                if decided is None:
+                    target, strategy, fomod_forced_new_variant = None, "fomod_version_mismatch", True
+                elif (target_mods_dir / decided).is_dir():
+                    target, strategy, fomod_forced_new_variant = target_mods_dir / decided, "same_files", False
+                logger.info("Used the decision of the list check: source=%s target=%s", record.get("name") or mod_ref, decided or "separate variant")
+            matching_context.settle_ambiguity(
+                target is not None or fomod_forced_new_variant, target.name if target is not None else None)
             if mapping_entry is not None:
-                candidates_for_mapping = list(matching_context.last_candidate_result)
-                if matching_context.last_ambiguous:
-                    candidates_for_mapping = list(matching_context.last_ambiguous_candidates)
+                candidates_for_mapping = list(candidates_for_fomod)
                 matching_status = (
-                    "ambiguous" if matching_context.last_ambiguous
-                    else "matched" if len(candidates_for_mapping) == 1
+                    "ambiguous" if target is None and (matching_context.last_ambiguous or strategy.startswith("fomod_version_matching_ambiguous"))
+                    else "matched" if target is not None
                     else "unmatched"
                 )
                 _capture_vortex_to_mo2_mapping_match(
@@ -3476,6 +3959,82 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                     outcome_status=matching_status,
                 )
                 mapping_entry["matching"]["selectionStrategy"] = strategy
+            if target is None and installs_from_archive(archive_file_installer, mod_ref, record):
+                if matching_context.last_ambiguous and not fomod_forced_new_variant:
+                    unmatched.append({
+                        "modRef": mod_ref,
+                        "name": str(record.get("name") or mod_ref),
+                        "status": "ambiguous_mod_matching_manual_resolution_required",
+                    })
+                    set_mapping_status(mapping_entry, "ambiguous_mod_matching_manual_resolution_required")
+                    logger.warning(
+                        "Archive file Installer skipped an ambiguous Mod Matching result rather than creating a potentially duplicate mod: %s",
+                        record.get("name") or mod_ref,
+                    )
+                    continue
+                archive_path = archive_preflight_by_ref.get(str(mod_ref))
+                archive_data = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+                identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+                try:
+                    nexus_mod_id = int(identifiers.get("nexusModId") or archive_data.get("modId") or 0)
+                    nexus_file_id = int(identifiers.get("nexusFileId") or archive_data.get("fileId") or 0)
+                except (TypeError, ValueError):
+                    nexus_mod_id = nexus_file_id = 0
+                # Category 2 (local archive) and Category 3 (Nexus download)
+                # share the same native MO2 installer queue. A missing archive
+                # may only become a download job when the exact Nexus ID pair
+                # is present; filename-only or fuzzy download guesses are not
+                # permitted.
+                if archive_path is not None or (nexus_mod_id > 0 and nexus_file_id > 0):
+                    if fomod_forced_new_variant:
+                        fomod_matching_stats["variantsCreated"] += 1
+                    base_name = str(record.get("name") or mod_ref).strip() or str(mod_ref)
+                    suggested_name = base_name
+                    if fomod_forced_new_variant:
+                        signature = fomod_signature(source_fomod) or str(mod_ref)[-8:]
+                        suggested_name = f"{base_name} [FOMOD-{signature}]"
+                    elif os.path.lexists(target_mods_dir / _safe_mo2_mod_folder_name(suggested_name)):
+                        suggested_name = f"{base_name} [MVTB-{str(mod_ref)[-8:]}]"
+                    safe_suggested = _safe_mo2_mod_folder_name(suggested_name)
+                    unique_base = safe_suggested
+                    suffix_index = 2
+                    while (os.path.lexists(target_mods_dir / safe_suggested)
+                           or safe_suggested.casefold() in queued_archive_mod_names):
+                        safe_suggested = f"{unique_base}-{suffix_index}"
+                        suffix_index += 1
+                    suggested_name = safe_suggested
+                    queued_archive_mod_names.add(suggested_name.casefold())
+                    job = {
+                        "archivePath": str(archive_path) if archive_path is not None else None,
+                        "modName": suggested_name,
+                        "sourceProfile": source_profile_name,
+                        "sourceModRef": str(mod_ref),
+                        "sourceModName": str(record.get("name") or base_name),
+                        "nexusModId": nexus_mod_id or None,
+                        "nexusFileId": nexus_file_id or None,
+                        "expectedArchiveFileName": str(archive_data.get("fileName") or archive_data.get("filename") or "") or None,
+                        "expectedFileSize": archive_data.get("fileSizeBytes") or archive_data.get("fileSize") or archive_data.get("sizeBytes"),
+                        "expectedFileMD5": str(archive_data.get("fileMD5") or "").strip().casefold() or None,
+                        "fomod": preserve_raw_fomod(source_fomod) if source_fomod is not None else None,
+                        "fomodArchiveInstallerMode": bool(fomod_archive_file_installer_mode and fomod_version_matching),
+                        "fomodVersionMatching": bool(fomod_version_matching),
+                        "forceVariant": bool(fomod_forced_new_variant),
+                    }
+                    archive_install_jobs.append(job)
+                    logger.info("MO2 archive installer queued: mod=%s source=%s profile=%s fomod_mode=%s", base_name, "local" if archive_path is not None else "authenticated_nexus_download", target_name, bool(fomod_archive_file_installer_mode and fomod_version_matching))
+                    set_mapping_status(mapping_entry, "archive_install_queued", details={"archivePath": str(archive_path) if archive_path is not None else None, "downloadRequired": archive_path is None, "suggestedModName": suggested_name})
+                    continue
+                logger.info("Archive file Installer cannot automatically queue %s: no verified local archive and no exact Nexus mod/file ID pair; manual resolution is required", record.get("name") or mod_ref)
+                unmatched.append({
+                    "modRef": mod_ref,
+                    "name": str(record.get("name") or mod_ref),
+                    "status": "archive_manual_resolution_required",
+                    "archiveFileName": str(archive_data.get("fileName") or archive_data.get("filename") or "") or None,
+                })
+                set_mapping_status(mapping_entry, "archive_manual_resolution_required")
+                # When the Archive file Installer is selected, do not silently
+                # substitute a folder copy for a missing/unsupported archive.
+                continue
             if target is None and include_mod_files:
                 if source_folder is None or not source_folder.is_dir():
                     logger.warning(
@@ -3493,6 +4052,15 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                     target_folder_name = _safe_mo2_mod_folder_name(
                         strip_mod_name_version_suffix(str(matching_record.get("name") or record.get("name") or mod_ref))
                     )
+                if fomod_forced_new_variant:
+                    signature = fomod_signature(source_fomod) or str(mod_ref)[-8:]
+                    variant_base = f"{target_folder_name} [FOMOD-{signature}]"
+                    target_folder_name = variant_base
+                    suffix_index = 2
+                    while os.path.lexists(target_mods_dir / target_folder_name):
+                        target_folder_name = f"{variant_base}-{suffix_index}"
+                        suffix_index += 1
+                    fomod_matching_stats["variantsCreated"] += 1
                 dest_folder = target_mods_dir / target_folder_name
 
                 # If the logical mod name already exists under another
@@ -3658,6 +4226,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 for stat_key in ("filesCopied", "bytesCopied", "skippedReparsePoints"):
                     copied_mod_stats[stat_key] += int(copy_stats.get(stat_key, 0))
                 copied_ini = _read_ini(dest_folder / "meta.ini")
+                if fomod_forced_new_variant:
+                    _append_mo2_transfer_comment(dest_folder / "meta.ini", source_profile_name)
                 # The durable meta.ini is written in the later metadata phase,
                 # but the in-memory catalogue must already know this exact
                 # source version. Otherwise a second distinct release with the
@@ -3676,15 +4246,29 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                         if not copied_ini.has_section("General"):
                             copied_ini.add_section("General")
                         copied_ini.set("General", "version", source_version_for_catalog)
-                    if source_version_for_catalog or source_archive_name_for_catalog:
+                    source_archive_hash_for_catalog = (
+                        str(source_archive_for_catalog.get("hash") or "").strip()
+                        if isinstance(source_archive_for_catalog, dict) else ""
+                    )
+                    if source_version_for_catalog or source_archive_name_for_catalog or source_archive_hash_for_catalog:
                         if not copied_ini.has_section("Bridge Metadata"):
                             copied_ini.add_section("Bridge Metadata")
                         if source_version_for_catalog:
                             copied_ini.set("Bridge Metadata", "version", source_version_for_catalog)
                         if source_archive_name_for_catalog:
                             copied_ini.set("Bridge Metadata", "archiveName", source_archive_name_for_catalog)
+                        if source_archive_hash_for_catalog:
+                            copied_ini.set("Bridge Metadata", "archiveHash", source_archive_hash_for_catalog)
+                            copied_ini.set("Bridge Metadata", "archiveHashAlgorithm", "xxHash64")
                 target_index.append((dest_folder, copied_ini))
-                _add_mo2_target_to_matching_context(matching_context, dest_folder, copied_ini)
+                if (isinstance(source_fomod, dict)
+                        and str(source_fomod.get("selectionState") or "").casefold() in {"known", "complete"}):
+                    # These files were copied from this exact source record, so
+                    # the source FOMOD selection is valid provenance for them.
+                    fomod_persist_safe_refs.add(str(mod_ref))
+                _add_mo2_target_to_matching_context(
+                    matching_context, dest_folder, copied_ini, downloads_dir=target_paths.get("downloads"),
+                )
                 # This folder was just created by this transfer from this exact
                 # source record after the ordinary configured Mod Matching pass
                 # found no existing destination. Its provenance is therefore
@@ -3729,7 +4313,9 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                             if indexed_folder.resolve() == target.resolve():
                                 refreshed_ini = _read_ini(target / "meta.ini")
                                 target_index[target_index_position] = (target, refreshed_ini)
-                                _add_mo2_target_to_matching_context(matching_context, target, refreshed_ini)
+                                _add_mo2_target_to_matching_context(
+                                    matching_context, target, refreshed_ini, downloads_dir=target_paths.get("downloads"),
+                                )
                                 break
                 except (OSError, ValueError) as exc:
                     root_injector_stats["existingTargetsWithoutRootFolder"].append(target.name)
@@ -3995,8 +4581,10 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             # MO2's destination modlist.txt must be written bottom-to-top, so
             # reverse this normalized order exactly once at the file boundary.
             # Vortex and other non-MO2 sources keep their established ordering.
-            modlist_file_order = list(reversed(matched)) if source_manager == "mo2" else matched
-            if source_manager == "mo2":
+            # A Wabbajack list is its own source, but its profile is an MO2 profile.
+            mo2_order = source_manager != "vortex" and str(profile.get("manager") or source_manager).casefold() == "mo2"
+            modlist_file_order = list(reversed(matched)) if mo2_order else matched
+            if mo2_order:
                 logger.info(
                     "MO2 source pane order normalized and reversed once for target modlist.txt: "
                     "active_mods=%d top=%r bottom=%r",
@@ -4006,6 +4594,9 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 )
             for item in modlist_file_order:
                 mod_lines.append(("+" if item["enabled"] else "-") + item["targetName"])
+        # Archive jobs are installed after the profile is created. Do not write
+        # phantom modlist rows for them: MO2 should add the mod only after its
+        # native installer has successfully created the actual mod directory.
         # Make all remaining installed target mods explicitly disabled in the new profile.
         for folder, _ini in sorted(target_index, key=lambda x: x[0].name.casefold()):
             # Native separator folders are UI group labels, never installed
@@ -4050,17 +4641,44 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         if isinstance(lockedorder_txt, str) and lockedorder_txt.strip():
             _write_text_atomic(temporary / "lockedorder.txt", lockedorder_txt)
         source_manager = str(manifest.get("source", {}).get("manager") or "unknown").casefold()
-        profile_data_stats = write_profile_payload_to_mo2(
-            temporary, profile, members, transfer_selection, logger, source_manager=source_manager
-        )
         game_metadata = manifest.get("game") if isinstance(manifest.get("game"), dict) else {}
         source_game_domain = str(game_metadata.get("domain") or profile.get("gameDomain") or "").strip().casefold()
+        profile_data_stats = write_profile_payload_to_mo2(
+            temporary, profile, members, transfer_selection, logger,
+            source_manager=source_manager, game_id=source_game_domain,
+            mo2_mods_root=target_mods_dir,
+            mo2_overwrite_root=Path(target_paths["overwrite"]) if target_paths.get("overwrite") else None,
+            # In a live Vortex -> MO2 transfer, the selected Vortex source
+            # instance supplies the discovered game root for this exact game.
+            # The same installation is used by the target MO2 instance; use it
+            # only as the lowest-priority native Data Files origin. Offline
+            # package/Collection imports without an authoritative game root
+            # remain fail-closed and report unresolved native plugin origins.
+            mo2_game_data_root=Path(source_game_root) if source_manager == "vortex" and source_game_root else None,
+        )
         plugin_activation_incomplete = bool(
             source_manager.casefold() == "vortex"
             and transfer_selection.get("plugin_order", True)
             and source_game_domain in _BETHESDA_PLUGIN_GAME_DOMAINS
             and not profile_data_stats.get("pluginActivationImported")
         )
+        plugin_order_unsupported = bool(profile_data_stats.get("pluginOrderUnsupportedReason"))
+        morrowind_activation_incomplete = bool(
+            source_game_domain == "morrowind"
+            and transfer_selection.get("plugin_order", True)
+            and int(profile_data_stats.get("pluginOrderWritten", 0) or 0) > 0
+            and not profile_data_stats.get("pluginActivationVerified")
+        )
+        morrowind_filetime_incomplete = bool(
+            source_game_domain == "morrowind"
+            and transfer_selection.get("plugin_order", True)
+            and int(profile_data_stats.get("pluginOrderWritten", 0) or 0) > 0
+            and not profile_data_stats.get("pluginFileTimeOrderVerified")
+        )
+        if morrowind_filetime_incomplete:
+            logger.warning(
+                "Morrowind profile order/activation files were restored, but the complete MO2 plugin-origin File-Time order could not be verified. See pluginFileTimeDiagnostics; unresolved native or virtual origins were not stamped.",
+            )
         if plugin_activation_incomplete:
             logger.warning(
                 "Vortex -> MO2 plugin activation was not imported: selected Bethesda source profile has no readable explicit plugins.txt activation list; plugin enabled states were not guessed (game_domain=%s)",
@@ -4088,12 +4706,36 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             )
             for record in manifest.get("mods", [])
         )
+        if source_game_domain == "morrowind":
+            if profile_data_stats.get("pluginOrderWritten") and profile_data_stats.get("pluginActivationImported"):
+                morrowind_plugin_note = (
+                    "Morrowind's complete profile loadorder.txt and enabled-plugin list in the profile-local Morrowind.ini [Game Files] were written and read back. "
+                    + ("Every resolved plugin origin received and passed the File-Time order check. "
+                       if profile_data_stats.get("pluginFileTimeOrderVerified") else
+                       "MO2 plugin-origin File-Time ordering remains incomplete; see pluginFileTimeDiagnostics. Unresolved or ambiguous origins were not stamped. ")
+                )
+            elif profile_data_stats.get("pluginOrderWritten"):
+                activation_reason = str(
+                    profile_data_stats.get("pluginActivationUnsupportedReason")
+                    or "Activation could not be resolved from the selected source profile."
+                )
+                morrowind_plugin_note = (
+                    "Morrowind's complete plugin order was restored to profile loadorder.txt, but plugin activation was not applied: "
+                    + activation_reason + " The MO2 File-Time origin diagnostics are recorded separately."
+                )
+            else:
+                morrowind_plugin_note = str(profile_data_stats.get("pluginOrderUnsupportedReason") or
+                                            "Morrowind plugin order was not transferred because no valid Morrowind adapter payload was available.")
+        else:
+            morrowind_plugin_note = (
+                "Vortex plugins.txt activation markers and loadorder.txt order are normalized into the target MO2 profile and verified by reading both generated files back."
+                if source_manager.casefold() == "vortex" and profile_data_stats.get("pluginActivationImported")
+                else "Plugin activation is copied only when the bundle contains an explicit plugins.txt activation list; a missing list in a selected Bethesda Vortex profile is reported as incomplete, and enabled states are never guessed."
+            )
         notes = [
             ("Missing source mods were copied into the target MO2 mods folder." if include_mod_files
              else "Mod contents were not copied; only uniquely matched installed target mods were included in the profile."),
-            ("Vortex plugins.txt activation markers and loadorder.txt order are normalized into the target MO2 profile and verified by reading both generated files back."
-             if source_manager.casefold() == "vortex" and profile_data_stats.get("pluginActivationImported")
-             else "Plugin activation is copied only when the bundle contains an explicit plugins.txt activation list; a missing list in a selected Bethesda Vortex profile is reported as incomplete, and enabled states are never guessed."),
+            morrowind_plugin_note,
             "FOMOD selections are preserved in companion metadata but are not re-run by MO2 automatically.",
             "Dependencies and non-native manager rules are preserved as companion metadata; they are not silently converted into installer or plugin rules.",
         ]
@@ -4146,7 +4788,13 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             "pluginActivationImported": bool(profile_data_stats.get("pluginActivationImported")),
             "pluginActivationVerified": bool(profile_data_stats.get("pluginActivationVerified")),
             "pluginOrderVerified": bool(profile_data_stats.get("pluginOrderVerified")),
+            "pluginFileTimeOrderVerified": profile_data_stats.get("pluginFileTimeOrderVerified"),
+            "pluginFileTimeIncomplete": morrowind_filetime_incomplete,
+            "pluginFileTimeDiagnostics": deepcopy(profile_data_stats.get("pluginFileTimeDiagnostics")),
             "pluginActivationIncomplete": plugin_activation_incomplete,
+            "morrowindActivationIncomplete": morrowind_activation_incomplete,
+            "pluginActivationUnsupportedReason": profile_data_stats.get("pluginActivationUnsupportedReason"),
+            "pluginOrderUnsupportedReason": profile_data_stats.get("pluginOrderUnsupportedReason"),
             "vortexModRulesPreserved": has_vortex_rules,
             "vortexFileOverridesPresent": has_vortex_file_overrides,
             "vortexFileOverrideAnalysisStatus": (
@@ -4159,6 +4807,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             "rootInjector": dict(root_injector_stats),
             "profileDataRestore": dict(profile_data_stats),
         }
+        report["fomodVersionMatching"] = deepcopy(fomod_matching_stats)
+        report["archiveFileInstaller"] = {"enabled": bool(archive_file_installer), "queued": len(archive_install_jobs), "queueRunsInsideMO2": True}
         _write_text_atomic(temporary / "transfer_report.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         os.replace(temporary, target_dir)
     except Exception:
@@ -4180,7 +4830,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         )
         if any(cleanup_details.values()):
             logger.info(
-                "Migrated obsolete Vortex separator folders: removed=%d profile_rows_removed=%s backups=%d preserved_nonempty=%d rewrite_errors=%d",
+                "Cleaned obsolete MMT-generated Vortex requirement separators: removed=%d profile_rows_removed=%s backups=%d preserved_nonempty=%d rewrite_errors=%d",
                 len(cleanup_details["removed"]),
                 cleanup_details["profileRowsRemoved"],
                 len(cleanup_details["profileBackups"]),
@@ -4226,14 +4876,49 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             str(item.get("modRef")): target_folders_by_name.get(str(item.get("targetName") or "").casefold())
             for item in matched if item.get("modRef")
         }
-    metadata_result = apply_to_mo2(
-        bundle_path, target_mods_dir, None, False, False, True, logger,
-        only_mod_refs=selected_mod_refs,
-        matching_rows=matching_rows,
-        defer_loot_handling=True,
-        bundle_data=(manifest, members),
-        precomputed_target_by_mod_ref=precomputed_target_by_mod_ref,
-    )
+    deferred_metadata_plan = {
+        "onlyModRefs": sorted(selected_mod_refs),
+        "precomputedTargetByModRef": {
+            str(source_ref): str(target_path)
+            for source_ref, target_path in precomputed_target_by_mod_ref.items()
+            if target_path is not None
+        },
+        "skipFomodRefs": sorted(selected_mod_refs - fomod_persist_safe_refs),
+        "deferredUntilArchiveQueueCompletes": bool(archive_install_jobs),
+    }
+    if (source_manager != "vortex" and str(profile.get("manager") or source_manager).casefold() == "mo2"
+            and all(isinstance(item.get("priority"), int) for item in profile_entries)):
+        # MO2 puts every new mod at the end of the list. Remember the source
+        # order (as in modlist.txt) so the installed archives can be moved there.
+        ordered_entries = sorted(profile_entries, key=lambda item: item["priority"], reverse=True)
+        deferred_metadata_plan["modOrder"] = [str(item.get("modRef")) for item in ordered_entries]
+        deferred_metadata_plan["disabledRefs"] = [
+            str(item.get("modRef")) for item in ordered_entries if item.get("enabled") is False
+        ]
+    if archive_install_jobs:
+        # Phase 4 is intentionally deferred. A queued archive does not create
+        # an MO2 IModInterface until MO2's own install pipeline has completed.
+        # Applying metadata here would write against a folder that does not yet
+        # exist (or accidentally bind it to a different pre-existing folder).
+        metadata_result = {
+            "updated": 0,
+            "matchedOrPlanned": len(selected_mod_refs),
+            "items": [],
+            "deferred": True,
+        }
+        logger.info(
+            "Deferring MO2 mod metadata until the native archive queue is terminal: matched_refs=%d queued_installs=%d",
+            len(selected_mod_refs), len(archive_install_jobs),
+        )
+    else:
+        metadata_result = apply_to_mo2(
+            bundle_path, target_mods_dir, False, True, logger,
+            only_mod_refs=selected_mod_refs,
+            matching_rows=matching_rows,
+            bundle_data=(manifest, members),
+            precomputed_target_by_mod_ref=precomputed_target_by_mod_ref,
+            skip_fomod_refs=(selected_mod_refs - fomod_persist_safe_refs),
+        )
     archive_state_result: dict[str, Any] = {
         "enabled": False, "status": "skipped",
         "reason": "source manager is not Vortex", "checkedMods": 0,
@@ -4243,9 +4928,15 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "archiveContentVerifiedCount": 0, "filenameOnlyVerifiedCount": 0,
         "unresolved": [], "items": [], "backups": [],
     }
-    if source_manager == "vortex":
+    # A Wabbajack import names the archives of the mods that MMT installed itself.
+    given_archives = {str(name).casefold() for name in source_archive_paths or {}}
+    if source_manager == "vortex" or given_archives:
         archive_state_result = _repair_vortex_to_mo2_archive_state(
-            matched, mods_by_id, target_root, source_archive_paths,
+            matched if source_manager == "vortex" else [
+                item for item in matched
+                if str((((mods_by_id.get(str(item.get("modRef"))) or {}).get("archive")) or {}).get("fileName") or "")
+                .replace("\\", "/").rsplit("/", 1)[-1].casefold() in given_archives
+            ], mods_by_id, target_root, source_archive_paths,
             archive_selected=bool(transfer_selection.get("archive", True)),
             logger=logger, source_archive_conflicts=source_archive_conflicts,
         )
@@ -4266,34 +4957,16 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     report["metadataApply"] = {
         "updated": metadata_result.get("updated", 0),
         "matchedOrPlanned": metadata_result.get("matchedOrPlanned", 0),
+        "status": "deferred_until_native_archive_installation_finishes" if metadata_result.get("deferred") else "completed",
     }
-    loot_import: dict[str, Any] = {"status": "not_selected_or_not_in_bundle", "written": False}
-    if loot_member:
-        game = manifest.get("game") if isinstance(manifest.get("game"), dict) else {}
-        game_domain = str(game.get("domain") or "")
-        game_name = str(game.get("name") or game_domain or "")
-        if game_domain:
-            loot_import = apply_loot_member(
-                members, manifest, game_domain, game_name, None, logger,
-            )
-        else:
-            loot_import = {
-                "status": "target_not_found", "written": False,
-                "error": "The source bundle does not declare a game domain for LOOT rules.",
-            }
-        report["lootImport"] = loot_import
-        _write_text_atomic(target_dir / "transfer_report.json",
-                           json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    metadata_incomplete = int(metadata_result.get("updated", 0)) < len(matched)
+    metadata_incomplete = (
+        False if metadata_result.get("deferred")
+        else int(metadata_result.get("updated", 0)) < len(matched)
+    )
     archive_state_incomplete = (
-        source_manager == "vortex"
-        and bool(archive_state_result.get("enabled"))
+        bool(archive_state_result.get("enabled"))
         and bool(archive_state_result.get("unresolved"))
     )
-    loot_incomplete = loot_import.get("status") in {"target_not_found", "merge_failed", "cycle_detected"}
-    if loot_incomplete:
-        logger.warning("LOOT rules were not imported: %s", loot_import_issue_message(loot_import))
-
     cleaner_requested = bool(transfer_selection.get("clean_all_separators", False))
     requirement_separators_enabled = bool(transfer_selection.get("requires_separators", False))
     if cleaner_requested and not requirement_separators_enabled:
@@ -4399,9 +5072,103 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 details="See the per-mod details for the reported mapping or installation status.",
             ),
         )
-    return {
+    archive_queue_path = None
+    if archive_install_jobs:
+        try:
+            deploy_mo2_archive_installer(target_root, logger)
+            archive_queue_path = write_mo2_archive_queue(target_root, target_name, archive_install_jobs, logger)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.exception("Could not stage MO2 archive installation queue")
+            for job in archive_install_jobs:
+                unmatched.append({"modRef": job.get("sourceModRef"), "name": job.get("modName"), "status": "archive_queue_stage_failed", "error": str(exc)})
+            # Queue staging failed before MO2 could install anything. Preserve
+            # the already matched target mods by applying metadata only to the
+            # authoritative precomputed target map. Queued/missing source mods
+            # are intentionally excluded and remain unresolved.
+            try:
+                metadata_result = apply_to_mo2(
+                    bundle_path, target_mods_dir, False, True, logger,
+                    only_mod_refs=selected_mod_refs,
+                    matching_rows=matching_rows,
+                    bundle_data=(manifest, members),
+                    precomputed_target_by_mod_ref=precomputed_target_by_mod_ref,
+                    skip_fomod_refs=(selected_mod_refs - fomod_persist_safe_refs),
+                )
+                metadata_incomplete = int(metadata_result.get("updated", 0) or 0) < len(selected_mod_refs)
+                report["metadataApply"] = {
+                    "updated": int(metadata_result.get("updated", 0) or 0),
+                    "matchedOrPlanned": int(metadata_result.get("matchedOrPlanned", len(selected_mod_refs)) or 0),
+                    "status": "existing_targets_only_after_archive_queue_stage_failure",
+                }
+                logger.info(
+                    "Applied metadata to %d already-installed MO2 targets after archive queue staging failed; missing archive jobs were not treated as installed",
+                    int(metadata_result.get("updated", 0) or 0),
+                )
+            except Exception as metadata_exc:
+                metadata_result = {
+                    "updated": 0,
+                    "matchedOrPlanned": len(selected_mod_refs),
+                    "items": [],
+                    "error": str(metadata_exc),
+                }
+                metadata_incomplete = True
+                report["metadataApply"] = {
+                    "updated": 0,
+                    "matchedOrPlanned": len(selected_mod_refs),
+                    "status": "failed_after_archive_queue_stage_failure",
+                    "error": str(metadata_exc),
+                }
+                logger.exception("Could not safely apply metadata to existing MO2 targets after archive queue staging failed")
+            deferred_metadata_plan = None
+    archive_preflight_plan = None
+    if archive_file_installer:
+        from .archive_preflight import build_archive_preflight_plan
+        queued_by_ref = {
+            str(job.get("sourceModRef") or ""): job
+            for job in archive_install_jobs if isinstance(job, dict)
+        }
+        matched_refs = {
+            str(item.get("modRef") or "")
+            for item in matched if isinstance(item, dict) and item.get("modRef")
+        }
+        unmatched_by_ref = {
+            str(item.get("modRef") or ""): item
+            for item in unmatched if isinstance(item, dict) and item.get("modRef")
+        }
+        plan_items: list[dict[str, Any]] = []
+        for entry in profile_entries:
+            mod_ref = str(entry.get("modRef") or entry.get("id") or "").strip()
+            record = mods_by_id.get(mod_ref, {}) if mod_ref else {}
+            if not installs_from_archive(archive_file_installer, mod_ref, record):
+                continue
+            archive_data = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+            identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+            plan_items.append({
+                "modRef": mod_ref,
+                "name": str(record.get("name") or entry.get("name") or mod_ref),
+                "version": str(record.get("version") or ""),
+                "archiveFileName": archive_data.get("fileName") or archive_data.get("filename"),
+                "archivePath": str(archive_preflight_by_ref.get(mod_ref) or "") or None,
+                "nexusModId": identifiers.get("nexusModId") or archive_data.get("modId"),
+                "nexusFileId": identifiers.get("nexusFileId") or archive_data.get("fileId"),
+                "queueJob": queued_by_ref.get(mod_ref),
+                "targetInstalled": mod_ref in matched_refs,
+                "reason": str((unmatched_by_ref.get(mod_ref) or {}).get("status") or ""),
+                "ambiguous": bool((unmatched_by_ref.get(mod_ref) or {}).get("status") in {
+                    "duplicate_target_mapping", "ambiguous_multiple_targets", "ambiguous_matching",
+                }),
+            })
+        archive_preflight_plan = build_archive_preflight_plan(
+            plan_items, target_manager="MO2", game_domain=str(matching_game_id or ""),
+        )
+        report["archiveFileInstaller"]["preflight"] = deepcopy(archive_preflight_plan)
+
+    result = {
         "operation": "bundle_to_mo2",
+        "targetInstance": str(target_root),
         "targetProfile": str(target_dir),
+        "targetModsDir": str(target_mods_dir),
+        "deferredMetadata": deferred_metadata_plan if archive_queue_path else None,
         "sourceActiveMods": sum(1 for entry in profile_entries if entry.get("enabled") is True),
         "sourceProfileMembers": len(profile_entries),
         "excludedDisabledOrUnknown": excluded_non_active,
@@ -4411,7 +5178,11 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "pluginActivationImported": report["pluginActivationImported"],
         "pluginActivationVerified": report["pluginActivationVerified"],
         "pluginOrderVerified": report["pluginOrderVerified"],
+        "pluginFileTimeOrderVerified": profile_data_stats.get("pluginFileTimeOrderVerified"),
+        "pluginFileTimeIncomplete": morrowind_filetime_incomplete,
+        "pluginFileTimeDiagnostics": deepcopy(profile_data_stats.get("pluginFileTimeDiagnostics")),
         "pluginActivationIncomplete": plugin_activation_incomplete,
+        "pluginOrderUnsupportedReason": profile_data_stats.get("pluginOrderUnsupportedReason"),
         "modPriorityOrderBasis": priority_order_basis,
         "vortexRuleConversion": priority_order_details,
         "metadataUpdated": metadata_result.get("updated", 0),
@@ -4422,13 +5193,355 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "modFilesIncluded": bool(include_mod_files),
         "modFilesCopied": copied_mod_stats["modsCopied"],
         "modFilesCopiedCount": copied_mod_stats["filesCopied"],
+        "fomodVersionMatching": deepcopy(fomod_matching_stats),
+        "archiveInstallQueue": len(archive_install_jobs) if archive_queue_path else 0,
+        "archiveInstallQueuePath": str(archive_queue_path) if archive_queue_path else None,
+        "archiveInstallQueueJobs": deepcopy(archive_install_jobs) if archive_queue_path else [],
+        "archivePreflightPlan": deepcopy(archive_preflight_plan),
         "modFilesCopiedBytes": copied_mod_stats["bytesCopied"],
         "rootInjector": root_injector_stats,
         "profileDataRestore": dict(profile_data_stats),
-        "lootImport": dict(loot_import),
-        "status": "created_with_warnings" if (unmatched or metadata_incomplete or loot_incomplete or plugin_activation_incomplete or archive_state_incomplete) else "created",
+        "status": "created_with_warnings" if (unmatched or metadata_incomplete or plugin_activation_incomplete or plugin_order_unsupported or morrowind_activation_incomplete or morrowind_filetime_incomplete or archive_state_incomplete) else "created",
         "report": report,
     }
+    if archive_queue_path:
+        return result  # MO2 installs mods first; finalize_mo2_archive_install_metadata() adds the tools
+    return register_mo2_tools_after_transfer(result, manifest, logger)
+
+
+
+def _place_installed_mods(
+    modlist: Path, order: list[str], disabled_refs: set[str], target_map: dict[str, Path],
+    installed_by_source: dict[str, str], logger: logging.Logger,
+) -> int:
+    """Move archive-installed mods to their place in the source order.
+
+    Only the rows of these new mods change. MO2 must be closed, because it
+    writes modlist.txt when it exits.
+    """
+    if not order or not installed_by_source:
+        return 0
+    try:
+        rows = modlist.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError) as exc:
+        logger.warning("Could not read the MO2 mod list to sort the installed mods: %s", exc)
+        return 0
+    names = {ref: target_map[ref].name for ref in order if ref in target_map}
+    moving = {names[ref].casefold() for ref in installed_by_source if ref in names}
+
+    def key(row: str) -> str:
+        return row[1:].casefold() if row[:1] in {"+", "-"} else ""
+
+    kept = [row for row in rows if key(row) not in moving]
+    position = None
+    placed = 0
+    # Walk upwards, so the next mod of the source order is always in place already.
+    for ref in reversed(order):
+        name = names.get(ref)
+        if name is None:
+            continue
+        if ref in installed_by_source:
+            if position is None:
+                # Nothing below it: stay below the last mod of the source order.
+                used = {value.casefold() for value in names.values()} - moving
+                last = [index for index, row in enumerate(kept) if key(row) in used]
+                position = last[-1] + 1 if last else sum(1 for row in kept if not key(row))
+            kept.insert(position, ("-" if ref in disabled_refs else "+") + name)
+            placed += 1
+        else:
+            position = next((index for index, row in enumerate(kept) if key(row) == name.casefold()), position)
+    try:
+        _write_text_atomic(modlist, "\r\n".join(kept) + "\r\n")
+    except OSError as exc:
+        logger.warning("Could not sort the installed mods in the MO2 mod list: %s", exc)
+        return 0
+    logger.info("Archive-installed mods moved to their place in the source order: %d", placed)
+    return placed
+
+
+def finalize_mo2_archive_install_metadata(
+    import_result: dict[str, Any],
+    queue_result: dict[str, Any],
+    bundle_path: str | Path,
+    logger: logging.Logger,
+    *,
+    bundle_data: tuple[dict[str, Any], dict[str, bytes]] | None = None,
+    matching_rows: list[list[str]] | None = None,
+) -> dict[str, Any]:
+    """Apply Phase 4 metadata only after MO2 confirms real installed mod entries.
+
+    Existing Mod Matching targets are retained from the original match table.
+    Newly installed targets are added only from successful queue results whose
+    reported MO2 mod key resolves to an actual directory under the selected
+    instance's Mods directory. A failed/cancelled/incomplete queue job never
+    receives the source mod's metadata.
+    """
+    plan = import_result.get("deferredMetadata")
+    if not isinstance(plan, dict):
+        return import_result
+    target_mods_dir = Path(str(import_result.get("targetModsDir") or "")).expanduser().resolve()
+    if not target_mods_dir.is_dir():
+        raise RuntimeError(f"MO2 target Mods directory is missing during metadata finalization: {target_mods_dir}")
+
+    selected_refs = {str(value) for value in plan.get("onlyModRefs", []) if str(value)}
+    target_map: dict[str, Path] = {}
+    raw_map = plan.get("precomputedTargetByModRef")
+    if isinstance(raw_map, dict):
+        for source_ref, raw_target in raw_map.items():
+            candidate = Path(str(raw_target)).expanduser()
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(target_mods_dir.resolve(strict=True))
+            except (OSError, RuntimeError, ValueError):
+                logger.warning(
+                    "Skipping stale or unsafe pre-matched MO2 metadata target: source_ref=%s path=%s",
+                    source_ref, raw_target,
+                )
+                continue
+            if resolved.is_dir() and not resolved.is_symlink():
+                target_map[str(source_ref)] = resolved
+
+    skip_fomod_refs = {str(value) for value in plan.get("skipFomodRefs", []) if str(value)}
+    jobs = [job for job in queue_result.get("jobs", []) if isinstance(job, dict)] if isinstance(queue_result, dict) else []
+    job_results: list[dict[str, Any]] = []
+    installed_by_source: dict[str, str] = {}
+
+    # Phase 3 is over. Now perform a SECOND configured Mod Matching pass over
+    # the actual MO2 folders created by the native queue. The queue's installed
+    # key only defines which new folders are eligible for this pass; it is not
+    # accepted as a matching result. The configured rows must independently
+    # identify each source record and the reported installed folder uniquely.
+    if bundle_data is None:
+        post_manifest, _post_members = _manifest_and_members(Path(bundle_path).expanduser().resolve())
+    else:
+        post_manifest = bundle_data[0]
+    source_records = {
+        str(item.get("id")): item for item in (post_manifest.get("mods", []) if isinstance(post_manifest, dict) else [])
+        if isinstance(item, dict) and item.get("id") not in (None, "")
+    }
+    profile_rows = post_manifest.get("profiles") if isinstance(post_manifest, dict) else []
+    source_profile = next((item for item in profile_rows if isinstance(item, dict)), {}) if isinstance(profile_rows, list) else {}
+    game_metadata = post_manifest.get("game") if isinstance(post_manifest, dict) and isinstance(post_manifest.get("game"), dict) else {}
+    matching_game_id = source_profile.get("gameDomain") or game_metadata.get("domain")
+    matching_context = ModMatchingContext(matching_rows, logger, game_id=matching_game_id)
+    eligible_new_targets: dict[str, Path] = {}
+    job_by_source: dict[str, dict[str, Any]] = {}
+    source_job_names_by_target: dict[str, list[str]] = {}
+    for job in jobs:
+        source_ref = str(job.get("sourceModRef") or "").strip()
+        status = str(job.get("status") or "queued").casefold()
+        installed_key = str(job.get("installedMod") or "").strip()
+        target_path = target_mods_dir / installed_key if installed_key else None
+        target_exists = False
+        if status == "completed" and source_ref and target_path is not None:
+            try:
+                resolved = target_path.resolve(strict=True)
+                resolved.relative_to(target_mods_dir.resolve(strict=True))
+                target_exists = resolved.is_dir() and not resolved.is_symlink()
+            except (OSError, RuntimeError, ValueError):
+                target_exists = False
+            if target_exists:
+                eligible_new_targets[installed_key] = resolved
+                job_by_source[source_ref] = job
+                source_job_name = str(job.get("sourceModName") or "").strip()
+                if source_job_name:
+                    source_job_names_by_target.setdefault(installed_key, []).append(source_job_name)
+        job_results.append({
+            "sourceModRef": source_ref or None,
+            "status": status,
+            "installedMod": installed_key or None,
+            "targetExists": target_exists,
+            "targetVerified": False,
+            "postInstallMatch": "pending" if target_exists else "not_eligible",
+            "error": job.get("error") or job.get("warning"),
+        })
+
+    # Build the fresh destination inventory from the just-installed MO2 mod
+    # folders. All completed queue targets participate in the same catalogue,
+    # so duplicate/newly-colliding identities stay ambiguous instead of being
+    # assigned in queue order.
+    for installed_key, folder in sorted(eligible_new_targets.items(), key=lambda item: item[0].casefold()):
+        ini = _read_ini(folder / "meta.ini")
+        general = ini["General"] if ini.has_section("General") else None
+        custom = _metadata_section(ini)
+        name_aliases = [folder.name]
+        for alias in (
+            *source_job_names_by_target.get(installed_key, []),
+            _get(custom, "sourcefoldername"), _get(custom, "customfilename"), _get(custom, "modname"),
+        ):
+            alias_text = str(alias or "").strip()
+            if alias_text and alias_text.casefold() not in {value.casefold() for value in name_aliases}:
+                name_aliases.append(alias_text)
+        matching_context.add_target(folder.name, (folder, ini), name_aliases=name_aliases, version=_get(general, 'version') or _get(custom, 'version'), nexus_mod_id=_get(general, 'modid', 'nexusmodid') if _get(general, 'modid', 'nexusmodid') is not None else _get(custom, 'nexusmodid', 'modid'), file_id=_get(custom, 'nexusfileid', 'fileid') or _get(general, 'fileid'), field_sources={'name': 'MO2 installed mod folder / Bridge Metadata aliases', 'version': 'MO2 [General].version or [Bridge Metadata].version', 'archive_filename': 'MO2 [General].installationFile/archive or [Bridge Metadata].archiveName', 'nexus_mod_id': 'MO2 [General].modid or [Bridge Metadata].nexusModId', 'file_id': 'MO2 [Bridge Metadata].nexusFileId or [General].fileid'}, archive_file_metadata={'fileName': _get(general, 'installationfile', 'archive', 'archivefile', 'filename') or _get(custom, 'archivename', 'installationfile', 'filename'), 'format': None, 'sizeBytes': None})
+
+    post_install_matches: dict[str, str] = {}
+    claimed_new_targets: dict[str, str] = {}
+    for source_ref, job in sorted(job_by_source.items(), key=lambda item: item[0].casefold()):
+        installed_key = str(job.get("installedMod") or "").strip()
+        source_record = source_records.get(source_ref)
+        match_status = "source_record_missing"
+        candidates: list[tuple[str, Any]] = []
+        if isinstance(source_record, dict) and installed_key:
+            strip_mod_name_version_suffix_fields(source_record)
+            candidates = matching_context.find_candidates_across_rows(
+                source_record, logger=logger, target_label="MO2 post-install targets",
+            )
+            if matching_context.last_ambiguous:
+                match_status = "ambiguous_post_install_matching"
+            elif len(candidates) == 1 and str(candidates[0][0]) == installed_key:
+                previous_source = claimed_new_targets.get(installed_key)
+                if previous_source and previous_source != source_ref:
+                    match_status = "duplicate_post_install_target_claim"
+                else:
+                    target_path = eligible_new_targets[installed_key]
+                    target_map[source_ref] = target_path
+                    selected_refs.add(source_ref)
+                    # MO2's native installer saved its own FOMOD selections.
+                    # They must not be overwritten by the source profile JSON.
+                    skip_fomod_refs.add(source_ref)
+                    installed_by_source[source_ref] = installed_key
+                    post_install_matches[source_ref] = installed_key
+                    claimed_new_targets[installed_key] = source_ref
+                    match_status = "matched_unique_configured_rows"
+            elif len(candidates) == 1:
+                match_status = "matched_different_new_target_than_install_job"
+            else:
+                match_status = "no_unique_post_install_match"
+        logger.info(
+            "Second MO2 Mod Matching pass: source_ref=%s installed_key=%s result=%s candidates=%s rows=%s",
+            source_ref, installed_key, match_status,
+            [str(key) for key, _value in candidates], matching_context.rows,
+        )
+        for item in job_results:
+            if item.get("sourceModRef") == source_ref:
+                item["targetVerified"] = match_status == "matched_unique_configured_rows"
+                item["postInstallMatch"] = match_status
+                if match_status != "matched_unique_configured_rows" and not item.get("error"):
+                    item["error"] = match_status
+                break
+
+    logger.info(
+        "Second MO2 Mod Matching pass completed: initial_matches_retained=%d completed_install_targets=%d newly_matched=%d unresolved=%d; metadata has not been written yet; FOMOD Version Matching is not rerun",
+        len(target_map) - len(post_install_matches), len(eligible_new_targets),
+        len(post_install_matches), len(eligible_new_targets) - len(post_install_matches),
+    )
+    mods_placed = _place_installed_mods(
+        Path(str(import_result.get("targetProfile") or "")) / "modlist.txt",
+        [str(ref) for ref in plan.get("modOrder", [])], {str(ref) for ref in plan.get("disabledRefs", [])},
+        target_map, installed_by_source, logger,
+    )
+    # The target folder map is deliberately authoritative: no second matcher,
+    # fuzzy name search or fallback lookup is allowed during metadata writing.
+    target_map = {ref: path for ref, path in target_map.items() if ref in selected_refs}
+    metadata_result = apply_to_mo2(
+        Path(bundle_path).expanduser().resolve(), target_mods_dir,
+        False, True, logger,
+        only_mod_refs=selected_refs,
+        matching_rows=matching_rows,
+        bundle_data=bundle_data,
+        precomputed_target_by_mod_ref=target_map,
+        skip_fomod_refs=skip_fomod_refs,
+    )
+
+    # Phase 5 read-back: re-open every target meta.ini written in Phase 4.
+    # This verifies the actual files, not only the in-memory write counter.
+    verification_items: list[dict[str, Any]] = []
+    for source_ref, raw_target in sorted(target_map.items()):
+        target_path = Path(raw_target)
+        verified = False
+        error = None
+        try:
+            resolved = target_path.resolve(strict=True)
+            resolved.relative_to(target_mods_dir.resolve(strict=True))
+            meta_path = resolved / "meta.ini"
+            if meta_path.is_symlink() or not meta_path.is_file():
+                raise OSError("MO2 meta.ini is missing or unsafe after metadata application")
+            readback = _read_ini(meta_path)
+            bridge = readback["Bridge Metadata"] if readback.has_section("Bridge Metadata") else {}
+            if not _get(bridge, "schemaVersion") or not _get(bridge, "sourceManager"):
+                raise ValueError("MO2 metadata read-back is missing the Toolkit schema/source marker")
+            verified = True
+        except (OSError, RuntimeError, ValueError, configparser.Error) as exc:
+            error = str(exc)
+        verification_items.append({
+            "sourceRef": source_ref,
+            "target": str(target_path),
+            "verified": verified,
+            "error": error,
+        })
+    metadata_verified = sum(1 for item in verification_items if item.get("verified"))
+    metadata_verification_failed = [item for item in verification_items if not item.get("verified")]
+    metadata_write_count_mismatch = int(metadata_result.get("updated", 0) or 0) != len(target_map)
+    metadata_verification_status = (
+        "verified" if not metadata_verification_failed and not metadata_write_count_mismatch
+        else "verified_with_warnings"
+    )
+    report_path = Path(str(import_result.get("targetProfile") or "")) / "transfer_report.json"
+    report = {}
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    except (OSError, ValueError, TypeError):
+        report = {}
+    report["archiveInstallation"] = {
+        "status": str(queue_result.get("bridgeWaitStatus") or ("completed" if queue_result.get("finished") else "incomplete")),
+        "finished": bool(queue_result.get("finished")),
+        "jobs": job_results,
+        "confirmedInstalled": sum(1 for job in job_results if job.get("targetVerified")),
+        "placedInSourceOrder": mods_placed,
+        "failed": sum(1 for job in job_results if job.get("status") == "failed"),
+        "cancelled": sum(1 for job in job_results if job.get("status") == "cancelled"),
+    }
+    report["postInstallModMatching"] = {
+        "status": "completed",
+        "matchingRows": deepcopy(matching_context.rows),
+        "initialMatchedRefsRetained": sorted(
+            str(ref) for ref in (plan.get("onlyModRefs", []) or [])
+            if str(ref) in target_map and str(ref) not in post_install_matches
+        ),
+        "newlyInstalledRefs": sorted(job_by_source),
+        "newlyMatchedRefs": sorted(post_install_matches),
+        "finalMatchedRefs": sorted(target_map),
+        "fomodVersionMatchingRerun": False,
+    }
+    report["metadataApply"] = {
+        "updated": int(metadata_result.get("updated", 0) or 0),
+        "matchedOrPlanned": int(metadata_result.get("matchedOrPlanned", len(selected_refs)) or 0),
+        "status": "completed_after_native_installation",
+        "targetRefs": len(target_map),
+    }
+    report["metadataVerification"] = {
+        "status": metadata_verification_status,
+        "verified": metadata_verified,
+        "failed": len(metadata_verification_failed),
+        "items": verification_items,
+    }
+    try:
+        _write_text_atomic(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        logger.warning("Could not update MO2 transfer report after metadata finalization: %s", exc)
+
+    import_result["metadataUpdated"] = int(metadata_result.get("updated", 0) or 0)
+    import_result["metadataFinalization"] = {
+        "status": "completed",
+        "selectedRefs": len(selected_refs),
+        "verifiedTargetRefs": len(target_map),
+        "installedJobs": sum(1 for item in job_results if item.get("targetVerified")),
+        "failedJobs": sum(1 for item in job_results if item.get("status") == "failed"),
+        "cancelledJobs": sum(1 for item in job_results if item.get("status") == "cancelled"),
+        "unresolvedJobs": sum(1 for item in job_results if not item.get("targetVerified") and item.get("status") not in {"failed", "cancelled"}),
+        "metadataVerification": {
+            "status": metadata_verification_status,
+            "verified": metadata_verified,
+            "failed": len(metadata_verification_failed),
+        },
+        "metadataResult": metadata_result,
+    }
+    import_result["postInstallModMatching"] = deepcopy(report["postInstallModMatching"])
+    import_result["deferredMetadata"] = None
+    import_result["report"] = report
+    if any(not item.get("targetVerified") for item in job_results) or metadata_verification_failed:
+        import_result["status"] = "created_with_warnings"
+    return register_mo2_tools_after_transfer(import_result, post_manifest, logger)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -4470,10 +5583,12 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
                 continue
             if member.startswith("profile-data/plugin-order/") and not chosen["plugin_order"]:
                 continue
-            if member == "loot/userlist.yaml" and not chosen["loot_userlist"]:
-                continue
             filtered_members[member] = payload
         members = filtered_members
+    # Old bundles may carry a now-retired extension payload. It is intentionally
+    # discarded even when no explicit transfer-selection override was supplied.
+    members = {member: payload for member, payload in members.items()
+               if str(member).replace("\\", "/").casefold() != "loot/userlist.yaml"}
     if output.exists():
         raise FileExistsError(f"Vortex handoff output already exists: {output}")
 
@@ -4569,6 +5684,14 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
         (temporary / "profile.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        source_game_domain = str(
+            (manifest.get("game") or {}).get("domain")
+            if isinstance(manifest.get("game"), dict) else ""
+        ).strip().casefold()
+        selected_plugin_order = bool(handoff_selection.get("plugin_order", True))
+        morrowind_manual_plugin_order = bool(
+            source_game_domain == "morrowind" and selected_plugin_order
+        )
         readme = [
             "VORTEX PROFILE TRANSFER HANDOFF",
             "================================",
@@ -4582,6 +5705,8 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
             "Read PROFILE_IN_VORTEX_AKTIVIEREN_DE.txt for the complete German step-by-step guide.",
             "Install the archives folder in Vortex, create and activate the target profile, enable the intended mods, then deploy.",
             "Review FOMOD choices manually; saved installer selections are reference metadata and are not replayed automatically.",
+            ("Morrowind plugin activation/order is not applied by this manual handoff: Vortex stores it in the profile's persistent.loadOrder state. Use the direct Vortex import path for that manager-native state."
+             if morrowind_manual_plugin_order else "Plugin activation/order follows the profile files listed in profile.mvtb."),
             "Check transfer_report.json for missing archives before finishing the profile.",
             "Use profile.json/profile.mvtb as the reference for metadata, installer choices and rules.",
             "",
@@ -4593,7 +5718,6 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
         (temporary / "PROFILE_IN_VORTEX_AKTIVIEREN_DE.txt").write_text(
             VORTEX_PROFILE_ACTIVATION_GUIDE_DE, encoding="utf-8", newline="\r\n"
         )
-        _write_archive_metadata(handoff_bundle, temporary, logger)
         handoff_status = "handoff_prepared_with_missing_archives" if missing_archives else "handoff_prepared"
         report = {
             "status": handoff_status,
@@ -4617,6 +5741,17 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
             "bundleMembers": sorted(members),
             "dataSelection": normalize_selection(selection) if selection is not None else None,
             "manualVortexStepsRequired": True,
+            "pluginOrderTransferStatus": (
+                "not_applied_manual_handoff" if morrowind_manual_plugin_order
+                else "included_in_profile_bundle" if selected_plugin_order else "not_selected"
+            ),
+            "pluginOrderWarning": (
+                "Morrowind profile load order is stored in Vortex persistent.loadOrder[profileId]. "
+                "This manual handoff does not write Vortex state.v2, so the bundled Morrowind order sidecar "
+                "is reference data only and must not be reported as applied. Use the direct Vortex CLI/LevelDB "
+                "profile-import path for a verified manager-native load-order write."
+                if morrowind_manual_plugin_order else None
+            ),
             "notes": ["Vortex live LevelDB is not modified by this tool.",
                       "Vortex imports mods from archives; profile creation and activation remain in-app steps."],
         }
@@ -4634,10 +5769,10 @@ def prepare_vortex_handoff(bundle: str | Path, target_user_data: str | Path,
 def export_mo2_bundle(instance: str | Path, profile_name: str, game_domain: str,
                       output: Path, logger: logging.Logger,
                       downloads_dir: str | Path | None = None,
-                      loot_userlist: str | Path | None = None,
                       selection: dict[str, bool] | None = None,
                       progress_callback: Callable[[int, int, str, str], None] | None = None,
-                      preserve_matching_identity: bool = False) -> dict[str, Any]:
+                      preserve_matching_identity: bool = False,
+                      fomod_enrichment_callback: Callable[[dict[str, Any]], str] | None = None) -> dict[str, Any]:
     root = resolve_mo2_instance(instance)
     configured_paths = mo2_instance_paths(root)
     mods_dir = Path(configured_paths["mods"])
@@ -4652,24 +5787,14 @@ def export_mo2_bundle(instance: str | Path, profile_name: str, game_domain: str,
     # wins; otherwise honor ModOrganizer.ini before falling back to instance/downloads.
     downloads = (Path(downloads_dir).expanduser() if downloads_dir
                  else _resolve_mo2_download_directory(root, logger))
-    loot = Path(loot_userlist).expanduser() if loot_userlist else None
     result = export_mo2(mods_dir, profile_dir, game_domain, profile_name,
-                        downloads if downloads.is_dir() else None, loot, output, logger,
+                        downloads if downloads.is_dir() else None, output, logger,
                         selection=selection, progress_callback=progress_callback,
-                        preserve_matching_identity=preserve_matching_identity)
+                        preserve_matching_identity=preserve_matching_identity,
+                        mo2_base_dir=Path(configured_paths.get("base") or root),
+                        fomod_enrichment_callback=fomod_enrichment_callback,
+                        mo2_instance_root=root)
     logger.info("MO2 profile exported to MVTB: %s", output)
     return result
 
 
-def _write_archive_metadata(bundle: Path, output: Path, logger: logging.Logger) -> None:
-    """Export package members like LOOT rules to a sidecar folder for handoff."""
-    _manifest, members = _manifest_and_members(bundle)
-    if not members:
-        return
-    for member, data in members.items():
-        # Only known neutral extras are copied; never extract arbitrary paths.
-        if member == "loot/userlist.yaml":
-            target = output / "loot" / "userlist.yaml"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            logger.info("Extracted LOOT userlist into Vortex handoff")

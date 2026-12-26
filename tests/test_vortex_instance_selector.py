@@ -16,7 +16,11 @@ from mo2_vortex_bridge.transfer_gui import (
     vortex_instance_data_container,
     vortex_instance_user_data_path,
 )
-from mo2_vortex_bridge.vortex_files import resolve_vortex_user_data_folder
+from mo2_vortex_bridge.vortex_files import (
+    discover_vortex_state_file,
+    is_vortex_user_data_folder,
+    resolve_vortex_user_data_folder,
+)
 
 
 class VortexInstanceSelectorTests(unittest.TestCase):
@@ -53,9 +57,6 @@ class VortexInstanceSelectorTests(unittest.TestCase):
                 self.assertEqual(infer_vortex_instance_number(Path(temporary) / "Vortex Data" / "Instance2"), 2)
                 self.assertEqual(infer_vortex_instance_number(Path(temporary) / "Vortex Data" / "Instance3"), 3)
                 self.assertEqual(infer_vortex_instance_number(Path(temporary) / "Vortex Data" / "Instance10"), 10)
-                # Old Bridge-created installations remain selectable as Instance2
-                # so the first selected use can perform the guarded rename.
-                self.assertEqual(infer_vortex_instance_number(Path(temporary) / "Vortex Data" / "profile2"), 2)
 
     def test_instance_three_resolves_from_data_container_and_state_database(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -70,6 +71,18 @@ class VortexInstanceSelectorTests(unittest.TestCase):
 
             self.assertEqual(resolve_vortex_user_data_folder(setup.data_container), setup.user_data_root)
             self.assertEqual(resolve_vortex_user_data_folder(state_file), setup.user_data_root)
+
+    def test_obsolete_root_level_json_state_is_not_auto_discovered(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Vortex"
+            root.mkdir()
+            (root / "state.json").write_text(
+                json.dumps({"persistent": {"mods": {"skyrimse": {}}}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(is_vortex_user_data_folder(root))
+            with self.assertRaises(FileNotFoundError):
+                discover_vortex_state_file(vortex_dir=root)
 
     def test_data_container_with_multiple_instances_requires_explicit_selection(self):
         with tempfile.TemporaryDirectory() as temporary:

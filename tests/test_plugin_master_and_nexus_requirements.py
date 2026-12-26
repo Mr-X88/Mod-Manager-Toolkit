@@ -226,11 +226,11 @@ class ManagerExportIntegrationTests(unittest.TestCase):
             (profile / "modlist.txt").write_text("+Patch Mod\n", encoding="utf-8")
             output = root / "mo2-export.mvtb"
             export_mo2(mods, profile, "skyrimspecialedition", "Test Profile", None,
-                       None, output, LOGGER, selection={"dependencies": True, "fomod": False})
+                       output, LOGGER, selection={"dependencies": True, "fomod": False})
             import zipfile
             with zipfile.ZipFile(output, "r") as archive:
                 manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
-            mod = manifest["mods"][0]
+            mod = manifest["interchangeSchema"]["mods"][0]
             self.assertEqual(mod["pluginMasterDependencies"][0]["masters"], ["Skyrim.esm", "Core.esm"])
 
     def test_collection_mod_file_sidecar_enriches_plugin_master_metadata(self):
@@ -257,7 +257,7 @@ class ManagerExportIntegrationTests(unittest.TestCase):
             import zipfile
             with zipfile.ZipFile(bundle, "r") as archive:
                 updated = json.loads(archive.read("manifest.json").decode("utf-8"))
-            self.assertEqual(updated["mods"][0]["pluginMasterDependencies"][0]["masters"],
+            self.assertEqual(updated["interchangeSchema"]["mods"][0]["pluginMasterDependencies"][0]["masters"],
                              ["Skyrim.esm", "Core.esm"])
 
     def test_collection_mod_file_sidecar_uses_user_selected_filename_and_location(self):
@@ -455,14 +455,14 @@ class NexusModPageRequirementsTests(unittest.TestCase):
                 "extensions": {"vortex": {"dependenciesKnown": True, "modRules": []}},
             }]
             apply_to_mo2(
-                root / "unused.mvtb", mods_dir, None, False, True, True, LOGGER,
+                root / "unused.mvtb", mods_dir, True, True, LOGGER,
                 bundle_data=(manifest, {}), precomputed_target_by_mod_ref={"source-mod": target},
             )
             ini_text = (target / "meta.ini").read_text(encoding="utf-8")
             self.assertIn("nexusModPageRequirementsJson", ini_text)
             roundtrip_bundle = root / "roundtrip.mvtb"
             export_mo2(
-                mods_dir, profile_dir, "skyrimspecialedition", "Active", None, None,
+                mods_dir, profile_dir, "skyrimspecialedition", "Active", None,
                 roundtrip_bundle, LOGGER,
             )
             reexported, _members = _read_manifest_and_members(roundtrip_bundle, LOGGER)
@@ -656,10 +656,77 @@ class NexusModPageRequirementsTests(unittest.TestCase):
             "activeOnly": True,
             "mods": [{"id": "vortex-nexus", "name": "Nexus Mod", "enabled": True,
                       "source": "nexus", "nexusModId": 123, "nexusFileId": 456}],
-        }, None, LOGGER)
+        }, LOGGER)
         self.assertNotIn("nexusModPageRequirements", manifest["mods"][0])
 
-    def test_cli_snapshot_mode_fetches_and_preserves_mod_page_requirements(self):
+    def test_cli_snapshot_mode_does_not_fetch_by_default_even_with_dependencies_selected(self):
+        state = self._state()
+        local_page = {
+            "status": "fetched", "source": "MMT local Vortex metadata",
+            "nexusModId": "123", "gameId": "1",
+            "nexusRequirements": [{"modId": "456", "modName": "Locally Saved Required Mod",
+                                   "gameId": "1", "externalRequirement": False}],
+            "dlcRequirements": [],
+        }
+        owner = state["persistent"]["mods"]["skyrimspecialedition"]["vortex-nexus"]
+        owner["attributes"]["mvtbNexusModPageRequirements"] = local_page
+        owner["attributes"]["requirements"] = [{"name": "Local Attribute Requirement", "type": "required"}]
+        owner["rules"] = [{"type": "requires", "reference": {"id": "local-required-key"}}]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = VortexStateFile(
+                path=root / "state.json", root=root, kind="test",
+                modified_at=__import__("datetime").datetime.now().astimezone(), age_seconds=0,
+            )
+            with patch("mo2_vortex_bridge.vortex_files.fetch_nexus_mod_page_requirements",
+                       side_effect=AssertionError("normal profile export must remain offline")) as lookup:
+                exported = vortex_state_to_export(
+                    state, LOGGER, "skyrimspecialedition", "profile", snapshot,
+                    include_fomod=False, include_dependencies=True, include_mod_rules=True,
+                    vortex_cli_active=True,
+                )
+            lookup.assert_not_called()
+            self.assertEqual(exported["mods"][0]["nexusModPageRequirements"], local_page)
+            self.assertTrue(exported["mods"][0]["dependenciesKnown"])
+            self.assertIn("requirements", exported["mods"][0]["dependenciesSourceField"])
+            self.assertTrue(any(rule.get("type") == "requires" for rule in exported["mods"][0]["modRules"]))
+            self.assertNotIn("nexusModPageRequirementsLookup", exported)
+
+    def test_failed_online_lookup_does_not_replace_saved_local_mmt_page_requirements(self):
+        saved_page = {
+            "status": "fetched", "source": "MMT local Vortex metadata",
+            "nexusModId": "123", "gameId": "1",
+            "nexusRequirements": [{"modId": "456", "modName": "Saved Required Mod",
+                                   "gameId": "1", "externalRequirement": False}],
+            "dlcRequirements": [],
+        }
+        failed_page = {
+            "status": "lookup_failed", "source": "Nexus GraphQL API v2",
+            "nexusModId": "123", "gameDomain": "skyrimspecialedition",
+            "nexusRequirements": [], "dlcRequirements": [],
+            "errors": ["HTTPError: HTTP Error 429: Too Many Requests"],
+        }
+        state = self._state()
+        state["persistent"]["mods"]["skyrimspecialedition"]["vortex-nexus"]["attributes"][
+            "mvtbNexusModPageRequirements"
+        ] = saved_page
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = VortexStateFile(
+                path=root / "state.v2", root=root, kind="live-leveldb",
+                modified_at=__import__("datetime").datetime.now().astimezone(), age_seconds=0,
+            )
+            with patch("mo2_vortex_bridge.vortex_files.fetch_nexus_mod_page_requirements",
+                       return_value={"123": failed_page}) as lookup:
+                exported = vortex_state_to_export(
+                    state, LOGGER, "skyrimspecialedition", "profile", snapshot,
+                    include_fomod=False, include_dependencies=True, include_mod_rules=True,
+                    include_nexus_mod_page_requirements=True,
+                )
+            lookup.assert_called_once()
+        self.assertEqual(exported["mods"][0]["nexusModPageRequirements"], saved_page)
+
+    def test_cli_snapshot_mode_fetches_only_when_explicitly_enabled(self):
         page = {"status": "fetched", "source": "Nexus GraphQL API v2", "nexusModId": "123",
                 "gameId": "1", "nexusRequirements": [{"modId": "456", "modName": "Required Mod",
                     "gameId": "1", "externalRequirement": False}], "dlcRequirements": []}
@@ -674,7 +741,7 @@ class NexusModPageRequirementsTests(unittest.TestCase):
                 exported = vortex_state_to_export(
                     self._state(), LOGGER, "skyrimspecialedition", "profile", snapshot,
                     include_fomod=False, include_dependencies=True, include_mod_rules=True,
-                    vortex_cli_active=True,
+                    vortex_cli_active=True, include_nexus_mod_page_requirements=True,
                 )
             lookup.assert_called_once_with(
                 "skyrimspecialedition", ["123"], LOGGER,
@@ -688,7 +755,7 @@ class NexusModPageRequirementsTests(unittest.TestCase):
                 "profile": {"id": "profile", "name": "Active"},
                 "activeOnly": True,
                 "mods": exported["mods"],
-            }, None, LOGGER)
+            }, LOGGER)
             self.assertEqual(manifest["mods"][0]["nexusModPageRequirements"], page)
 
 
@@ -823,12 +890,11 @@ class Mo2NativeDependencyMetadataTests(unittest.TestCase):
             output = root / "export.mvtb"
             with patch("mo2_vortex_bridge.companion.fetch_nexus_mod_page_requirements", return_value={"123": page_payload}) as page_fetch:
                 export_mo2(
-                    mods_dir, profile_dir, "skyrimspecialedition", "Active", downloads_dir,
-                    None, output, LOGGER, selection={"dependencies": True, "fomod": False},
+                    mods_dir, profile_dir, "skyrimspecialedition", "Active", downloads_dir, output, LOGGER, selection={"dependencies": True, "fomod": False},
                 )
             page_fetch.assert_called_once()
             manifest, _members = _read_manifest_and_members(output, LOGGER)
-            record = manifest["mods"][0]
+            record = manifest["interchangeSchema"]["mods"][0]
             self.assertEqual(record["identifiers"]["nexusFileId"], "456")
             self.assertEqual(record["metadata"]["fileId"], "456")
             self.assertIsNone(record.get("nexusFileRequirements"))
@@ -1065,7 +1131,7 @@ class ManagerDependencySemanticsTests(unittest.TestCase):
         self.assertEqual(provided["type"], "provides")
         self.assertEqual(conflict["type"], "incompatible")
 
-    def test_dependency_selection_removes_every_new_vortex_dependency_shape_but_keeps_loot_and_mod_rules(self):
+    def test_dependency_selection_removes_dependency_metadata_and_legacy_loot_payload_but_keeps_mod_rules(self):
         dependency_fields = {
             "dependencies": [{"id": "a"}],
             "requirements": [{"id": "b"}],
@@ -1122,7 +1188,9 @@ class ManagerDependencySemanticsTests(unittest.TestCase):
                 "groups": [{"name": "Late", "after": ["Default"]}],
             }}},
         }
-        filtered = apply_manifest_selection(manifest, {"dependencies": False}, LOGGER)
+        filtered = apply_manifest_selection(
+            manifest, {"dependencies": False, "requires_recommends": True}, LOGGER,
+        )
         mod = filtered["mods"][0]
         vortex = mod["extensions"]["vortex"]
         self.assertNotIn("vortexDependencyMetadata", mod)
@@ -1136,9 +1204,7 @@ class ManagerDependencySemanticsTests(unittest.TestCase):
         self.assertNotIn("fileRequirements", vortex["modAttributes"]["nestedMetadata"])
         self.assertNotIn("fileDependencies", vortex["downloadMetadata"]["modInfo"]["meta"]["details"])
         self.assertEqual(vortex["modRules"], [{"type": "requires", "reference": {"id": "required-mod"}}])
-        loot = filtered["extensions"]["loot"]["userlist"]
-        self.assertEqual(loot["plugins"][0]["req"], ["Core.esm"])
-        self.assertEqual(loot["groups"][0]["after"], ["Default"])
+        self.assertNotIn("loot", filtered["extensions"])
 
     def test_dependency_selection_removes_master_and_nexus_metadata(self):
         manifest = {
@@ -1152,7 +1218,9 @@ class ManagerDependencySemanticsTests(unittest.TestCase):
             }],
             "profiles": [], "extensions": {},
         }
-        filtered = apply_manifest_selection(manifest, {"dependencies": False}, LOGGER)
+        filtered = apply_manifest_selection(
+            manifest, {"dependencies": False, "requires_recommends": True}, LOGGER,
+        )
         mod = filtered["mods"][0]
         self.assertNotIn("pluginMasterDependencies", mod)
         self.assertNotIn("nexusFileRequirements", mod)
@@ -1182,7 +1250,9 @@ class ManagerDependencySemanticsTests(unittest.TestCase):
             }],
             "profiles": [], "extensions": {},
         }
-        filtered = apply_manifest_selection(manifest, {"mod_rules": False}, LOGGER)
+        filtered = apply_manifest_selection(
+            manifest, {"mod_rules": False, "requires_recommends": True}, LOGGER,
+        )
         mod = filtered["mods"][0]
         vortex = mod["extensions"]["vortex"]
         self.assertIn("pluginMasterDependencies", mod)

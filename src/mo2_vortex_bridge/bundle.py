@@ -14,8 +14,9 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import FORMAT_ID
+from . import FORMAT_ID, SCHEMA_VERSION
 from .validation import validate_manifest
+from .interchange_schema import build_interchange_schema_v2, project_interchange_schema_v2
 
 MAX_MEMBER_SIZE = 512 * 1024 * 1024
 MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024
@@ -86,7 +87,16 @@ def create_bundle(
     logger: logging.Logger | None = None,
     *, text_format: bool | None = None,
 ) -> Path:
-    """Create an atomic MVTB container. New collection exports can be readable JSON; legacy ZIP remains supported."""
+    """Create an atomic MVTB container in the selected current container format."""
+    # Schema 1 is not an accepted input or migration source. Canonicalize
+    # source-manager collector data before validation; only the nested Schema 2
+    # graph is persisted, never the temporary top-level adapter projections.
+    if manifest.get("schemaVersion") != SCHEMA_VERSION:
+        raise BundleError(
+            f"schemaVersion must be {SCHEMA_VERSION!r}; Schema 1 packages are not supported"
+        )
+    manifest = build_interchange_schema_v2(manifest)
+    manifest["schemaVersion"] = SCHEMA_VERSION
     validate_manifest(manifest)
     output = Path(output_path)
     suffix = output.suffix.casefold()
@@ -165,8 +175,25 @@ def create_bundle(
 
 
 
+def _validated_manager_view(manifest: Any) -> dict[str, Any]:
+    """Validate persisted Schema 2 and expose temporary manager adapters.
+
+    Schema 1 is rejected before any projection. A flat Schema 2 package from
+    the earlier transitional layout is normalized into the canonical graph;
+    it is not treated as Schema 1 compatibility.
+    """
+    if not isinstance(manifest, dict):
+        validate_manifest(manifest)
+    if manifest.get("schemaVersion") != SCHEMA_VERSION:
+        validate_manifest(manifest)
+    if isinstance(manifest.get("mods"), list) and isinstance(manifest.get("profiles"), list):
+        manifest = build_interchange_schema_v2(manifest)
+    validate_manifest(manifest)
+    return project_interchange_schema_v2(manifest)
+
+
 def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[str, bytes]]:
-    """Read a verified MVTB package, accepting both JSON text and legacy ZIP."""
+    """Read and verify a current-format MVTB package."""
     path = Path(bundle_path)
     if not path.is_file():
         raise BundleError(f"Bundle does not exist: {path}")
@@ -186,7 +213,6 @@ def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[
             integrity = envelope.get("integrity")
             if not isinstance(manifest, dict) or not isinstance(encoded_files, dict) or not isinstance(integrity, dict):
                 raise BundleError("MVTB JSON container is missing manifest, files, or integrity data.")
-            validate_manifest(manifest)
             if integrity.get("algorithm") != "sha256" or not isinstance(integrity.get("files"), dict):
                 raise BundleError("Unsupported or malformed MVTB JSON integrity table.")
             members: dict[str, bytes] = {"manifest.json": _json_bytes(manifest)}
@@ -209,15 +235,10 @@ def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[
                             raise BundleError(f"Invalid Base64 data for MVTB member: {name}") from exc
                     else:
                         raise BundleError(f"Unsupported MVTB JSON member encoding for {name}: {encoding!r}")
-                elif isinstance(encoded, str):
-                    # Compatibility with the first development revision of
-                    # the JSON container, which stored every member as Base64.
-                    try:
-                        data = base64.b64decode(encoded, validate=True)
-                    except (ValueError, base64.binascii.Error) as exc:
-                        raise BundleError(f"Invalid Base64 data for MVTB member: {name}") from exc
                 else:
-                    raise BundleError(f"MVTB JSON member is malformed: {name}")
+                    raise BundleError(
+                        f"MVTB JSON member must declare its encoding and data: {name}"
+                    )
                 if len(data) > MAX_MEMBER_SIZE:
                     raise BundleError(f"Bundle member exceeds size limit: {name}")
                 total += len(data)
@@ -234,7 +255,8 @@ def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[
                     raise BundleError(f"SHA-256 mismatch: {safe_name}")
             if set(expected_files) != set(members):
                 raise BundleError("MVTB JSON integrity table does not cover exactly all package members.")
-            return manifest, {name: data for name, data in members.items() if name != "manifest.json"}
+            manager_view = _validated_manager_view(manifest)
+            return manager_view, {name: data for name, data in members.items() if name != "manifest.json"}
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BundleError(f"Bundle contains invalid JSON or encoding: {exc}") from exc
     try:
@@ -256,7 +278,6 @@ def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[
                 raise BundleError("Bundle is missing manifest.json or integrity.json")
             manifest = json.loads(archive.read("manifest.json").decode("utf-8-sig"))
             integrity = json.loads(archive.read("integrity.json").decode("utf-8-sig"))
-            validate_manifest(manifest)
             if integrity.get("algorithm") != "sha256" or not isinstance(integrity.get("files"), dict):
                 raise BundleError("Unsupported or malformed integrity.json")
             members = {name: archive.read(name) for name in names if name != "integrity.json"}
@@ -268,7 +289,8 @@ def read_bundle_contents(bundle_path: str | Path) -> tuple[dict[str, Any], dict[
                     raise BundleError(f"Integrity entry references missing file: {safe_name}")
                 if hashlib.sha256(members[safe_name]).hexdigest().lower() != str(expected_hash).lower():
                     raise BundleError(f"SHA-256 mismatch: {safe_name}")
-            return manifest, {name: data for name, data in members.items() if name != "manifest.json"}
+            manager_view = _validated_manager_view(manifest)
+            return manager_view, {name: data for name, data in members.items() if name != "manifest.json"}
     except zipfile.BadZipFile as exc:
         raise BundleError(f"Not a valid .mvtb bundle: {path}") from exc
 

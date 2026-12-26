@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from mo2_vortex_bridge.privacy import (
     redact_sensitive_text, sanitize_diagnostic_value, sanitize_collection_value,
@@ -77,6 +81,19 @@ class PrivacyRedactionTests(unittest.TestCase):
         self.assertEqual(cleaned["localPath"], "Example.7z")
         self.assertEqual(cleaned["relativePath"], r"meshes\actor\example.nif")
         self.assertNotIn("password", cleaned)
+
+    def test_user_folders_are_resolved_once_but_follow_environment_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = Path(folder).resolve() / "first", Path(folder).resolve() / "second"
+            for root in (first, second):
+                with mock.patch.dict(os.environ, {"APPDATA": str(root)}):
+                    redact_sensitive_text(f"note {root}")
+                    with mock.patch.object(Path, "resolve", side_effect=AssertionError("resolved again")):
+                        self.assertEqual(redact_sensitive_text(f"note {root}"), "note %APPDATA%")
+
+    def test_plain_text_is_unchanged_and_bearer_needs_no_separator(self):
+        self.assertEqual(redact_sensitive_text("Mod 001-101 [ok]\r\n"), "Mod 001-101 [ok]\r\n")
+        self.assertEqual(redact_sensitive_text("sent BEARER abc123"), "sent Bearer <redacted>")
 
 
 if __name__ == "__main__":

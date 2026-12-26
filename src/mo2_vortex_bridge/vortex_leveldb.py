@@ -35,46 +35,40 @@ def _default_db_factory() -> Callable[..., Any]:
     try:
         import plyvel_next as plyvel  # type: ignore[import-not-found]
         return plyvel.DB
-    except (ImportError, OSError) as next_error:
-        # Keep compatibility with legacy installations which expose ``plyvel``.
-        try:
-            import plyvel  # type: ignore[no-redef,import-not-found]
-            return plyvel.DB
-        except (ImportError, OSError) as legacy_error:
-            if sys.version_info < (3, 12) or sys.version_info >= (3, 15):
-                message = (
-                    "Direct Vortex state.v2 access requires Python 3.12, 3.13 or 3.14. "
-                    "Upgrade Python or select the Vortex CLI / JSON snapshot method."
-                )
-            else:
-                # Retry the dependency setup at the point of use as well. This
-                # covers launches which bypassed the root BAT/launcher or had a
-                # stale availability flag. Installation is into a persistent,
-                # per-user path and is verified in this exact process.
-                from .dependency_setup import ensure_plyvel_next_available
+    except (ImportError, OSError) as binding_error:
+        if sys.version_info < (3, 12) or sys.version_info >= (3, 15):
+            message = (
+                "Direct Vortex state.v2 access requires Python 3.12, 3.13 or 3.14. "
+                "Upgrade Python or select the Vortex CLI / JSON snapshot method."
+            )
+        else:
+            # Repair the declared binding at the point of use as well. This
+            # covers launches which bypassed the root BAT/launcher or had a
+            # stale availability flag. Installation is into a persistent,
+            # per-user path and is verified in this exact process.
+            from .dependency_setup import ensure_plyvel_next_available
 
-                available, diagnostic = ensure_plyvel_next_available()
-                if available:
-                    try:
-                        import importlib
-                        importlib.invalidate_caches()
-                        module = importlib.import_module("plyvel_next")
-                        return module.DB
-                    except (ImportError, OSError) as retry_error:
-                        diagnostic = (
-                            f"Dependency installer reported success, but import failed: {retry_error}"
-                        )
-                message = (
-                    "The direct Vortex database method requires 'plyvel-next' in this "
-                    "application's Python environment.\n"
-                    f"Active interpreter: {sys.executable}\n"
-                    f"Modern binding error: {next_error}\n"
-                    f"Legacy binding error: {legacy_error}\n"
-                    f"Automatic installation result: {diagnostic}\n"
-                    "Restart the application after repairing the Python dependency, or use the "
-                    "Vortex CLI / JSON method."
-                )
-            raise VortexLevelDBError(message) from next_error
+            available, diagnostic = ensure_plyvel_next_available()
+            if available:
+                try:
+                    import importlib
+                    importlib.invalidate_caches()
+                    module = importlib.import_module("plyvel_next")
+                    return module.DB
+                except (ImportError, OSError) as retry_error:
+                    diagnostic = (
+                        f"Dependency installer reported success, but import failed: {retry_error}"
+                    )
+            message = (
+                "The direct Vortex database method requires 'plyvel-next' in this "
+                "application's Python environment.\n"
+                f"Active interpreter: {sys.executable}\n"
+                f"Binding error: {binding_error}\n"
+                f"Automatic installation result: {diagnostic}\n"
+                "Restart the application after repairing the Python dependency, or use the "
+                "Vortex CLI / JSON method."
+            )
+        raise VortexLevelDBError(message) from binding_error
 
 
 def flatten_nested_dict(nested: dict[str, Any], prefix: str = "") -> dict[str, str]:

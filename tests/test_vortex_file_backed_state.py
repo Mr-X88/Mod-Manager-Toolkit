@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
-import json
 import logging
 import os
 import tempfile
@@ -9,8 +8,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mo2_vortex_bridge import vortex_direct
+from mo2_vortex_bridge import vortex_cli, vortex_direct
 from mo2_vortex_bridge.vortex_files import resolve_vortex_user_data_folder
+
+
+def cli_output(state):
+    """Print a state the way ``Vortex.exe --get`` does."""
+    from mo2_vortex_bridge.vortex_leveldb import flatten_nested_dict
+    rows = flatten_nested_dict(state)
+    return "\n".join(f"{key.replace('###', '.')} = {value}" for key, value in rows.items())
 
 
 class VortexFileBackedStateTests(unittest.TestCase):
@@ -45,35 +51,33 @@ class VortexFileBackedStateTests(unittest.TestCase):
             payloads = {
                 "persistent": {
                     "mods": {"skyrimse": {"Example-1.0": {"id": "Example-1.0"}}},
-                    "profiles": {"profile-1": {"gameId": "skyrimse", "modState": {}}},
-                    "downloads": {"files": {}},
+                    "profiles": {"profile-1": {"gameId": "skyrimse"}},
                 },
                 "settings": {"gameMode": {"current": "skyrimse"}},
-                "session": {"mods": {"changes": []}},
+                "session": {"mods": {"changes": [1]}},
                 "app": {"version": "2.12.0"},
             }
 
             def fake_runner(command, **kwargs):
                 calls.append((list(command), kwargs))
-                branch = command[-1]
-                return SimpleNamespace(returncode=0, stdout=json.dumps(payloads[branch]), stderr="")
+                return SimpleNamespace(returncode=0, stdout=cli_output(payloads), stderr="")
 
             logger = logging.getLogger("test.vortex-file-backed-state")
             with patch.dict(os.environ, {"APPDATA": str(root / "AppData")}):
-                state = vortex_direct.read_vortex_state_via_cli(
+                state = vortex_cli.read_vortex_state_via_cli(
                     user_data, logger, executable=executable, runner=fake_runner,
                 )
 
             self.assertEqual(state["persistent"]["mods"]["skyrimse"]["Example-1.0"]["id"], "Example-1.0")
             self.assertEqual(state["settings"]["gameMode"]["current"], "skyrimse")
-            self.assertEqual(state["session"]["mods"]["changes"], [])
+            self.assertEqual(state["session"]["mods"]["changes"], [1])
             self.assertEqual(state["app"]["version"], "2.12.0")
-            self.assertEqual([call[0][-2:] for call in calls], [
-                ["--get", "persistent"], ["--get", "settings"],
-                ["--get", "session"], ["--get", "app"],
+            self.assertEqual(calls[0][0][1:], [
+                "--user-data", str(user_data.resolve()),
+                "--get", "persistent", "--get", "settings", "--get", "session", "--get", "app",
             ])
-            self.assertTrue(all("--user-data" in call[0] for call in calls))
-            self.assertTrue(all(call[1]["timeout"] == 180 for call in calls))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1]["encoding"], "utf-8")
 
     def test_cli_merge_preflight_creates_fresh_json_base_from_file_backed_state(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -84,14 +88,14 @@ class VortexFileBackedStateTests(unittest.TestCase):
             executable = root / "Vortex.exe"
             executable.write_bytes(b"not-executed-in-test")
             payloads = {
-                "persistent": {"mods": {"skyrimse": {}}, "profiles": {}},
+                "persistent": {"mods": {"skyrimse": {"A": {"id": "A"}}}},
                 "settings": {"gameMode": {"current": "skyrimse"}},
             }
 
             def fake_runner(command, **kwargs):
-                return SimpleNamespace(returncode=0, stdout=json.dumps(payloads[command[-1]]), stderr="")
+                return SimpleNamespace(returncode=0, stdout=cli_output(payloads), stderr="")
 
-            preflight = vortex_direct.create_bridge_vortex_cli_merge_preflight(
+            preflight = vortex_cli.create_bridge_vortex_cli_merge_preflight(
                 user_data, root / "snapshots", logging.getLogger("test.vortex-file-preflight"),
                 vortex_executable=executable, runner=fake_runner,
             )
@@ -99,7 +103,7 @@ class VortexFileBackedStateTests(unittest.TestCase):
             self.assertIsNotNone(preflight)
             self.assertEqual(preflight.snapshot.kind, "bridge-generated-vortex-cli-json")
             self.assertTrue(preflight.snapshot.path.is_file())
-            self.assertEqual(preflight.state["persistent"]["mods"], {"skyrimse": {}})
+            self.assertEqual(preflight.state["persistent"]["mods"], {"skyrimse": {"A": {"id": "A"}}})
             self.assertEqual(preflight.state["settings"]["gameMode"]["current"], "skyrimse")
 
     def test_state_file_backup_and_restore_includes_wal_sidecar(self):
@@ -133,8 +137,8 @@ class VortexFileBackedStateTests(unittest.TestCase):
             tmp_file = Path(str(state_file) + ".tmp")
             tmp_file.write_bytes(b"tmp")
 
-            stable = vortex_direct._leveldb_fingerprint(state_file)
-            activity = vortex_direct._leveldb_activity_fingerprint(state_file)
+            stable = vortex_cli._leveldb_fingerprint(state_file)
+            activity = vortex_cli._leveldb_activity_fingerprint(state_file)
             self.assertEqual({name for name, _size, _mtime in stable}, {"state.v2", "state.v2.wal"})
             self.assertEqual({name for name, _size, _mtime in activity}, {"state.v2", "state.v2.wal", "state.v2.tmp"})
 

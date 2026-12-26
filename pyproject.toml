@@ -15,7 +15,7 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
 ]
-dependencies = ["PyYAML>=6.0"]
+dependencies = []
 
 [project.optional-dependencies]
 direct-vortex = ["plyvel-next>=2.1.2; python_version >= '3.12'"]
@@ -24,6 +24,7 @@ direct-vortex = ["plyvel-next>=2.1.2; python_version >= '3.12'"]
 mmt = "mo2_vortex_bridge.cli:main"
 mmt-companion = "mo2_vortex_bridge.companion_cli:main"
 mmt-vortex-gui = "mo2_vortex_bridge.gui:main"
+mmt-mcp = "mo2_vortex_bridge.mcp_server:main"
 # Legacy command aliases retained for existing scripts.
 mvtb = "mo2_vortex_bridge.cli:main"
 mvtb-companion = "mo2_vortex_bridge.companion_cli:main"
@@ -36,7 +37,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-mo2_vortex_bridge = ["data/*.json"]
+mo2_vortex_bridge = ["data/*.json", "data/mo2_plugin/MVTBArchiveInstaller/*.py", "data/vortex_plugin/mvtb-archive-installer/*.json", "data/vortex_plugin/mvtb-archive-installer/*.js"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mo2_vortex_bridge.version.APP_VERSION"}

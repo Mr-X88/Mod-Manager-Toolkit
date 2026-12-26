@@ -16,6 +16,7 @@ import logging
 from typing import Any
 
 from .mod_matching import ModMatchingContext
+from .order_evidence import log_order_pair_decision, log_order_scan_summary, select_explicit_file_winner_evidence
 from .requirement_resolver import (
     record_belongs_to_selected_game, resolve_profile_requirement_edges,
 )
@@ -35,26 +36,18 @@ def _rule_type(rule: dict[str, Any]) -> str:
 def _rule_reference(rule: dict[str, Any]) -> dict[str, Any]:
     payload = _rule_payload(rule)
     value = payload.get("reference")
-    if isinstance(value, dict):
-        return value
-    return {"id": value} if isinstance(value, (str, int)) else {}
+    return value if isinstance(value, dict) else {}
 
 
 def _reference_ids(rule: dict[str, Any]) -> list[str]:
-    """Return Vortex native pointer candidates in authoritative order."""
-    payload = _rule_payload(rule)
+    """Return only Vortex's current native reference pointers, in precedence order."""
     reference = _rule_reference(rule)
     result: list[str] = []
-    for container, keys in (
-        (reference, ("idHint", "id", "modId", "modRef", "referenceId")),
-        (payload, ("idHint", "referenceId", "modId", "modRef")),
-        (rule, ("idHint", "referenceId", "modId", "modRef")),
-    ):
-        for key in keys:
-            value = container.get(key)
-            text = str(value).strip() if isinstance(value, (str, int)) else ""
-            if text and text not in result:
-                result.append(text)
+    for key in ("idHint", "id"):
+        value = reference.get(key)
+        text = str(value).strip() if isinstance(value, (str, int)) else ""
+        if text and text not in result:
+            result.append(text)
     return result
 
 
@@ -526,7 +519,10 @@ def vortex_rules_to_mo2_order(
     members that are both transferred to MO2. Unresolved and ambiguous source
     declarations remain diagnostic metadata and never become guessed edges.
     Stage 2 applies explicit global Vortex ``before``/``after`` rules and
-    unambiguous whole-pair file winners. The final presentation groups by
+    unambiguous whole-pair file winners. Native Vortex ``recommends`` rules are
+    weaker preferences that reorder only within already-established groups;
+    they never override requirements, explicit rules or file-winner evidence.
+    The final presentation groups by
     effective requirement level: each before/after successor inherits its
     predecessor's display level and advances one Rule-Block depth, including
     when the mods' native requirement levels differ. Real-file winner edges
@@ -563,7 +559,7 @@ def vortex_rules_to_mo2_order(
             matcher.target_count, len(active_refs), len(mapped_refs), matcher.rows,
         )
         logger.info(
-            "Mod Matching six-field target coverage Vortex -> MO2 dependency rules: %s",
+            "Mod Matching portable-five-field target coverage Vortex -> MO2 dependency rules: %s",
             json.dumps(matcher.target_catalog_field_coverage(), ensure_ascii=False, sort_keys=True),
         )
 
@@ -687,6 +683,18 @@ def vortex_rules_to_mo2_order(
         "pluginMasterRequirementsAnalyzed": 0,
         "pluginMasterRequirementEdges": 0,
         "nativeVortexRequiresEdges": 0,
+        "nativeVortexRecommendsRulesAnalyzed": 0,
+        "nativeVortexRecommendsRulesRecognized": 0,
+        "nativeVortexRecommendsEdgesApplied": 0,
+        "nativeVortexRecommendsAlreadySatisfied": 0,
+        "nativeVortexRecommendsOverriddenByStrongerConstraints": 0,
+        "nativeVortexRecommendsSkippedForCycle": 0,
+        "nativeVortexRecommendsSkippedFileScoped": 0,
+        "nativeVortexRecommendsSkippedMissingReference": 0,
+        "nativeVortexRecommendsSkippedAmbiguousReference": 0,
+        "nativeVortexRecommendsSkippedTargetNotInActiveProfile": 0,
+        "nativeVortexRecommendsSkippedTargetNotTransferred": 0,
+        "nativeVortexRecommendsDiagnostics": [],
         "commonRequirementResolution": {},
         "requirementEdgesApplied": 0,
         "requirementsSkippedFileScoped": 0,
@@ -700,6 +708,7 @@ def vortex_rules_to_mo2_order(
         "fileConflictAnalysisStatus": str((file_conflict_analysis or {}).get("status") or "not_available"),
         "fileConflictPairsAnalyzed": 0,
         "fileConflictPairsApplied": 0,
+        "fileConflictPairsAppliedFromDeployment": 0,
         "fileConflictPairsConfirmedByGlobalRules": 0,
         "fileConflictPairsMixedWinners": 0,
         "fileConflictPairsUnresolved": 0,
@@ -935,6 +944,68 @@ def vortex_rules_to_mo2_order(
                     required_ref, mapping.get(required_ref), owner_ref, mapping.get(owner_ref),
                 )
 
+    # Native Vortex Recommends are intentionally collected only from the
+    # Vortex-native modRules array. They are soft ordering preferences, not
+    # requirements, and general/Nexus recommendation metadata is not scanned.
+    # If A recommends B, B is the preferred predecessor of A.
+    native_recommends_edges: list[tuple[str, str]] = []
+    for owner_ref in ref_order:
+        record = mods_by_id.get(owner_ref)
+        if not isinstance(record, dict):
+            continue
+        extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
+        vortex = extensions.get("vortex") if isinstance(extensions.get("vortex"), dict) else {}
+        rules = vortex.get("modRules") if isinstance(vortex.get("modRules"), list) else []
+        for rule in rules:
+            if not isinstance(rule, dict) or _rule_type(rule) != "recommends":
+                continue
+            stats["nativeVortexRecommendsRulesAnalyzed"] += 1
+            reference = _rule_reference(rule)
+            if _rule_file_scope(rule) is not None:
+                stats["nativeVortexRecommendsSkippedFileScoped"] += 1
+                stats["nativeVortexRecommendsDiagnostics"].append({
+                    "ownerModRef": owner_ref, "status": "skipped",
+                    "reason": "file_scoped_recommendation",
+                })
+                continue
+            relationship_pointer, pointer_matches, all_pointer_matches = resolve_native_reference(rule)
+            if reference.get("mvtbTargetProfileMember") is False:
+                pointer_matches = set()
+            if not relationship_pointer:
+                stats["nativeVortexRecommendsSkippedMissingReference"] += 1
+                reason = "missing_native_reference"
+            elif (len(pointer_matches) > 1 or (all_pointer_matches and not pointer_matches)
+                  or (all_pointer_matches and all_pointer_matches != pointer_matches)):
+                if len(pointer_matches) > 1 or all_pointer_matches != pointer_matches:
+                    stats["nativeVortexRecommendsSkippedAmbiguousReference"] += 1
+                    reason = "ambiguous_native_reference"
+                else:
+                    stats["nativeVortexRecommendsSkippedTargetNotInActiveProfile"] += 1
+                    reason = "target_not_in_active_profile"
+            elif not pointer_matches:
+                stats["nativeVortexRecommendsSkippedMissingReference"] += 1
+                reason = "unresolved_native_reference"
+            else:
+                target_ref = next(iter(pointer_matches))
+                if target_ref not in matched_refs:
+                    stats["nativeVortexRecommendsSkippedTargetNotTransferred"] += 1
+                    reason = "target_not_transferred"
+                elif target_ref == owner_ref:
+                    stats["nativeVortexRecommendsSkippedForCycle"] += 1
+                    reason = "self_recommendation_cycle"
+                else:
+                    native_recommends_edges.append((target_ref, owner_ref))
+                    stats["nativeVortexRecommendsRulesRecognized"] += 1
+                    stats["nativeVortexRecommendsDiagnostics"].append({
+                        "ownerModRef": owner_ref, "targetModRef": target_ref,
+                        "status": "resolved", "reason": "native_vortex_recommends",
+                    })
+                    continue
+            stats["nativeVortexRecommendsDiagnostics"].append({
+                "ownerModRef": owner_ref, "referenceId": relationship_pointer,
+                "status": "skipped", "reason": reason,
+            })
+
     # Resolve every other supported declaration into the same requirement
     # graph. This resolver never modifies the source records or sidecar payloads.
     native_requires_corroboration = [
@@ -1127,20 +1198,117 @@ def vortex_rules_to_mo2_order(
             len(requirement_cycles), stats["requirementSkipReasons"],
         )
 
+    def apply_native_recommends_within_groups(
+        groups: list[list[str]], stronger_graph: dict[str, set[str]],
+        reason_map: dict[tuple[str, str], set[str]],
+    ) -> list[list[str]]:
+        """Apply native recommendations only as stable within-group tie-breaks.
+
+        Requirement levels and explicit Before/After/file-winner Rule-Blocks
+        define stronger groups. Recommendations may reorder mods inside one
+        group, but may not move a mod across those existing group boundaries.
+        """
+        normalized_groups = [list(group) for group in groups if group]
+        group_index = {
+            ref: index for index, group in enumerate(normalized_groups) for ref in group
+        }
+        stronger_only_graph = {
+            ref: set(targets) for ref, targets in stronger_graph.items()
+        }
+        recommendation_graph: dict[str, set[str]] = {ref: set() for ref in matched_refs}
+        for predecessor, successor in native_recommends_edges:
+            if predecessor not in group_index or successor not in group_index:
+                continue
+            predecessor_group = group_index[predecessor]
+            successor_group = group_index[successor]
+            if predecessor_group < successor_group:
+                stats["nativeVortexRecommendsAlreadySatisfied"] += 1
+                continue
+            if predecessor_group > successor_group:
+                stats["nativeVortexRecommendsOverriddenByStrongerConstraints"] += 1
+                stats["nativeVortexRecommendsDiagnostics"].append({
+                    "ownerModRef": successor, "targetModRef": predecessor,
+                    "status": "skipped", "reason": "stronger_group_order",
+                })
+                continue
+            # Existing stronger edges take precedence. Existing accepted
+            # recommendations are tracked separately so recommendation cycles
+            # are reported as such rather than as stronger-rule conflicts.
+            if graph_has_path(stronger_only_graph, successor, predecessor):
+                stats["nativeVortexRecommendsOverriddenByStrongerConstraints"] += 1
+                stats["nativeVortexRecommendsDiagnostics"].append({
+                    "ownerModRef": successor, "targetModRef": predecessor,
+                    "status": "skipped", "reason": "opposed_by_stronger_constraint",
+                })
+                continue
+            if graph_has_path(stronger_only_graph, predecessor, successor):
+                stats["nativeVortexRecommendsAlreadySatisfied"] += 1
+                continue
+            if graph_has_path(recommendation_graph, predecessor, successor):
+                stats["nativeVortexRecommendsAlreadySatisfied"] += 1
+                continue
+            if graph_has_path(recommendation_graph, successor, predecessor):
+                stats["nativeVortexRecommendsSkippedForCycle"] += 1
+                stats["nativeVortexRecommendsDiagnostics"].append({
+                    "ownerModRef": successor, "targetModRef": predecessor,
+                    "status": "skipped", "reason": "recommendation_cycle",
+                })
+                continue
+            recommendation_graph.setdefault(predecessor, set()).add(successor)
+            reason_map.setdefault((predecessor, successor), set()).add("vortex_recommends")
+            stats["nativeVortexRecommendsEdgesApplied"] += 1
+
+        # Merge accepted preferences only after all precedence/cycle checks so
+        # a prior recommendation is never mistaken for a stronger native rule.
+        for predecessor, successors in recommendation_graph.items():
+            if successors:
+                stronger_graph.setdefault(predecessor, set()).update(successors)
+
+        sorted_groups: list[list[str]] = []
+        for group in normalized_groups:
+            members = set(group)
+            local_graph = {
+                ref: set(stronger_graph.get(ref, set())) & members for ref in group
+            }
+            sorted_group, _cycles = _stable_topological_order(group, local_graph)
+            sorted_groups.append(sorted_group)
+        if logger and (stats["nativeVortexRecommendsEdgesApplied"] or native_recommends_edges):
+            logger.info(
+                "Native Vortex Recommends applied as weak within-group preferences: analyzed=%d recognized=%d applied=%d already_satisfied=%d overridden_by_stronger=%d skipped_for_cycle=%d",
+                stats["nativeVortexRecommendsRulesAnalyzed"],
+                stats["nativeVortexRecommendsRulesRecognized"],
+                stats["nativeVortexRecommendsEdgesApplied"],
+                stats["nativeVortexRecommendsAlreadySatisfied"],
+                stats["nativeVortexRecommendsOverriddenByStrongerConstraints"],
+                stats["nativeVortexRecommendsSkippedForCycle"],
+            )
+        return sorted_groups
+
     if not enabled:
         # Native requires are the baseline ordering input, not the optional
-        # before/after rule pass. Keep that base order even when the user has
-        # excluded explicit Vortex dependency rules.
+        # before/after rule pass. Native Recommends are an even weaker tie-break
+        # inside those already-established requirement-level groups.
+        baseline_groups = [list(item["modRefs"]) for item in requires_levels]
+        if non_requirement_group:
+            baseline_groups.append(list(non_requirement_group))
+        baseline_groups = apply_native_recommends_within_groups(
+            baseline_groups, requirement_adjacency, {},
+        )
+        ordered_base_refs = [ref for group in baseline_groups for ref in group]
+        matched_by_ref = {str(item.get("modRef") or ""): item for item in base}
+        base = [matched_by_ref[ref] for ref in ordered_base_refs if ref in matched_by_ref]
         stats["orderBasis"] = (
             "common_requirements_hierarchical_levels_then_no_requirement_tail_explicit_rules_not_selected"
             if stats["requirementEdgesApplied"]
             else "common_requirements_empty_all_mods_stable_tail_explicit_rules_not_selected"
         )
+        if stats["nativeVortexRecommendsRulesAnalyzed"]:
+            stats["orderBasis"] += "_native_vortex_recommends_considered"
         if logger:
             logger.info(
-                "Explicit Vortex before/after rules were not selected; common requirement base sort remains active: requirement_edges=%d requirement_levels=%d no_requirement_appended=%d",
-                stats["requirementEdgesApplied"], stats["requiresLevelCount"],
-                stats["nonRequiresModsAppended"],
+                "Explicit Vortex before/after rules were not selected; common requirement and eligible native recommendation base sorting remain active: requirement_edges=%d recommendation_edges=%d requirement_levels=%d no_requirement_appended=%d",
+                stats["requirementEdgesApplied"], stats["nativeVortexRecommendsEdgesApplied"],
+                stats["requiresLevelCount"], stats["nonRequiresModsAppended"],
             )
         return base, stats
 
@@ -1360,80 +1528,109 @@ def vortex_rules_to_mo2_order(
 
     stats["orderingEdgesApplied"] = sum(len(targets) for targets in adjacency.values())
 
-    # PASS 3: Translate actual Vortex fileOverrides into a global MO2 edge only
-    # when the two active mods share real staged files and one mod explicitly
-    # wins every shared file. Mixed winners cannot be represented by one global
+    # PASS 3: Translate the actual Vortex file winners (deployment manifest of the
+    # active profile, otherwise fileOverrides) into a global MO2 edge only when
+    # the two active mods share real staged files and one mod wins every shared
+    # file. Mixed winners cannot be represented by one global
     # MO2 priority and are therefore retained as file-scoped metadata only.
     analysis = file_conflict_analysis if isinstance(file_conflict_analysis, dict) else {}
     file_pairs = analysis.get("pairs") if isinstance(analysis.get("pairs"), list) else []
+    deployment_evidence_available = analysis.get("deploymentEvidenceAvailable") is True
     stats["fileConflictPairsAnalyzed"] = len(file_pairs)
+
+    def log_file_pair(
+        pair: dict[str, Any], result: str, *,
+        winner_ref: str | None = None, loser_ref: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        left_name = str(pair.get("leftName") or pair.get("leftModRef") or pair.get("leftVortexModId") or "left")
+        right_name = str(pair.get("rightName") or pair.get("rightModRef") or pair.get("rightVortexModId") or "right")
+        log_order_pair_decision(
+            logger, source="vortex-to-mo2-file-winner",
+            left=left_name, right=right_name,
+            winner=mapping.get(winner_ref) if winner_ref else None,
+            loser=mapping.get(loser_ref) if loser_ref else None,
+            shared_path_count=pair.get("sharedFileCount", 0),
+            shared_paths=pair.get("sampleFiles", []), result=result,
+            evidence=detail or {
+                "leftWins": pair.get("leftWinsCount", 0),
+                "rightWins": pair.get("rightWinsCount", 0),
+                "bothOverride": pair.get("bothOverrideCount", 0),
+                "unresolved": pair.get("unresolvedCount", 0),
+            },
+        )
+
     for pair in file_pairs:
         if not isinstance(pair, dict):
             continue
-        left_key = str(pair.get("leftVortexModId") or "").strip()
-        right_key = str(pair.get("rightVortexModId") or "").strip()
-        left_refs = active_vortex_key_to_refs.get(left_key, set())
-        right_refs = active_vortex_key_to_refs.get(right_key, set())
+        # Transfer packages name package refs; direct state data uses Vortex keys.
+        left_key = str(pair.get("leftModRef") or pair.get("leftVortexModId") or "").strip()
+        right_key = str(pair.get("rightModRef") or pair.get("rightVortexModId") or "").strip()
+        left_refs = ({left_key} & active_refs if pair.get("leftModRef")
+                     else active_vortex_key_to_refs.get(left_key, set()))
+        right_refs = ({right_key} & active_refs if pair.get("rightModRef")
+                      else active_vortex_key_to_refs.get(right_key, set()))
         if not pair.get("inventoryComplete"):
             stats["fileConflictPairsIncompleteInventory"] += 1
-            if logger:
-                logger.info(
-                    "Vortex file conflict not converted to MO2 priority: status=partial_inventory left=%s right=%s warnings=%s",
-                    pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    pair.get("scanWarnings", []),
-                )
+            log_file_pair(pair, "skipped_incomplete_inventory", detail={"scanWarnings": pair.get("scanWarnings", [])})
             continue
         if len(left_refs) != 1 or len(right_refs) != 1:
             stats["fileConflictPairsSkippedInactiveOrUnmapped"] += 1
-            if logger:
-                logger.info(
-                    "Vortex file conflict not converted to MO2 priority: status=inactive_or_unmapped_endpoint left=%s right=%s active_left=%d active_right=%d",
-                    pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    len(left_refs), len(right_refs),
-                )
+            log_file_pair(pair, "skipped_inactive_or_unmapped_endpoint", detail={
+                "activeLeftReferences": len(left_refs), "activeRightReferences": len(right_refs),
+            })
             continue
         left_ref, right_ref = next(iter(left_refs)), next(iter(right_refs))
         if (left_ref == right_ref or left_ref not in matched_refs or right_ref not in matched_refs
                 or left_ref not in active_refs or right_ref not in active_refs):
             stats["fileConflictPairsSkippedInactiveOrUnmapped"] += 1
+            log_file_pair(pair, "skipped_ineligible_or_duplicate_endpoint")
             continue
         if frozenset((left_ref, right_ref)) in file_scoped_rule_pairs:
             stats["fileConflictPairsMixedWinners"] += 1
-            if logger:
-                logger.info(
-                    "Vortex file conflict not flattened to one MO2 priority: status=individual_file_rule_exists left=%s right=%s; per-file rule remains metadata",
-                    pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                )
+            log_file_pair(pair, "retained_as_file_scoped_rule")
             continue
 
-        shared = int(pair.get("sharedFileCount") or 0)
-        left_wins = int(pair.get("leftWinsCount") or 0)
-        right_wins = int(pair.get("rightWinsCount") or 0)
-        both = int(pair.get("bothOverrideCount") or 0)
-        unresolved = int(pair.get("unresolvedCount") or 0)
-        if shared <= 0 or left_wins + right_wins + both + unresolved != shared:
+        winner_evidence, evidence_source = select_explicit_file_winner_evidence(
+            pair, deployment_evidence_available=deployment_evidence_available,
+        )
+        if winner_evidence.get("status") == "invalid":
             stats["fileConflictPairsUnresolved"] += 1
+            log_file_pair(pair, "invalid_or_inconsistent_evidence", detail=winner_evidence)
             if logger:
                 logger.warning(
-                    "Vortex file conflict not converted: status=inconsistent_file_analysis left=%s right=%s shared=%d left_wins=%d right_wins=%d both=%d unresolved=%d",
-                    pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    shared, left_wins, right_wins, both, unresolved,
+                    "Vortex file conflict evidence is invalid and was not converted: status=%s left=%s right=%s",
+                    winner_evidence.get("reason"), pair.get("leftName") or left_key,
+                    pair.get("rightName") or right_key,
                 )
             continue
-
-        if both or (left_wins and right_wins):
+        if winner_evidence.get("status") == "mixed":
             stats["fileConflictPairsMixedWinners"] += 1
+            log_file_pair(pair, "mixed_or_double_override", detail=winner_evidence)
             if logger:
                 logger.warning(
-                    "Vortex file conflict cannot become one global MO2 priority: status=mixed_or_double_override left=%s right=%s shared=%d left_wins=%d right_wins=%d both=%d samples=%s",
+                    "Vortex file conflict cannot become one global MO2 priority: status=mixed_or_double_override left=%s right=%s shared=%d left_wins=%d right_wins=%d both=%d",
                     pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    shared, left_wins, right_wins, both, pair.get("sampleFiles", []),
+                    winner_evidence.get("sharedFileCount", 0),
+                    winner_evidence.get("leftWinsCount", 0),
+                    winner_evidence.get("rightWinsCount", 0),
+                    winner_evidence.get("bothOverrideCount", 0),
                 )
             continue
-        candidate_winner = left_ref if left_wins else (right_ref if right_wins else None)
-        if candidate_winner is None:
+        if winner_evidence.get("status") == "unresolved":
             stats["fileConflictPairsUnresolved"] += 1
+            log_file_pair(pair, "no_explicit_file_winner", detail=winner_evidence)
             continue
+        if winner_evidence.get("status") not in {"resolved", "partial"}:
+            stats["fileConflictPairsIncompleteInventory"] += 1
+            log_file_pair(pair, "unsupported_or_incomplete_winner_evidence", detail=winner_evidence)
+            continue
+
+        shared = winner_evidence["sharedFileCount"]
+        left_wins = winner_evidence["leftWinsCount"]
+        right_wins = winner_evidence["rightWinsCount"]
+        unresolved = winner_evidence["unresolvedCount"]
+        candidate_winner = left_ref if winner_evidence.get("winnerSide") == "left" else right_ref
 
         # Existing explicit global rules are stronger than file override data.
         # They may supply the winner for unmarked files, but a disagreement
@@ -1442,55 +1639,53 @@ def vortex_rules_to_mo2_order(
         explicit_right_wins = graph_has_path(adjacency, left_ref, right_ref)
         if explicit_left_wins and explicit_right_wins:
             stats["fileConflictPairsMixedWinners"] += 1
+            log_file_pair(pair, "skipped_global_rule_cycle", detail={
+                **winner_evidence, "explicitLeftWins": True, "explicitRightWins": True,
+            })
             if logger:
                 logger.warning(
-                    "Vortex file conflict not converted: status=global_rule_cycle left=%s right=%s samples=%s",
+                    "Vortex file conflict not converted: status=global_rule_cycle left=%s right=%s",
                     pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    pair.get("sampleFiles", []),
                 )
             continue
         global_winner = left_ref if explicit_left_wins else (right_ref if explicit_right_wins else None)
         if unresolved and global_winner is None:
             stats["fileConflictPairsUnresolved"] += 1
-            if logger:
-                logger.info(
-                    "Vortex file conflict not converted to one global priority: status=unresolved_shared_files left=%s right=%s shared=%d explicitly_won=%d unresolved=%d samples=%s",
-                    pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    shared, left_wins + right_wins, unresolved, pair.get("sampleFiles", []),
-                )
+            log_file_pair(pair, "unresolved_shared_files", detail={
+                **winner_evidence, "explicitGlobalWinner": None,
+            })
             continue
         if global_winner is not None and global_winner != candidate_winner:
             stats["fileConflictPairsMixedWinners"] += 1
+            log_file_pair(pair, "file_winner_conflicts_with_global_rule",
+                          winner_ref=candidate_winner, loser_ref=(right_ref if candidate_winner == left_ref else left_ref),
+                          detail={**winner_evidence, "explicitGlobalWinner": mapping.get(global_winner)})
             if logger:
                 logger.warning(
-                    "Vortex file conflict not flattened: status=file_override_conflicts_with_global_rule file_winner=%s global_winner=%s left=%s right=%s samples=%s",
+                    "Vortex file conflict not flattened: status=file_override_conflicts_with_global_rule file_winner=%s global_winner=%s left=%s right=%s",
                     pair.get("leftName") if candidate_winner == left_ref else pair.get("rightName"),
                     pair.get("leftName") if global_winner == left_ref else pair.get("rightName"),
                     pair.get("leftName") or left_key, pair.get("rightName") or right_key,
-                    pair.get("sampleFiles", []),
                 )
             continue
         if global_winner is not None:
             stats["fileConflictPairsConfirmedByGlobalRules"] += 1
-            if logger:
-                logger.info(
-                    "Vortex file override winner agrees with explicit global rule: winner=%s loser=%s shared=%d unresolved=%d",
-                    mapping.get(candidate_winner), mapping.get(right_ref if candidate_winner == left_ref else left_ref),
-                    shared, unresolved,
-                )
+            log_file_pair(pair, "confirmed_by_explicit_global_rule",
+                          winner_ref=candidate_winner, loser_ref=(right_ref if candidate_winner == left_ref else left_ref),
+                          detail=winner_evidence)
             continue
 
         loser_ref = right_ref if candidate_winner == left_ref else left_ref
         adjacency.setdefault(loser_ref, set()).add(candidate_winner)
-        edge_reasons.setdefault((loser_ref, candidate_winner), set()).add("vortex_file_override")
+        edge_reasons.setdefault((loser_ref, candidate_winner), set()).add(
+            "vortex_deployed_file_winner" if evidence_source == "deployment" else "vortex_file_override"
+        )
         stats["fileConflictPairsApplied"] += 1
+        if evidence_source == "deployment":
+            stats["fileConflictPairsAppliedFromDeployment"] += 1
         stats["fileConflictEdgesApplied"] += 1
-        if logger:
-            logger.debug(
-                "Applied Vortex file-conflict-derived MO2 priority: lower_priority_mod=%s higher_priority_winner=%s shared_files=%d left_wins=%d right_wins=%d samples=%s",
-                mapping.get(loser_ref), mapping.get(candidate_winner), shared,
-                left_wins, right_wins, pair.get("sampleFiles", []),
-            )
+        log_file_pair(pair, "applied_to_mo2_priority", winner_ref=candidate_winner, loser_ref=loser_ref,
+                      detail=winner_evidence)
 
     # PASS 4: Keep all explicit and file-derived edges as strong constraints.
     # Add each requires edge as a weak preference only if it does not create a
@@ -1733,6 +1928,16 @@ def vortex_rules_to_mo2_order(
             "is_rule_block": True, "stable_index": depth,
         })
 
+    # Native Recommends are deliberately weaker than all current grouping
+    # constraints. They may sort mods inside an established requirement or
+    # Rule-Block run, but cannot move mods across those runs.
+    runs = [dict(run, refs=refs) for run, refs in zip(
+        runs,
+        apply_native_recommends_within_groups(
+            [list(run["refs"]) for run in runs], combined_adjacency, edge_reasons,
+        ),
+    )]
+
     # Separator groups are a visual layer over the real mod graph. Preserve
     # all retained constraints and split only groups that participate in an
     # artificial cycle created by projecting several mods onto one separator.
@@ -1846,7 +2051,8 @@ def vortex_rules_to_mo2_order(
         "vortex_before_after" in item["reasons"] for item in grouping_overrides
     )
     stats["fileOverrideEdgesOverriddenByRequirementLevelGrouping"] = sum(
-        "vortex_file_override" in item["reasons"] for item in grouping_overrides
+        any(reason in {"vortex_file_override", "vortex_deployed_file_winner"} for reason in item["reasons"])
+        for item in grouping_overrides
     )
     stats["requirementEdgesOverriddenByRequirementLevelGrouping"] = sum(
         any(reason in {"vortex_requires", "nexus_mod_page", "nexus_file", "plugin_master"}
@@ -1899,6 +2105,8 @@ def vortex_rules_to_mo2_order(
         stats["orderBasis"] = "common_requirement_hierarchical_levels_then_no_requirement_tail"
     else:
         stats["orderBasis"] = "common_requirement_empty_all_mods_stable_tail"
+    if stats["nativeVortexRecommendsEdgesApplied"]:
+        stats["orderBasis"] += "_native_vortex_recommends_soft_preferences"
     if grouping_overrides:
         stats["orderBasisBeforeLevelGrouping"] = stats["orderBasis"]
         stats["orderBasis"] = f"{stats['orderBasis']}_then_strict_requirement_level_grouping"
@@ -1944,11 +2152,23 @@ def vortex_rules_to_mo2_order(
                 ordered_index[ref], source_name, target_name, reason_text,
             )
     stats["priorityOrderReasons"] = reason_records
+    log_order_scan_summary(
+        logger, source="vortex-to-mo2-file-winner", status=str(analysis.get("status") or "not_available"),
+        inventories_scanned=int(analysis.get("scannedMods") or 0),
+        pairs_considered=stats["fileConflictPairsAnalyzed"],
+        pairs_applied=stats["fileConflictEdgesApplied"],
+        pairs_confirmed=stats["fileConflictPairsConfirmedByGlobalRules"],
+        pairs_skipped=stats["fileConflictPairsMixedWinners"] + stats["fileConflictPairsSkippedInactiveOrUnmapped"],
+        pairs_unresolved=stats["fileConflictPairsUnresolved"] + stats["fileConflictPairsIncompleteInventory"],
+    )
 
     if logger:
         logger.info(
-            "Vortex priority sort completed: mods=%d requirement_edges=%d native_requires_edges=%d nexus_page_edges=%d nexus_file_edges=%d plugin_master_edges=%d dependency_roots_at_top=%d other_requirement_participants=%d requirement_group=%d no_requirement_appended=%d retained_requirements=%d overridden_requirements=%d skipped_requirements_for_cycle=%d before_after_edges=%d file_conflict_pairs=%d file_conflict_edges=%d file_pairs_mixed=%d file_pairs_unresolved=%d file_pairs_incomplete=%d file_pairs_unmapped=%d strong_cycles=%d level_grouping_overrides=%d order_basis=%s",
+            "Vortex priority sort completed: mods=%d requirement_edges=%d native_requires_edges=%d native_recommends_edges=%d native_recommends_overridden=%d native_recommends_cycles=%d nexus_page_edges=%d nexus_file_edges=%d plugin_master_edges=%d dependency_roots_at_top=%d other_requirement_participants=%d requirement_group=%d no_requirement_appended=%d retained_requirements=%d overridden_requirements=%d skipped_requirements_for_cycle=%d before_after_edges=%d file_conflict_pairs=%d file_conflict_edges=%d file_pairs_mixed=%d file_pairs_unresolved=%d file_pairs_incomplete=%d file_pairs_unmapped=%d strong_cycles=%d level_grouping_overrides=%d order_basis=%s",
             len(ordered), stats["requirementEdgesApplied"], stats["nativeVortexRequiresEdges"],
+            stats["nativeVortexRecommendsEdgesApplied"],
+            stats["nativeVortexRecommendsOverriddenByStrongerConstraints"],
+            stats["nativeVortexRecommendsSkippedForCycle"],
             stats["nexusModPageRequirementEdges"], stats["nexusFileRequirementEdges"],
             stats["pluginMasterRequirementEdges"], stats["requiresDependencyRootMods"],
             stats["requiresOtherParticipantMods"], stats["requiresGroupMods"], stats["nonRequiresModsAppended"],

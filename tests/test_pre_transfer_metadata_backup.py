@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mo2_vortex_bridge import backup_manager, vortex_direct
+from mo2_vortex_bridge import backup_manager, vortex_cli
 from mo2_vortex_bridge.vortex_files import resolve_vortex_live_user_data_folder
 
 
@@ -65,6 +65,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
                 selection={"mod_files": False, "profile_membership": True, "plugin_order": True},
                 include_mod_files=False,
                 logger=logging.getLogger("test.mo2.quick-backup"),
+                         include_downloads=False,
             )
             self.assertTrue(Path(result["path"]).is_file())
             with zipfile.ZipFile(result["path"], "r") as archive:
@@ -94,6 +95,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
             backup_manager.create_manager_backup(
                 "MO2", instance, output_path=backup, include_mod_files=False,
                 selection={"mod_files": False}, logger=logging.getLogger("test.mo2.external-mods-backup"),
+                include_downloads=False,
             )
             with zipfile.ZipFile(backup, "r") as archive:
                 names = set(archive.namelist())
@@ -112,6 +114,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
             backup_manager.create_manager_backup(
                 "MO2", instance, output_path=backup, include_mod_files=False,
                 selection={"mod_files": False}, logger=logging.getLogger("test.mo2.quick-backup-restore"),
+                include_downloads=False,
             )
 
             meta_ini.write_text("[General]\nname=Example Mod\nversion=2.0\n", encoding="utf-8")
@@ -136,6 +139,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
                 selection={"mod_files": True}, logger=logging.getLogger("test.mo2.backup-progress"),
                 progress_callback=lambda current, total, label, unit: events.append((current, total, label, unit)),
                 cancel_check=lambda: None,
+                         include_downloads=False,
             )
             self.assertTrue(Path(result["path"]).is_file())
             self.assertTrue(events)
@@ -160,6 +164,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
                     "MO2", instance, output_path=output, include_mod_files=True,
                     selection={"mod_files": True}, logger=logging.getLogger("test.mo2.backup-cancel"),
                     cancel_check=cancel_after_preflight,
+                    include_downloads=False,
                 )
             self.assertFalse(output.exists())
             self.assertFalse(output.with_name(output.name + ".tmp").exists())
@@ -173,6 +178,7 @@ class Mo2QuickBackupMetadataTests(unittest.TestCase):
             backup_manager.create_manager_backup(
                 "MO2", instance, output_path=backup, include_mod_files=False,
                 selection={"mod_files": False}, logger=logging.getLogger("test.mo2.rollback-progress"),
+                include_downloads=False,
             )
             events = []
             backup_manager.restore_manager_backup(
@@ -200,7 +206,7 @@ class VortexLiveStateBackupTests(unittest.TestCase):
                 "settings": {"mods": {"installPath": {}}},
             }
             with patch(
-                "mo2_vortex_bridge.vortex_direct.read_vortex_state_via_cli",
+                "mo2_vortex_bridge.vortex_cli.read_vortex_state_via_cli",
                 return_value=expected,
             ) as reader, patch(
                 "mo2_vortex_bridge.vortex_files.discover_vortex_state_file",
@@ -214,6 +220,20 @@ class VortexLiveStateBackupTests(unittest.TestCase):
                 user_data, unittest.mock.ANY, executable=executable,
             )
 
+
+    def test_backup_reader_asks_vortex_when_the_database_package_is_missing(self):
+        from mo2_vortex_bridge.vortex_leveldb import VortexLevelDBError
+        with tempfile.TemporaryDirectory() as temporary:
+            user_data = Path(temporary)
+            (user_data / "state.v2").mkdir()
+            (user_data / "state.v2" / "CURRENT").write_text("MANIFEST-1\n", encoding="utf-8")
+            (user_data / "state.v2" / "MANIFEST-1").write_text("x", encoding="utf-8")
+            with patch("mo2_vortex_bridge.vortex_leveldb._default_db_factory",
+                       side_effect=VortexLevelDBError("no database package")), \
+                 patch("mo2_vortex_bridge.vortex_cli.read_vortex_state_via_cli", return_value={"app": 1}) as reader:
+                state = backup_manager._read_live_vortex_state(user_data, None, vortex_executable="V.exe")
+            self.assertEqual(state, {"app": 1})
+            self.assertEqual(reader.call_args.kwargs, {"executable": "V.exe"})
 
     def test_quick_vortex_backup_reads_live_state_and_excludes_mod_staging_and_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -260,8 +280,9 @@ class VortexLiveStateBackupTests(unittest.TestCase):
                     # Vortex state.v2 is always backed up as a whole; a UI
                     # checkbox cannot safely remove profile membership from it.
                     selection={"mod_files": False, "profile_membership": False, "game_settings": True,
-                               "plugin_order": True, "loot_userlist": True},
+                               "plugin_order": True},
                     logger=logging.getLogger("test.vortex.quick-live-backup"),
+                    include_downloads=False,
                 )
             with zipfile.ZipFile(backup, "r") as archive:
                 names = set(archive.namelist())
@@ -269,10 +290,45 @@ class VortexLiveStateBackupTests(unittest.TestCase):
             self.assertTrue(manifest["backup_selection"]["profile_membership"])
             self.assertIn("payload/vortex_user_data/state.v2", names)
             self.assertIn("payload/vortex_user_data/skyrimse/profiles/profile-123/settings.ini", names)
-            self.assertIn("payload/vortex_user_data/skyrimse/userlist.yaml", names)
+            self.assertNotIn("payload/vortex_user_data/skyrimse/userlist.yaml", names)
+            self.assertIn("skyrimse/userlist.yaml", manifest["roots"][0]["preserve_existing"])
+            self.assertNotIn("loot_userlist", manifest["backup_selection"])
             self.assertFalse(any("Example Mod" in name for name in names))
             self.assertFalse(any(".7z" in name for name in names))
             self.assertFalse(any("hourly.json" in name for name in names))
+
+            # Simulate an older MMT backup that archived a LOOT userlist. The
+            # compatibility reader accepts its legacy selection key, but the
+            # restore must ignore the archived file and preserve the current
+            # userlist already on disk.
+            legacy_backup = base / "Backup_Vortex_legacy.mvtbackup"
+            with zipfile.ZipFile(backup, "r") as current_archive:
+                legacy_manifest = json.loads(current_archive.read("manifest.json").decode("utf-8"))
+                payload_entries = {
+                    info.filename: current_archive.read(info.filename)
+                    for info in current_archive.infolist() if info.filename != "manifest.json"
+                }
+            legacy_manifest["backup_selection"]["loot_userlist"] = True
+            legacy_manifest["roots"][0]["preserve_existing"] = []
+            legacy_payload = b"plugins:\n  - name: stale-from-legacy-backup\n"
+            payload_entries["payload/vortex_user_data/skyrimse/userlist.yaml"] = legacy_payload
+            legacy_manifest["file_count"] = len(payload_entries)
+            legacy_manifest["total_bytes"] = sum(len(value) for value in payload_entries.values())
+            with zipfile.ZipFile(legacy_backup, "w", compression=zipfile.ZIP_STORED) as legacy_archive:
+                for name, payload in payload_entries.items():
+                    legacy_archive.writestr(name, payload)
+                legacy_archive.writestr(
+                    "manifest.json", json.dumps(legacy_manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+            current_userlist = b"plugins:\n  - name: current-live-userlist\n"
+            (user_data / "skyrimse" / "userlist.yaml").write_bytes(current_userlist)
+            backup_manager.restore_manager_backup(
+                legacy_backup, logging.getLogger("test.vortex.legacy-userlist-restore"),
+                create_safety_backup=False,
+            )
+            self.assertEqual(
+                (user_data / "skyrimse" / "userlist.yaml").read_bytes(), current_userlist,
+            )
 
     def test_leveldb_backup_reader_uses_private_live_copy_and_not_json_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -338,7 +394,7 @@ class VortexLiveStateBackupTests(unittest.TestCase):
             shared.mkdir(parents=True)
             appdata = root / "AppData"
             with patch.dict(os.environ, {"APPDATA": str(appdata), "PROGRAMDATA": str(programdata)}):
-                command = vortex_direct._vortex_get_command(root / "Vortex.exe", shared, "persistent")
+                command = vortex_cli.vortex_command(root / "Vortex.exe", shared, "--get", "persistent")
             self.assertEqual(command, [str(root / "Vortex.exe"), "--shared", "--get", "persistent"])
 
 

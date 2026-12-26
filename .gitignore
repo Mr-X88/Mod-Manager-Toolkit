@@ -10,3 +10,17 @@ dist/
 *.spec
 *.log
 *.tmp
+
+# Created by the application or the build
+/backups/
+/logs/
+/cache/
+/Collections/
+/Wabbajack/
+/patches/
+/reports/
+/.build-temp/
+*.mvtb
+*.mvtbackup
+*.wabbajack
+.env

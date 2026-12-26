@@ -14,15 +14,27 @@ from mo2_vortex_bridge import vortex_direct
 from mo2_vortex_bridge.vortex_direct import (
     _apply_mo2_priority_conflict_rule,
     _build_mo2_overwrite_analysis,
-    _map_preserved_vortex_rules,
+    _map_preserved_vortex_rules as _map_preserved_vortex_rules_impl,
     _mo2_profile_priority_sort_key,
     _refresh_mo2_overwrite_analysis_statuses,
     _write_mo2_overwrite_analysis_files,
 )
 
+def _map_preserved_vortex_rules(records_by_ref, legacy_projection, *args, **kwargs):
+    """Adapt historical unit-test fixtures to the current central-map API."""
+    if "mod_mapping_by_ref" not in kwargs:
+        kwargs["mod_mapping_by_ref"] = {
+            str(source_ref): {"target": {"storageKey": str(target_key)}}
+            for source_ref, target_key in (legacy_projection or {}).items()
+            if target_key not in (None, "")
+        }
+    kwargs.setdefault("include_requires_recommends", bool(kwargs.get("include_dependencies", True)))
+    return _map_preserved_vortex_rules_impl(records_by_ref, *args, **kwargs)
+
+
 LOGGER = logging.getLogger("test.mo2-overwrite-reconstruction")
 LOGGER.addHandler(logging.NullHandler())
-DEFAULT_ROWS = [["name", "version"], ["archive_filename"]]
+DEFAULT_ROWS = [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
 
 
 def _manifest_mod(name, version, archive, *, key=None, vortex_key=None, rules=None):
@@ -58,6 +70,56 @@ def _vortex_target(name, version, archive):
 
 
 class Mo2OverwriteEvidenceTests(unittest.TestCase):
+    def test_order_rule_phase_switch_is_exclusive_in_both_modes(self):
+        relationships = [
+            {"type": "after", "sourceModRef": "target-a", "targetModRef": "target-b", "variant": 1},
+            {"type": "conflicts", "sourceModRef": "target-a", "targetModRef": "target-b", "variant": 1},
+        ]
+
+        def run_mode(profile_scoped: bool):
+            patch_data = {"persistent": {
+                "mods": {"skyrimse": {
+                    "target-a": {"attributes": {"modName": "A", "version": "1.0"}, "rules": []},
+                    "target-b": {"attributes": {"modName": "B", "version": "1.0"}, "rules": []},
+                }},
+                "profiles": {"profile-id": {
+                    "name": "Imported profile",
+                    "modState": {"target-a": {"enabled": True}, "target-b": {"enabled": True}},
+                    "features": {},
+                }},
+            }}
+            manifest = {"source": {"manager": "mo2"}}
+            report = {
+                "profileId": "profile-id", "profileName": "Imported profile", "gameId": "skyrimse",
+                "modRulesIncluded": True, "mo2FileConflictRulesEnabled": False,
+            }
+            target_state = {"persistent": {"mods": {"skyrimse": {}}, "profiles": {}}}
+            with patch.object(vortex_direct, "USE_PROFILE_SCOPED_VORTEX_ORDER_RULES", profile_scoped), \
+                 patch.object(vortex_direct, "_collect_mo2_source_profile_variant1_rules", return_value=relationships):
+                result = vortex_direct._apply_mo2_profile_scoped_relationships(
+                    manifest, report, patch_data, target_state, Path("."), LOGGER,
+                )
+            return patch_data, result
+
+        self.assertFalse(vortex_direct.USE_PROFILE_SCOPED_VORTEX_ORDER_RULES)
+        global_patch, global_result = run_mode(False)
+        global_profile_rules = global_patch["persistent"]["profiles"]["profile-id"]["features"][
+            "mmtProfileRelationships"]["profileTransfers"]["transfer-profile-id"]["rules"]
+        self.assertEqual([rule["type"] for rule in global_profile_rules], ["conflicts"])
+        self.assertIn({"type": "after", "reference": {"id": "target-b"},
+                       "extra": {"mmtOrigin": "mo2-profile-transfer"}},
+                      global_patch["persistent"]["mods"]["skyrimse"]["target-a"]["rules"])
+        self.assertEqual(global_result["orderRuleStorageMode"], "global_native")
+        self.assertEqual(global_result["globalOrderRulesCreated"], 1)
+
+        profile_patch, profile_result = run_mode(True)
+        profile_rules = profile_patch["persistent"]["profiles"]["profile-id"]["features"][
+            "mmtProfileRelationships"]["profileTransfers"]["transfer-profile-id"]["rules"]
+        self.assertEqual([rule["type"] for rule in profile_rules], ["after", "conflicts"])
+        self.assertEqual(profile_patch["persistent"]["mods"]["skyrimse"]["target-a"]["rules"], [])
+        self.assertEqual(profile_result["orderRuleStorageMode"], "profile_scoped")
+        self.assertEqual(profile_result["globalOrderRulesCreated"], 0)
+
     def test_reports_full_shared_file_list_and_priority_winner_for_each_mod_pair(self):
         entries = [
             {"modRef": "low", "priority": 10},
@@ -333,10 +395,11 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
             pair = analysis["pairs"][0]
             self.assertEqual((pair["loserMod"], pair["winnerMod"]), ("Low Priority Mod", "High Priority Mod"))
             self.assertEqual(pair["sharedFiles"], ["meshes/shared.nif"])
-            self.assertEqual(pair["vortexRuleStatus"], "created_from_mo2_overwrite_evidence")
+            self.assertEqual(pair["vortexRuleStatus"], "pending_target_staging_scan")
             self.assertEqual(pair["winnerTargetFileMaterialization"]["mode"], "staged_new_vortex_mod_from_mo2")
             self.assertTrue(pair["winnerTargetFileMaterialization"]["sourceFilesStaged"])
-            self.assertEqual(report["mo2OverwriteRulesCreated"], 1)
+            self.assertEqual(report["mo2OverwriteRulesCreated"], 0)
+            self.assertEqual(report["mo2OverwriteRulesPending"], 1)
             self.assertFalse(report["vortexRuleRebuildDiagnostics"]["sourceVortexRulesRestored"])
             self.assertTrue(report["vortexRuleRebuildDiagnostics"]["sourceVortexRulesIgnoredByDirection"])
             self.assertFalse(report["vortexRuleRebuildDiagnostics"]["sourceVortexOrderRulesRestored"])
@@ -348,7 +411,10 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
             target_mods = patch_data["persistent"]["mods"]["skyrimse"]
             high_key = report["modStorageKeyBySourceRef"]["high"]
             low_key = report["modStorageKeyBySourceRef"]["low"]
-            self.assertIn({"type": "after", "reference": {"id": low_key}}, target_mods[high_key]["rules"])
+            self.assertFalse(any(
+                isinstance(rule, dict) and rule.get("type") in {"before", "after"}
+                for record in target_mods.values() for rule in record.get("rules", [])
+            ), "MO2 order evidence must not be written into global persistent.mods[].rules")
             self.assertIn({"type": "requires", "reference": {"id": high_key}}, target_mods[low_key]["rules"])
             self.assertIn({"type": "recommends", "reference": {"id": high_key}}, target_mods[low_key]["rules"])
             self.assertFalse(any(
@@ -356,9 +422,34 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
                 for rule in target_mods[low_key]["rules"]
             ), "Historical source Vortex ordering must not be reintroduced for MO2 -> Vortex")
             high_summary = next(item for item in analysis["mods"] if item["sourceRef"] == "high")
-            self.assertEqual(high_summary["overwrites"][0]["vortexRuleStatus"], "created_from_mo2_overwrite_evidence")
+            self.assertEqual(high_summary["overwrites"][0]["vortexRuleStatus"], "pending_target_staging_scan")
 
-    def test_three_mods_sharing_a_file_get_direct_vortex_rules_for_every_pair(self):
+            backup_root = root / "staging-backup"
+            vortex_direct._commit_staged_mod_folders(
+                temporary_folders, report, staging_root, backup_root, LOGGER,
+            )
+            with patch.object(vortex_direct, "USE_PROFILE_SCOPED_VORTEX_ORDER_RULES", True):
+                staging_result = vortex_direct._apply_mo2_profile_scoped_relationships(
+                    manifest, report, patch_data,
+                    {"persistent": {"mods": {"skyrimse": {}}, "profiles": {}}},
+                    staging_root, LOGGER,
+                )
+            self.assertEqual(staging_result["variant2"]["variant1PairsSuppressed"], 1)
+            self.assertEqual(staging_result["variant2"]["variant2RelationshipsGenerated"], 0)
+            profile = patch_data["persistent"]["profiles"][report["profileId"]]
+            relationship_feature = profile["features"]["mmtProfileRelationships"]
+            transfer_rules = relationship_feature["profileTransfers"][f"transfer-{report['profileId']}"]["rules"]
+            self.assertEqual(len(transfer_rules), 1)
+            self.assertEqual(transfer_rules[0]["type"], "after")
+            self.assertEqual(transfer_rules[0]["variant"], 1)
+            self.assertEqual(transfer_rules[0]["sourceModRef"], low_key)
+            self.assertEqual(transfer_rules[0]["targetModRef"], high_key)
+            self.assertEqual(analysis["pairs"][0]["vortexRuleStatus"], "suppressed_by_variant1")
+            self.assertEqual(report["mo2OverwriteRulesCreated"], 0)
+            self.assertEqual(report["profileScopedVariant1RelationshipsCreated"], 1)
+            self.assertEqual(report["profileScopedVariant2RelationshipsCreated"], 0)
+
+    def test_three_mods_sharing_a_file_get_pairwise_profile_scoped_variant2_rules(self):
         records = []
         profile_mods = []
         with tempfile.TemporaryDirectory() as temporary:
@@ -378,7 +469,13 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
                     "version": "1.0",
                     "archive": {"fileName": f"{source_ref}.7z", "fileMD5": source_ref, "sizeBytes": 3},
                     "identifiers": {"nexusModId": priority, "nexusFileId": 1},
-                    "extensions": {"mo2": {"sourceFolderName": name}},
+                    "extensions": {
+                        "mo2": {"sourceFolderName": name},
+                        "vortex": {
+                            "modRules": ([{"type": "conflict", "reference": {"id": "low"}}]
+                                         if source_ref == "high" else []),
+                        },
+                    },
                 })
                 profile_mods.append({"modRef": source_ref, "enabled": True, "priority": priority})
 
@@ -416,27 +513,128 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
             status_counts = {}
             for pair in analysis["pairs"]:
                 status_counts[pair["vortexRuleStatus"]] = status_counts.get(pair["vortexRuleStatus"], 0) + 1
-            self.assertEqual(status_counts.get("created_from_mo2_overwrite_evidence"), 3)
-            self.assertEqual(status_counts.get("already_represented_in_vortex", 0), 0)
-            self.assertEqual(report["mo2OverwriteRulesCreated"], 3)
+            self.assertEqual(status_counts.get("pending_target_staging_scan"), 3)
+            self.assertEqual(report["mo2OverwriteRulesCreated"], 0)
+            self.assertEqual(report["mo2OverwriteRulesPending"], 3)
             self.assertEqual(report["mo2OverwriteRulePairCandidates"], 3)
-            self.assertEqual(report["mo2OverwriteRuleGraphTotalEntries"], 3)
+            self.assertEqual(report["mo2OverwriteRuleGraphTotalEntries"], 0)
 
             target_mods = patch_data["persistent"]["mods"]["skyrimse"]
             target_by_source = report["modStorageKeyBySourceRef"]
-            # Vortex checks each direct conflict pair in mod.rules. A transitive
-            # chain alone (High-after-Middle-after-Low) does not resolve the
-            # direct High/Low conflict in its Unresolved File Conflicts dialog.
-            expected_direct_rules = (
-                ("middle", "low"),
-                ("high", "middle"),
-                ("high", "low"),
+            self.assertFalse(any(
+                isinstance(rule, dict) and rule.get("type") in {"before", "after"}
+                for record in target_mods.values() for rule in record.get("rules", [])
+            ), "Profile Transfer must keep MO2-derived ordering outside global Vortex mod records")
+
+            backup_root = root / "staging-backup"
+            vortex_direct._commit_staged_mod_folders(
+                temporary_folders, report, root / "Vortex" / "mods" / "skyrimse",
+                backup_root, LOGGER,
             )
-            for owner_ref, reference_ref in expected_direct_rules:
-                self.assertIn(
-                    {"type": "after", "reference": {"id": target_by_source[reference_ref]}},
-                    target_mods[target_by_source[owner_ref]]["rules"],
+            with patch.object(vortex_direct, "USE_PROFILE_SCOPED_VORTEX_ORDER_RULES", True):
+                staging_result = vortex_direct._apply_mo2_profile_scoped_relationships(
+                    manifest, report, patch_data,
+                    {"persistent": {"mods": {"skyrimse": {}}, "profiles": {}}},
+                    root / "Vortex" / "mods" / "skyrimse", LOGGER,
                 )
+            self.assertEqual(staging_result["variant2"]["actualOverlapPairCount"], 3)
+            self.assertEqual(staging_result["variant2"]["variant2RelationshipsGenerated"], 3)
+            profile = patch_data["persistent"]["profiles"][report["profileId"]]
+            transfer_rules = profile["features"]["mmtProfileRelationships"]["profileTransfers"][
+                f"transfer-{report['profileId']}"
+            ]["rules"]
+            self.assertEqual(len(transfer_rules), 4)
+            self.assertEqual(sum(1 for rule in transfer_rules if rule.get("variant") == 2), 3)
+            self.assertTrue(any(
+                rule.get("type") == "conflicts"
+                and rule.get("sourceModRef") == target_by_source["high"]
+                and rule.get("targetModRef") == target_by_source["low"]
+                for rule in transfer_rules
+            ), "A Conflict relation is retained independently and must not suppress same-pair Variant 2")
+            expected_direct_pairs = {
+                ("middle", "low"), ("high", "middle"), ("high", "low"),
+            }
+            actual_direct_pairs = {
+                (rule["sourceModRef"], rule["targetModRef"])
+                for rule in transfer_rules if rule.get("variant") == 2
+            }
+            self.assertEqual(actual_direct_pairs, {
+                (target_by_source["middle"], target_by_source["low"]),
+                (target_by_source["high"], target_by_source["middle"]),
+                (target_by_source["high"], target_by_source["low"]),
+            })
+            self.assertTrue(all(
+                rule.get("confidence") == "verified_target_staging_overlap"
+                for rule in transfer_rules if rule.get("variant") == 2
+            ))
+            self.assertEqual(report["profileScopedVariant1RelationshipsCreated"], 1)
+            self.assertEqual(report["profileScopedVariant2RelationshipsCreated"], 3)
+            self.assertEqual(report["profileOrderEnforcement"]["profileOrderEnforcementStatus"], "stored_only_stock_sorter_unsupported")
+            self.assertFalse(report["profileOrderEnforcement"]["nativeProfileSorterSupported"])
+            self.assertFalse(report["profileOrderEnforcement"]["nativeProfileSorterEnforced"])
+            self.assertIn("NOT enforced", report["profileOrderEnforcementWarning"])
+            self.assertIn("issues/25208", report["profileOrderEnforcementWarning"])
+            self.assertTrue(all(
+                pair["vortexRuleStatus"] == "stored_profile_scoped_variant2"
+                for pair in analysis["pairs"]
+            ))
+
+    def test_post_install_variant2_skips_disabled_or_unknown_source_activation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staging_root = root / "Vortex" / "mods" / "skyrimse"
+            for target_key in ("target-disabled", "target-unknown", "target-active"):
+                folder = staging_root / target_key / "meshes"
+                folder.mkdir(parents=True)
+                (folder / "shared.nif").write_bytes(target_key.encode("ascii"))
+
+            manifest = {
+                "source": {"manager": "mo2"},
+                "profiles": [{"mods": [
+                    {"modRef": "disabled", "enabled": False, "priority": 10},
+                    {"modRef": "unknown", "priority": 20},
+                    {"modRef": "active", "enabled": True, "priority": 30},
+                ]}],
+                "mods": [],
+            }
+            target_mods = {
+                "target-disabled": {"installationPath": "target-disabled", "attributes": {"fileName": "Disabled.7z"}},
+                "target-unknown": {"installationPath": "target-unknown", "attributes": {"fileName": "Unknown.7z"}},
+                "target-active": {"installationPath": "target-active", "attributes": {"fileName": "Active.7z"}},
+            }
+            patch_data = {"persistent": {
+                "mods": {"skyrimse": target_mods},
+                "profiles": {"profile-id": {
+                    "name": "MO2 Profile",
+                    "modState": {key: {"enabled": key == "target-active"} for key in target_mods},
+                    "features": {},
+                }},
+            }}
+            report = {
+                "profileId": "profile-id", "profileName": "MO2 Profile", "gameId": "skyrimse",
+                "modRulesIncluded": True, "mo2FileConflictRulesEnabled": True,
+                "modStorageKeyBySourceRef": {
+                    "disabled": "target-disabled", "unknown": "target-unknown", "active": "target-active",
+                },
+                "profileModStateByModKey": {key: {} for key in target_mods},
+            }
+            result = vortex_direct._apply_mo2_profile_scoped_relationships(
+                manifest, report, patch_data,
+                {"persistent": {"mods": {"skyrimse": {}}, "profiles": {}}},
+                staging_root, LOGGER,
+            )
+            variant2 = result["variant2"]
+            self.assertEqual(variant2["profileMembersConsidered"], 1)
+            self.assertEqual(variant2["disabledOrUnknownActivation"], [
+                {"sourceRef": "disabled", "reason": "source_mod_disabled"},
+                {"sourceRef": "unknown", "reason": "source_activation_unknown"},
+            ])
+            self.assertEqual(variant2["actualOverlapPairCount"], 0)
+            self.assertEqual(variant2["variant2RelationshipsGenerated"], 0)
+            rules = patch_data["persistent"]["profiles"]["profile-id"]["features"][
+                "mmtProfileRelationships"
+            ]["profileTransfers"]["transfer-profile-id"]["rules"]
+            self.assertEqual(rules, [])
 
     def test_ambiguous_destination_mapping_never_allocates_a_synthetic_storage_key(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -555,14 +753,32 @@ class Mo2OverwriteEvidenceTests(unittest.TestCase):
             self.assertEqual(mapping_by_ref["low"]["target"]["identity"]["nexusFileId"], 1)
             analysis = report["mo2OverwriteAnalysis"]
             pair = analysis["pairs"][0]
-            self.assertEqual(pair["vortexRuleStatus"], "created_from_mo2_overwrite_evidence")
+            self.assertEqual(pair["vortexRuleStatus"], "pending_target_staging_scan")
             self.assertEqual(pair["winnerTargetFileMaterialization"]["mode"], "existing_vortex_folder_reused")
             self.assertFalse(pair["winnerTargetFileMaterialization"]["sourceFilesStaged"])
+            self.assertEqual(report["mo2OverwriteRulesCreated"], 0)
             self.assertEqual((staging_root / "target-high" / "meshes" / "shared.nif").read_bytes(), b"existing-vortex-content")
-            self.assertEqual(patch_data["persistent"]["mods"]["skyrimse"]["target-high"]["rules"], [
-                {"type": "after", "reference": {"id": "target-low"}},
+            # Both existing global mod.rules arrays are preserved exactly. The
+            # new relationship belongs only to the selected profile feature.
+            self.assertEqual(patch_data["persistent"]["mods"]["skyrimse"]["target-low"]["rules"], [
+                {"type": "after", "reference": {"id": "target-high"}},
             ])
-            self.assertEqual(patch_data["persistent"]["mods"]["skyrimse"]["target-low"]["rules"], [])
+            self.assertEqual(patch_data["persistent"]["mods"]["skyrimse"]["target-high"]["rules"], [])
+            with patch.object(vortex_direct, "USE_PROFILE_SCOPED_VORTEX_ORDER_RULES", True):
+                vortex_direct._apply_mo2_profile_scoped_relationships(
+                    manifest, report, patch_data,
+                    {"persistent": {"mods": {"skyrimse": existing_mods}, "profiles": {}}},
+                    staging_root, LOGGER,
+                )
+            profile = patch_data["persistent"]["profiles"][report["profileId"]]
+            transfer_rules = profile["features"]["mmtProfileRelationships"]["profileTransfers"][
+                f"transfer-{report['profileId']}"
+            ]["rules"]
+            self.assertEqual(len(transfer_rules), 1)
+            self.assertEqual(transfer_rules[0]["variant"], 2)
+            self.assertEqual(transfer_rules[0]["sourceModRef"], "target-high")
+            self.assertEqual(transfer_rules[0]["targetModRef"], "target-low")
+            self.assertEqual(report["profileScopedVariant2RelationshipsCreated"], 1)
 
     def test_mo2_to_vortex_clears_opposite_rule_through_legacy_vortex_key_alias(self):
         # The target database can retain a rule whose reference still uses the

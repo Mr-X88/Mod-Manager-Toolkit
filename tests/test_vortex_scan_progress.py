@@ -65,7 +65,7 @@ class VortexScanProgressTests(unittest.TestCase):
                     "mod_name": True, "archive": True, "identifiers": True, "version": True,
                     "categories": True, "mod_type": True, "source": True, "fomod": True,
                     "profile_membership": True, "mod_status": True, "mod_rules": True,
-                    "dependencies": True, "plugin_order": False, "loot_userlist": False,
+                    "dependencies": True, "plugin_order": False,
                     "save_games": False, "game_settings": False, "mod_files": True,
                 },
                 preserve_matching_identity=True,
@@ -158,7 +158,6 @@ class VortexScanProgressTests(unittest.TestCase):
                 "skyrimspecialedition",
                 "Source",
                 None,
-                None,
                 root / "mo2-scan.mvtb",
                 logging.getLogger("test.mo2-scan-progress"),
                 progress_callback=lambda current, total, label, unit: updates.append(
@@ -166,9 +165,12 @@ class VortexScanProgressTests(unittest.TestCase):
                 ),
             )
 
-            self.assertEqual([item[0] for item in updates], [0, 1, 2, 3])
-            self.assertTrue(all(item[1] == 3 for item in updates))
-            self.assertEqual(updates[-1][3], "scan")
+            # The FOMOD archive check follows as an operation of its own.
+            scan = [item for item in updates if item[3] == "scan"]
+            self.assertEqual(updates[:len(scan)], scan)
+            self.assertEqual({item[3] for item in updates[len(scan):]}, {"fomod_archive_check"})
+            self.assertEqual([item[0] for item in scan], [0, 1, 2, 3])
+            self.assertTrue(all(item[1] == 3 for item in scan))
 
     def test_mo2_scan_strips_version_tag_from_name_but_keeps_physical_folder_and_archive(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -185,7 +187,7 @@ class VortexScanProgressTests(unittest.TestCase):
             (profile_dir / "modlist.txt").write_text("+SkyUI [v6.12]\n", encoding="utf-8")
             bundle_path = root / "tagged-mo2.mvtb"
             export_mo2(
-                mods_dir, profile_dir, "skyrimspecialedition", "Source", None, None,
+                mods_dir, profile_dir, "skyrimspecialedition", "Source", None,
                 bundle_path, logging.getLogger("test.mo2-scan-version-tag"),
             )
             manifest, _members = _read_manifest_and_members(bundle_path, logging.getLogger("test.mo2-scan-version-tag-read"))
@@ -261,6 +263,9 @@ class VortexScanProgressTests(unittest.TestCase):
             ),
         )
 
+        # The enabled mod is also indexed for file conflicts, as its own phase.
+        self.assertEqual([item[:2] for item in updates if item[3] == "file-conflicts"], [(1, 1)])
+        updates = [item for item in updates if item[3] != "file-conflicts"]
         self.assertEqual([item[0] for item in updates], [0, 1, 2, 3])
         self.assertTrue(all(item[1] == 3 for item in updates))
         self.assertEqual(updates[0][3], "scan")
@@ -304,6 +309,12 @@ class VortexScanProgressTests(unittest.TestCase):
                 archive_paths_out=archive_paths,
             )
             self.assertEqual([item["id"] for item in export_data["mods"]], ["active-key"])
+            active_record = export_data["mods"][0]
+            # The physical localPath name and its exact byte size are captured
+            # from the same file. The stale Vortex archiveName remains only a
+            # lookup alias and must not be paired with active.7z's byte count.
+            self.assertEqual(active_record["archiveName"], "active.7z")
+            self.assertEqual(active_record["archiveSizeBytes"], len(b"active"))
             self.assertEqual(archive_paths, {
                 "active.7z": active_archive.resolve(),
                 "canonical-active.7z": active_archive.resolve(),
@@ -640,7 +651,7 @@ class VortexScanProgressTests(unittest.TestCase):
             # The metadata phase must reuse those mapped target folders rather
             # than invoking the companion matcher for a second full pass.
             with patch(
-                "mo2_vortex_bridge.companion._find_mo2_target",
+                "mo2_vortex_bridge.companion._find_mo2_target_by_matching_rows",
                 side_effect=AssertionError("metadata phase must reuse the initial target mapping"),
             ):
                 import_bundle_to_mo2_profile(

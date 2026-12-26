@@ -26,14 +26,19 @@ class CollectionVortexInstanceSelectorTests(unittest.TestCase):
             instance2 = data_root / "Instance2"
             instance2.mkdir(parents=True)
             self.assertEqual(_collection_infer_vortex_instance_number(instance2), 2)
-            self.assertEqual(
-                _collection_vortex_instance_user_data_path(3, instance2),
-                data_root / "Instance3",
-            )
-            self.assertEqual(
-                _collection_vortex_instance_user_data_path(10, data_root),
-                data_root / "Instance10",
-            )
+            # Without this patch, a Vortex that is installed on this PC is used.
+            with patch(
+                "mo2_vortex_bridge.collection_gui.discover_vortex_executable",
+                side_effect=FileNotFoundError,
+            ):
+                self.assertEqual(
+                    _collection_vortex_instance_user_data_path(3, instance2),
+                    (data_root / "Instance3").resolve(),
+                )
+                self.assertEqual(
+                    _collection_vortex_instance_user_data_path(10, data_root),
+                    (data_root / "Instance10").resolve(),
+                )
 
     def test_windows_instance_paths_are_inferred_even_on_non_windows_hosts(self):
         self.assertEqual(
@@ -65,8 +70,8 @@ class CollectionVortexInstanceSelectorTests(unittest.TestCase):
             ):
                 selected = _collection_vortex_instance_user_data_path(2, roaming_anchor)
             self.assertEqual(selected, root / "Vortex Data" / "Instance2")
-            self.assertNotIn("AppData", str(selected))
-            self.assertNotIn("Roaming", str(selected))
+            # The Windows temp folder is itself inside AppData, so compare only the rest.
+            self.assertFalse(selected.is_relative_to(Path(temporary) / "AppData"))
 
 
 class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
@@ -161,7 +166,7 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         CollectionTransferPanel._queue_progress_message(holder, 6, 6, "Import phase done", "phase")
         self.assertEqual(
             messages.get_nowait(),
-            ("progress", 99, 100, "Import phase done", "6/6 phases: 6/6"),
+            ("progress", 99, 100, "Import phase done", "1/1 phases: 6/6"),
         )
 
     def test_obsolete_collection_export_note_is_removed_from_source_and_languages(self):
@@ -201,7 +206,7 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         self.assertNotIn("resolve_mo2_instance(", callback)
         self.assertIn("bundle.exists()", worker)
         self.assertIn("resolve_mo2_instance(mo2_instance)", worker)
-        self.assertIn("Total Collection export worker time", worker)
+        self.assertIn("Total Profile Data JSON export worker time", worker)
 
     def test_collection_import_backup_never_includes_installed_mod_files(self):
         import inspect
@@ -213,7 +218,7 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
 
         self.assertIn('def create_destination_backup(manager: str, root: str | Path)', collection_source)
         self.assertIn('backup_selection["mod_files"] = False', collection_source)
-        self.assertIn('include_mod_files=False, selection=backup_selection', collection_source)
+        self.assertIn('include_mod_files=False, include_downloads=False, selection=backup_selection', collection_source)
         self.assertNotIn('include_mod_files=include_mod_files)', collection_source)
         self.assertNotIn('include_mod_files=include_mod_files_for_backup', collection_source)
 
@@ -331,9 +336,9 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
 
     def test_vortex_collection_import_allows_verified_mod_file_sidecar(self):
         import inspect
-        source = inspect.getsource(CollectionTransferPanel._on_import_target_changed)
+        source = inspect.getsource(CollectionTransferPanel._sync_import_mod_files_option)
         worker_source = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        self.assertIn('self.import_mod_files_check.configure(state="normal")', source)
+        self.assertNotIn("import_target_var", source)  # the option does not depend on the target
         self.assertIn('extract_collection_mod_files_archive(', worker_source)
         self.assertIn('import_collection_mod_files_to_vortex(', worker_source)
         self.assertIn('dir=vortex_temp_parent', worker_source)
@@ -341,8 +346,33 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         self.assertIn('pre_resolved_mod_ids=mod_transfer_result.get("modIdBySourceRef", {})', worker_source)
         self.assertIn('mod_files_root=None, mod_files_index=None', worker_source)
         self.assertLess(
-            worker_source.index('import_collection_mod_files_to_vortex('),
             worker_source.index('create_vortex_collection_from_bundle('),
+            worker_source.index('import_collection_mod_files_to_vortex('),
+        )
+        native_start = worker_source.index('        if archive_file_installer:\n')
+        native_end = worker_source.index('return {"destination": "Vortex Collection", **collection_result}', native_start)
+        native_branch = worker_source[native_start:native_end]
+        self.assertLess(
+            native_branch.index('import_collection_mod_files_to_vortex('),
+            native_branch.index('launch_vortex_archive_queue('),
+        )
+        self.assertIn('selection=native_collection_profile_selection', native_branch)
+        self.assertIn('profile_plan = import_bundle_to_vortex_profile(', native_branch)
+        self.assertIn('rollback_collection_mod_files_from_vortex', worker_source)
+
+        # The legacy native-Collection path (Archive file Installer disabled)
+        # must follow the same profile-scoped rule policy. No sidecar or native
+        # Collection import may send MMT-owned relationships to global rules.
+        legacy_start = worker_source.index(
+            '        backup_path = create_destination_backup("Vortex", user_data)',
+            native_end,
+        )
+        legacy_branch = worker_source[legacy_start:]
+        self.assertIn('selection=native_collection_profile_selection', legacy_branch)
+        self.assertGreaterEqual(legacy_branch.count('profile_scoped_rule_storage=True'), 2)
+        self.assertIn(
+            'native_collection_profile_selection = _native_collection_profile_transfer_selection(selection)',
+            worker_source,
         )
 
 

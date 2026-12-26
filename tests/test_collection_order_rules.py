@@ -8,12 +8,15 @@ import json
 import logging
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from mo2_vortex_bridge.bundle import create_bundle
 from mo2_vortex_bridge.companion import _manifest_base
 from mo2_vortex_bridge import backup_manager, collection_transfer, vortex_direct
+from mo2_vortex_bridge.collection_gui import CollectionTransferPanel
+from mo2_vortex_bridge.worker_runtime import OperationCancelled
 
 
 class VortexNativeReferenceTests(unittest.TestCase):
@@ -165,6 +168,282 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
             )
 
 
+    def test_profile_scoped_collection_rules_do_not_change_global_mod_rules(self):
+        before_a = deepcopy(self.current_state["persistent"]["mods"]["skyrimse"]["target-a"].get("rules", []))
+        before_b = deepcopy(self.current_state["persistent"]["mods"]["skyrimse"]["target-b"].get("rules", []))
+
+        result = self._run_import(profile_scoped_rule_storage=True)
+
+        mods = self.current_state["persistent"]["mods"]["skyrimse"]
+        collection_id = result["collectionId"]
+        collection = mods[collection_id]
+        profile_feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        assert mods["target-a"].get("rules", []) == before_a
+        assert mods["target-b"].get("rules", []) == before_b
+        assert collection["attributes"]["collection"].get("modRules", []) == []
+        assert profile_feature["collections"][collection_id]["rules"]
+        assert result["globalModRulesModified"] == 0
+        assert result["profileScopedOrderRulesStored"] >= 1
+        assert result["loadOrderRulesDeferredToProfile"] >= 1
+        assert result["profileOrderEnforcementStatus"] == "stored_only_stock_sorter_unsupported"
+        assert result["nativeProfileSorterSupported"] is False
+        assert result["nativeProfileSorterEnforced"] is False
+        assert "NOT enforced" in result["profileOrderEnforcementWarning"]
+        assert result["profileOrderEnforcementUpstreamIssue"].endswith("/issues/25208")
+        completion = CollectionTransferPanel._format_result(result)
+        assert "stored_only_stock_sorter_unsupported" in completion
+        assert "NOT enforced" in completion
+        assert "/issues/25208" in completion
+
+    def test_profile_scoped_uninstalled_endpoints_keep_portable_refs_for_all_native_rule_types(self):
+        rule_types = ("before", "after", "conflicts", "requires", "recommends", "provides")
+        self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = [
+            {
+                "type": rule_type,
+                "reference": {
+                    "id": "source-b", "idHint": "source-b", "archiveId": "old-b",
+                },
+            }
+            for rule_type in rule_types
+        ]
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        # Neither the source owner nor its target exists in the destination
+        # installation or download catalog. Both remain portable Collection rows.
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(
+            profile_scoped_rule_storage=True,
+            selection={"requires_recommends": True},
+        )
+
+        collection_id = result["collectionId"]
+        profile_feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        collection_feature = profile_feature["collections"][collection_id]
+        relationships = collection_feature["rules"]
+        self.assertEqual(collection_feature["schemaVersion"], 2)
+        self.assertEqual(profile_feature["schemaVersion"], 2)
+        self.assertEqual({item["type"] for item in relationships}, set(rule_types))
+        self.assertTrue(all(item["sourceModRef"] == "manifest-a" for item in relationships))
+        self.assertTrue(all(item["targetModRef"] == "manifest-b" for item in relationships))
+        self.assertTrue(all(item["portableSourceReference"]["fileExpression"] == "A" for item in relationships))
+        self.assertTrue(all(item["portableTargetReference"]["fileExpression"] == "B" for item in relationships))
+        self.assertTrue(all("id" not in item["portableTargetReference"] for item in relationships))
+        self.assertEqual(result["globalModRulesModified"], 0)
+        self.assertEqual(result["profileScopedRulesStored"], len(rule_types))
+        self.assertEqual(result["nativeModRulesUnresolved"], [])
+
+        mods = self.current_state["persistent"]["mods"]["skyrimse"]
+        collection_record = mods[collection_id]
+        self.assertEqual(collection_record["attributes"]["collection"].get("modRules", []), [])
+        self.assertEqual(
+            {key: value.get("rules", []) for key, value in mods.items() if key != collection_id},
+            {},
+        )
+
+    def test_native_collection_rules_for_uninstalled_members_use_profile_scoped_portable_endpoints(self):
+        rule_types = ("before", "after", "conflicts", "requires", "recommends", "provides")
+        native_mods = [
+            {
+                "name": "Mod A", "version": "1.0", "optional": False, "domainName": "skyrimse",
+                "source": {"type": "nexus", "updatePolicy": "exact", "modId": 1, "fileId": 11,
+                           "fileExpression": "A", "fileSize": 100},
+                "details": {"type": "mod"},
+            },
+            {
+                "name": "Mod B", "version": "2.0", "optional": False, "domainName": "skyrimse",
+                "source": {"type": "nexus", "updatePolicy": "exact", "modId": 2, "fileId": 22,
+                           "fileExpression": "B", "fileSize": 200},
+                "details": {"type": "mod"},
+            },
+        ]
+        self.manifest["extensions"]["vortexCollection"] = {
+            "origin": "vortex-native-collection",
+            "rules": [],
+            "nativeCollection": {"info": {"name": "Portable rules"}, "mods": native_mods},
+            "nativeModMap": [
+                {"nativeIndex": 0, "modRef": "manifest-a"},
+                {"nativeIndex": 1, "modRef": "manifest-b"},
+            ],
+            "nativeModRules": [
+                {
+                    "type": rule_type,
+                    "source": {"modId": str(native_mods[0]["source"]["modId"]),
+                               "fileId": str(native_mods[0]["source"]["fileId"])},
+                    "reference": {"modId": str(native_mods[1]["source"]["modId"]),
+                                  "fileId": str(native_mods[1]["source"]["fileId"])},
+                }
+                for rule_type in rule_types
+            ],
+        }
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(
+            profile_scoped_rule_storage=True,
+            selection={"requires_recommends": True},
+        )
+
+        collection_id = result["collectionId"]
+        feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        relationships = feature["collections"][collection_id]["rules"]
+        self.assertEqual({item["type"] for item in relationships}, set(rule_types))
+        self.assertTrue(all(item["sourceModRef"] == "manifest-a" for item in relationships))
+        self.assertTrue(all(item["targetModRef"] == "manifest-b" for item in relationships))
+        self.assertTrue(all(item["portableSourceReference"]["fileExpression"] == "A" for item in relationships))
+        self.assertTrue(all(item["portableTargetReference"]["fileExpression"] == "B" for item in relationships))
+        self.assertEqual(result["profileScopedRulesStored"], len(rule_types))
+        self.assertEqual(result["globalModRulesModified"], 0)
+        collection_record = self.current_state["persistent"]["mods"]["skyrimse"][collection_id]
+        self.assertEqual(collection_record["attributes"]["collection"].get("modRules", []), [])
+
+    def test_native_collection_ambiguous_uninstalled_target_is_not_externalized(self):
+        native_mods = [
+            {"name": "Mod A", "version": "1.0", "domainName": "skyrimse",
+             "source": {"type": "nexus", "modId": 1, "fileId": 11, "fileExpression": "A"},
+             "details": {"type": "mod"}},
+            {"name": "Mod B", "version": "2.0", "domainName": "skyrimse",
+             "source": {"type": "nexus", "modId": 2, "fileId": 22, "fileExpression": "B"},
+             "details": {"type": "mod"}},
+            {"name": "Mod C", "version": "3.0", "domainName": "skyrimse",
+             "source": {"type": "nexus", "modId": 2, "fileId": 22, "fileExpression": "B"},
+             "details": {"type": "mod"}},
+        ]
+        third_mod = deepcopy(self.manifest["mods"][1])
+        third_mod.update({"id": "manifest-c", "name": "Mod C", "version": "3.0"})
+        third_mod["identifiers"] = {"nexusModId": 2, "nexusFileId": 22, "other": {}}
+        third_mod["archive"] = {"fileName": "B.7z", "format": "7z"}
+        self.manifest["mods"].append(third_mod)
+        self.manifest["profiles"][0]["mods"].append({
+            "modRef": "manifest-c", "enabled": True, "priority": 30,
+        })
+        self.manifest["extensions"]["vortexCollection"] = {
+            "origin": "vortex-native-collection",
+            "rules": [],
+            "nativeCollection": {"info": {"name": "Ambiguous portable rules"}, "mods": native_mods},
+            "nativeModMap": [
+                {"nativeIndex": 0, "modRef": "manifest-a"},
+                {"nativeIndex": 1, "modRef": "manifest-b"},
+                {"nativeIndex": 2, "modRef": "manifest-c"},
+            ],
+            "nativeModRules": [{
+                "type": "before",
+                "source": {"modId": "1", "fileId": "11"},
+                "reference": {"modId": "2", "fileId": "22", "fileExpression": "B"},
+            }],
+        }
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(profile_scoped_rule_storage=True)
+
+        self.assertEqual(result["profileScopedRulesStored"], 0)
+        self.assertEqual(result["nativeModRulesExternalEndpointSkipped"], 0)
+        self.assertTrue(any("ambiguous Collection target endpoint" in item
+                            for item in result["nativeModRulesUnresolved"]))
+        feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        self.assertEqual(feature["collections"][result["collectionId"]]["rules"], [])
+        self.assertEqual(result["globalModRulesModified"], 0)
+
+    def test_profile_scoped_external_uninstalled_endpoint_keeps_portable_descriptor(self):
+        self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = [{
+            "type": "after",
+            "reference": {
+                "id": "stale-external-key",
+                "mvtbTargetProfileMember": False,
+                "mvtbTargetDescriptor": {
+                    "name": "External Tool",
+                    "version": "1.5",
+                    "archive": {"fileName": "External-Tool-999-1-5.7z"},
+                    "identifiers": {"nexusModId": 999, "nexusFileId": 555},
+                },
+            },
+        }]
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(profile_scoped_rule_storage=True)
+
+        collection_id = result["collectionId"]
+        feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        rule = feature["collections"][collection_id]["rules"][0]
+        self.assertEqual(rule["sourceModRef"], "manifest-a")
+        self.assertIsNone(rule.get("targetModRef"))
+        self.assertEqual(rule["portableTargetReference"]["fileExpression"], "External-Tool-999-1-5")
+        self.assertEqual(rule["portableTargetReference"]["versionMatch"], "1.5.0")
+        self.assertEqual(result["profileScopedRulesStored"], 1)
+        self.assertEqual(result["nativeModRulesUnresolved"], [])
+        self.assertEqual(result["globalModRulesModified"], 0)
+
+    def test_ambiguous_profile_rule_endpoint_is_not_downgraded_to_external(self):
+        third_mod = deepcopy(self.manifest["mods"][1])
+        third_mod.update({
+            "id": "manifest-c", "name": "Mod C", "version": "3.0",
+            "archive": {"fileName": "C.7z", "format": "7z"},
+            "identifiers": {"nexusModId": 3, "nexusFileId": 33, "other": {}},
+        })
+        third_mod["extensions"]["vortex"]["vortexModKey"] = "source-b"
+        self.manifest["mods"].append(third_mod)
+        self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = [{
+            "type": "before",
+            "reference": {
+                "id": "source-b", "idHint": "source-b",
+                "fileExpression": "B", "versionMatch": "2.0.0",
+            },
+        }]
+        self.manifest["profiles"][0]["mods"].append({
+            "modRef": "manifest-c", "enabled": True, "priority": 30,
+        })
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(profile_scoped_rule_storage=True)
+
+        self.assertEqual(result["profileScopedRulesStored"], 0)
+        self.assertEqual(result["nativeModRulesExternalEndpointSkipped"], 0)
+        self.assertTrue(any("ambiguous endpoint mapping" in item for item in result["nativeModRulesUnresolved"]))
+        feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        self.assertEqual(feature["collections"][result["collectionId"]]["rules"], [])
+        self.assertEqual(result["globalModRulesModified"], 0)
+
+    def test_profile_scoped_relationship_cleanup_preserves_other_collection_rules(self):
+        old_id = "vortex_collection_imported"
+        self.current_state["persistent"]["mods"]["skyrimse"][old_id] = {
+            "id": old_id,
+            "type": "collection",
+            "attributes": {"name": "Imported Test Collection", "collection": {}},
+            "rules": [],
+        }
+        self.current_state["persistent"]["profiles"]["profile-1"]["modState"][old_id] = {"enabled": False}
+        self.current_state["persistent"]["profiles"]["profile-2"] = {
+            "id": "profile-2",
+            "modState": {old_id: {"enabled": False}},
+            "features": {
+                "mmtProfileRelationships": {
+                    "schemaVersion": 1,
+                    "collections": {
+                        old_id: {"collectionId": old_id, "rules": [{"type": "before"}]},
+                        "vortex_collection_keep": {"collectionId": "vortex_collection_keep", "rules": [{"type": "after"}]},
+                    },
+                },
+            },
+        }
+        result = self._run_import(
+            profile_scoped_rule_storage=True,
+            overwrite_existing_collection=True,
+            profile_scoped_relationship_cleanup_profile_ids={"profile-2"},
+        )
+        feature = self.current_state["persistent"]["profiles"]["profile-2"]["features"]["mmtProfileRelationships"]
+        assert old_id not in feature["collections"]
+        assert "vortex_collection_keep" in feature["collections"]
+        destination_feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        assert result["collectionId"] in destination_feature["collections"]
+        assert result["collectionId"] == old_id
+
     def test_same_name_collection_is_refused_without_explicit_overwrite(self):
         old_id = "vortex_collection_existing"
         self.current_state["persistent"]["mods"]["skyrimse"][old_id] = {
@@ -200,6 +479,7 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.assertTrue(result["overwritten"])
         self.assertEqual(result["overwrittenCollectionId"], old_id)
         self.assertEqual(result["collectionId"], old_id)
+        self.assertEqual(mods[old_id]["attributes"]["associatedProfile"], "profile-1")
         self.assertTrue((old_staging / "collection.json").is_file())
         self.assertFalse((old_staging / "bundled" / "old-mod" / "old.txt").exists())
         for profile_id in ("profile-1", "profile-2"):
@@ -249,6 +529,7 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.assertNotIn("archiveId", rule["reference"])
         profile = self.current_state["persistent"]["profiles"]["profile-1"]
         self.assertIs(profile["modState"][collection_record["id"]]["enabled"], False)
+        self.assertEqual(collection_record["attributes"]["associatedProfile"], "profile-1")
         self.assertEqual(result["linkedInstalledMods"], 1)
         collection_json = Path(result["stagingPlaceholder"]) / "collection.json"
         self.assertTrue(collection_json.is_file())
@@ -285,6 +566,377 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
                           if rule.get("reference", {}).get("fileExpression") == expression)
         self.assertNotIn("downloadHint", mod_b_rule)
         self.assertEqual(result["bundledMembers"], 1)
+
+    def test_wabbajack_native_collection_uses_archive_members_not_mo2_profile_members(self):
+        # Wabbajack keeps the MO2 profile folder records separate from its
+        # archive-backed native Collection catalogue. Native Collection
+        # creation must emit the latter (2 here), while reusing an exact
+        # profile-transfer key only for the uniquely associated archive A.
+        archive_records = [
+            {
+                "id": "wabbajack-archive-0000", "name": "Archive A", "version": "1.0",
+                "archive": {"fileName": "A.7z", "format": "7z", "sizeBytes": 100,
+                            "hash": "archive-hash-a", "hashAlgorithm": "xxHash64"},
+                "identifiers": {"nexusModId": 1, "nexusFileId": 11, "other": {}},
+                "source": {"kind": "nexus"},
+                "extensions": {"wabbajack": {"archiveIndex": 0}},
+            },
+            {
+                "id": "wabbajack-archive-0001", "name": "Archive B", "version": "2.0",
+                "archive": {"fileName": "B.7z", "format": "7z", "sizeBytes": 200,
+                            "hash": "archive-hash-b", "hashAlgorithm": "xxHash64"},
+                "identifiers": {"nexusModId": 2, "nexusFileId": 22, "other": {}},
+                "source": {"kind": "nexus"},
+                "extensions": {"wabbajack": {"archiveIndex": 1}},
+            },
+            {
+                "id": "wabbajack-profile-member-0000", "name": "Combined Profile Folder",
+                "version": "1.0", "archive": {"fileName": "A.7z", "format": "7z", "sizeBytes": 100},
+                "identifiers": {"nexusModId": 1, "nexusFileId": 11,
+                               "other": {"wabbajackArchiveRefs": ["wabbajack-archive-0000"]}},
+                "extensions": {"wabbajack": {
+                    "profileMember": True, "archiveRefs": ["wabbajack-archive-0000"],
+                    "archiveIdentityAmbiguous": False,
+                }},
+            },
+        ]
+        native_mods = [
+            {"name": "Archive A", "version": "1.0", "optional": False,
+             "domainName": "skyrimse", "source": {"type": "nexus", "updatePolicy": "exact",
+             "modId": 1, "fileId": 11, "fileExpression": "A", "fileSize": 100, "tag": "tag-a"},
+             "details": {"type": "mod"}, "phase": 0},
+            {"name": "Archive B", "version": "2.0", "optional": False,
+             "domainName": "skyrimse", "source": {"type": "nexus", "updatePolicy": "exact",
+             "modId": 2, "fileId": 22, "fileExpression": "B", "fileSize": 200, "tag": "tag-b"},
+             "details": {"type": "mod"}, "phase": 0},
+        ]
+        self.manifest["mods"] = archive_records
+        self.manifest["profiles"] = [{
+            "id": "wabbajack-profile", "name": "Wabbajack source", "manager": "mo2",
+            "gameDomain": "skyrimse",
+            "mods": [{"modRef": "wabbajack-profile-member-0000", "enabled": True, "priority": 0}],
+        }]
+        self.manifest["extensions"] = {"vortexCollection": {
+            "origin": "wabbajack-modlist",
+            "rules": [
+                {"type": "requires", "reference": {"id": "archive-hash-a", "idHint": "Archive A"}, "phase": 0},
+                {"type": "requires", "reference": {"id": "archive-hash-b", "idHint": "Archive B"}, "phase": 1},
+            ],
+            "ruleMap": [
+                {"ruleIndex": 0, "modRef": "wabbajack-archive-0000"},
+                {"ruleIndex": 1, "modRef": "wabbajack-archive-0001"},
+            ],
+            "nativeCollection": {"info": {"name": "Wabbajack source"}, "mods": native_mods},
+            "nativeModMap": [
+                {"nativeIndex": 0, "modRef": "wabbajack-archive-0000"},
+                {"nativeIndex": 1, "modRef": "wabbajack-archive-0001"},
+            ],
+            "nativeModRules": [],
+        }}
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state = deepcopy(self.state)
+
+        result = self._run_import(
+            pre_resolved_mod_ids={"wabbajack-profile-member-0000": "target-a"},
+            matching_rows=[["nexus_mod_id", "file_id"]],
+        )
+
+        collection_record = next(
+            item for item in self.current_state["persistent"]["mods"]["skyrimse"].values()
+            if item.get("type") == "collection"
+        )
+        self.assertEqual(len(collection_record["rules"]), 2)
+        self.assertEqual(
+            {str(item.get("reference", {}).get("id")) for item in collection_record["rules"]},
+            {"target-a", "target-b"},
+        )
+        collection_json = json.loads(
+            (self.staging / collection_record["id"] / "collection.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual([item["name"] for item in collection_json["mods"]], ["Archive A", "Archive B"])
+        self.assertEqual([item["source"]["fileId"] for item in collection_json["mods"]], [11, 22])
+        self.assertEqual(result["nativeCollectionMembersWritten"], 2)
+        self.assertEqual(result["nativeCollectionMemberSource"], "wabbajack-archive-map")
+        self.assertEqual(result["profileMembersInSource"], 1)
+        self.assertEqual(result["requiredRules"], 1)  # no mod of the profile uses archive B
+        self.assertEqual(result["recommendedRules"], 1)
+        self.assertEqual(result["linkedInstalledMods"], 2)
+
+    def _collection(self):
+        return next(item for item in self.current_state["persistent"]["mods"]["skyrimse"].values()
+                    if item.get("type") == "collection")
+
+    def _without_mod_b(self, keep_download=False):
+        self.current_state["persistent"]["mods"]["skyrimse"].pop("target-b")
+        if not keep_download:
+            self.current_state["persistent"]["downloads"]["files"].pop("arc-b")
+        self.current_state["settings"] = {"downloads": {"path": str(self.root_dir / "downloads")}}
+        self.manifest["mods"][1]["source"] = {"kind": "nexus"}
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+
+    def test_vortex_can_download_missing_members(self):
+        self._without_mod_b()
+        result = self._run_import(matching_rows=[["name", "version"]])
+
+        record = self._collection()
+        archive_id = record["archiveId"]
+        row = self.current_state["persistent"]["downloads"]["files"][archive_id]
+        archive = self.root_dir / "downloads" / "skyrimse" / row["localPath"]
+        self.assertIs(record["attributes"]["editable"], False)
+        self.assertEqual(result["vortexDownloadableMembers"], 1)
+        self.assertEqual((row["game"], row["state"], row["size"]), (["skyrimse"], "finished", archive.stat().st_size))
+        self.assertEqual(row["modInfo"]["name"], "Imported Test Collection")
+        with zipfile.ZipFile(archive) as package:
+            self.assertEqual([item["name"] for item in json.loads(package.read("collection.json"))["mods"]], ["Mod A", "Mod B"])
+        rule = next(item for item in record["rules"] if item["reference"].get("description") == "Mod B")
+        self.assertEqual(rule["reference"]["gameId"], "skyrimse")
+        self.assertEqual(rule["reference"]["repo"]["fileId"], "22")
+        self.assertNotIn("type", rule["extra"])  # Vortex does not know a mod type "mod"
+
+        # Importing again replaces the archive; a complete Collection does not need one.
+        self._run_import(matching_rows=[["name", "version"]], overwrite_existing_collection=True)
+        second = self._collection()["archiveId"]
+        files = self.current_state["persistent"]["downloads"]["files"]
+        self.assertNotIn(archive_id, files)
+        self.assertEqual([item.name for item in archive.parent.iterdir()], [files[second]["localPath"]])
+        self.current_state["persistent"]["mods"]["skyrimse"]["target-b"] = {
+            "id": "target-b", "attributes": {"name": "Mod B", "version": "2.0"}, "rules": []}
+        self.current_state["persistent"]["mods"]["skyrimse"]["target-a"]["attributes"].update(name="Mod A", version="1.0")
+        self._run_import(matching_rows=[["name", "version"]], overwrite_existing_collection=True)
+        self.assertNotIn("archiveId", self._collection())
+        self.assertIs(self._collection()["attributes"]["editable"], True)
+        self.assertEqual(set(self.current_state["persistent"]["downloads"]["files"]), {"arc-a"})
+        self.assertEqual(list(archive.parent.iterdir()), [])
+
+    def test_cancelled_import_leaves_no_collection_archive(self):
+        self._without_mod_b()
+        downloads = self.root_dir / "downloads" / "skyrimse"
+        created = []
+
+        def cancel_before_the_database(_current, _total, label, _unit):
+            if label == "Writing native Vortex Collection metadata":
+                created.extend(downloads.iterdir())
+                raise OperationCancelled("cancelled")
+
+        with self.assertRaises(OperationCancelled):
+            self._run_import(matching_rows=[["name", "version"]], progress_callback=cancel_before_the_database)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(list(downloads.iterdir()), [])
+
+    def test_member_without_a_source_keeps_the_collection_in_the_workshop(self):
+        self._without_mod_b()
+        self.manifest["mods"][1].update(source={"kind": "manual"}, identifiers={"other": {}})
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self._run_import(matching_rows=[["name", "version"]])
+        self.assertNotIn("archiveId", self._collection())
+        self.assertIs(self._collection()["attributes"]["editable"], True)
+
+    def test_wabbajack_post_install_staging_overlap_is_profile_scoped_not_global(self):
+        # Real target Vortex staging files plus MO2 source priorities establish
+        # a Variant-2 edge. It must remain profile-scoped, never ICollection or
+        # persistent.mods[].rules data.
+        archive_records = [deepcopy(self.manifest["mods"][0]), deepcopy(self.manifest["mods"][1])]
+        archive_records[0]["id"] = "wabbajack-archive-a"
+        archive_records[1]["id"] = "wabbajack-archive-b"
+        archive_records[0]["extensions"]["wabbajack"] = {"archiveIndex": 0}
+        archive_records[1]["extensions"]["wabbajack"] = {"archiveIndex": 1}
+        profile_records = [
+            {
+                "id": "wabbajack-profile-member-a", "name": "MO2 Folder A", "version": "1.0",
+                "archive": deepcopy(archive_records[0]["archive"]),
+                "identifiers": deepcopy(archive_records[0]["identifiers"]),
+                "extensions": {"wabbajack": {
+                    "profileMember": True, "archiveRefs": ["wabbajack-archive-a"],
+                    "archiveIdentityAmbiguous": False,
+                }},
+            },
+            {
+                "id": "wabbajack-profile-member-b", "name": "MO2 Folder B", "version": "2.0",
+                "archive": deepcopy(archive_records[1]["archive"]),
+                "identifiers": deepcopy(archive_records[1]["identifiers"]),
+                "extensions": {"wabbajack": {
+                    "profileMember": True, "archiveRefs": ["wabbajack-archive-b"],
+                    "archiveIdentityAmbiguous": False,
+                }},
+            },
+        ]
+        self.manifest["mods"] = archive_records + profile_records
+        self.manifest["profiles"] = [{
+            "id": "wabbajack-profile", "name": "Wabbajack priority test", "manager": "mo2",
+            "gameDomain": "skyrimse",
+            "mods": [
+                {"modRef": "wabbajack-profile-member-a", "enabled": True, "priority": 0},
+                {"modRef": "wabbajack-profile-member-b", "enabled": True, "priority": 1},
+            ],
+        }]
+        native_mods = [
+            {"name": "Mod A", "version": "1.0", "optional": False, "domainName": "skyrimse",
+             "source": {"type": "nexus", "updatePolicy": "exact", "modId": 1, "fileId": 11,
+                        "fileExpression": "A", "fileSize": 100}, "details": {"type": "mod"}},
+            {"name": "Mod B", "version": "2.0", "optional": False, "domainName": "skyrimse",
+             "source": {"type": "nexus", "updatePolicy": "exact", "modId": 2, "fileId": 22,
+                        "fileExpression": "B", "fileSize": 200}, "details": {"type": "mod"}},
+        ]
+        self.manifest["extensions"] = {"vortexCollection": {
+            "origin": "wabbajack-modlist",
+            "rules": [
+                {"type": "requires", "reference": {"id": "archive-a"}, "phase": 0},
+                {"type": "requires", "reference": {"id": "archive-b"}, "phase": 0},
+            ],
+            "ruleMap": [
+                {"ruleIndex": 0, "modRef": "wabbajack-archive-a"},
+                {"ruleIndex": 1, "modRef": "wabbajack-archive-b"},
+            ],
+            "nativeCollection": {"info": {"name": "Wabbajack priority test"}, "mods": native_mods},
+            "nativeModMap": [
+                {"nativeIndex": 0, "modRef": "wabbajack-archive-a"},
+                {"nativeIndex": 1, "modRef": "wabbajack-archive-b"},
+            ],
+            "nativeModRules": [],
+        }}
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.current_state = deepcopy(self.state)
+
+        original_target_a_rules = deepcopy(self.current_state["persistent"]["mods"]["skyrimse"]["target-a"]["rules"])
+        original_target_b_rules = deepcopy(self.current_state["persistent"]["mods"]["skyrimse"]["target-b"]["rules"])
+        self.current_state["settings"]["mods"] = {"installPath": {"skyrimse": str(self.staging)}}
+        for mod_folder in ("target-a", "target-b"):
+            (self.staging / mod_folder / "meshes").mkdir(parents=True, exist_ok=True)
+            (self.staging / mod_folder / "meshes" / "shared.nif").write_bytes(b"same relative path")
+        self.current_state["persistent"]["mods"]["skyrimse"]["target-a"]["installationPath"] = "target-a"
+        self.current_state["persistent"]["mods"]["skyrimse"]["target-b"]["installationPath"] = "target-b"
+        result = self._run_import(
+            pre_resolved_mod_ids={
+                "wabbajack-archive-a": "target-a",
+                "wabbajack-archive-b": "target-b",
+            },
+            matching_rows=[["nexus_mod_id", "file_id"]],
+            profile_scoped_rule_storage=True,
+        )
+
+        collection_record = next(
+            item for item in self.current_state["persistent"]["mods"]["skyrimse"].values()
+            if item.get("type") == "collection"
+        )
+        stored_collection_rules = collection_record["attributes"]["collection"].get("modRules", [])
+        self.assertEqual(len(collection_record["rules"]), 2)
+        self.assertEqual(stored_collection_rules, [])
+        target_a_rules = self.current_state["persistent"]["mods"]["skyrimse"]["target-a"]["rules"]
+        target_b_rules = self.current_state["persistent"]["mods"]["skyrimse"]["target-b"]["rules"]
+        self.assertEqual(target_a_rules, original_target_a_rules)
+        self.assertEqual(target_b_rules, original_target_b_rules)
+        self.assertEqual(result["loadOrderRulesSeen"], 1)
+        self.assertEqual(result["loadOrderRulesApplied"], 0)
+        self.assertEqual(result["loadOrderRulesPreservedInCollection"], 0)
+        self.assertEqual(result["profileScopedRulesStored"], 1)
+        self.assertEqual(result["profileScopedOrderRulesStored"], 1)
+        self.assertEqual(result["wabbajackStagingVariant2"]["status"], "completed")
+        self.assertEqual(result["wabbajackStagingVariant2"]["variant2RelationshipsGenerated"], 1)
+        profile_feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
+        stored_edges = profile_feature["collections"][result["collectionId"]]["rules"]
+        self.assertEqual(len(stored_edges), 1)
+        self.assertEqual(stored_edges[0]["type"], "after")
+        self.assertEqual(stored_edges[0]["sourceModRef"], "wabbajack-archive-b")
+        self.assertEqual(stored_edges[0]["targetModRef"], "wabbajack-archive-a")
+        self.assertEqual(stored_edges[0]["variant"], 2)
+        self.assertEqual(stored_edges[0]["evidence"]["sharedPathCount"], 1)
+
+        collection_json = json.loads(
+            (self.staging / result["stagingPlaceholder"] / "collection.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(collection_json["mods"]), 2)
+        self.assertEqual(collection_json.get("modRules", []), [])
+        self.assertEqual(len({mod["source"]["tag"] for mod in collection_json["mods"]}), 2)
+
+    def test_wabbajack_uninstalled_members_remain_visible_with_unique_vortex_row_keys(self):
+        # Portable members must remain visible in Vortex's Collection editor even
+        # when neither an installed mod nor a local archive exists on the target.
+        archive_records = [deepcopy(self.manifest["mods"][0]), deepcopy(self.manifest["mods"][1])]
+        archive_records[0]["id"] = "wabbajack-archive-a"
+        archive_records[1]["id"] = "wabbajack-archive-b"
+        archive_records[0]["extensions"]["wabbajack"] = {"archiveIndex": 0}
+        archive_records[1]["extensions"]["wabbajack"] = {"archiveIndex": 1}
+        profile_records = [
+            {
+                "id": "wabbajack-profile-member-a", "name": "MO2 Folder A", "version": "1.0",
+                "archive": deepcopy(archive_records[0]["archive"]),
+                "identifiers": deepcopy(archive_records[0]["identifiers"]),
+                "extensions": {"wabbajack": {
+                    "profileMember": True, "archiveRefs": ["wabbajack-archive-a"],
+                    "archiveIdentityAmbiguous": False,
+                }},
+            },
+            {
+                "id": "wabbajack-profile-member-b", "name": "MO2 Folder B", "version": "2.0",
+                "archive": deepcopy(archive_records[1]["archive"]),
+                "identifiers": deepcopy(archive_records[1]["identifiers"]),
+                "extensions": {"wabbajack": {
+                    "profileMember": True, "archiveRefs": ["wabbajack-archive-b"],
+                    "archiveIdentityAmbiguous": False,
+                }},
+            },
+        ]
+        self.manifest["mods"] = archive_records + profile_records
+        self.manifest["profiles"] = [{
+            "id": "wabbajack-profile", "name": "Wabbajack priority test", "manager": "mo2",
+            "gameDomain": "skyrimse",
+            "mods": [
+                {"modRef": "wabbajack-profile-member-a", "enabled": True, "priority": 0},
+                {"modRef": "wabbajack-profile-member-b", "enabled": True, "priority": 1},
+            ],
+        }]
+        native_mods = [
+            {"name": "Mod A", "version": "1.0", "optional": False, "domainName": "skyrimse",
+             "source": {"type": "nexus", "updatePolicy": "exact", "modId": 1, "fileId": 11,
+                        "fileExpression": "A", "fileSize": 100}, "details": {"type": "mod"}},
+            {"name": "Mod B", "version": "2.0", "optional": False, "domainName": "skyrimse",
+             "source": {"type": "nexus", "updatePolicy": "exact", "modId": 2, "fileId": 22,
+                        "fileExpression": "B", "fileSize": 200}, "details": {"type": "mod"}},
+        ]
+        self.manifest["extensions"] = {"vortexCollection": {
+            "origin": "wabbajack-modlist",
+            "rules": [
+                {"type": "requires", "reference": {"id": "archive-a"}, "phase": 0},
+                {"type": "requires", "reference": {"id": "archive-b"}, "phase": 0},
+            ],
+            "ruleMap": [
+                {"ruleIndex": 0, "modRef": "wabbajack-archive-a"},
+                {"ruleIndex": 1, "modRef": "wabbajack-archive-b"},
+            ],
+            "nativeCollection": {"info": {"name": "Wabbajack priority test"}, "mods": native_mods},
+            "nativeModMap": [
+                {"nativeIndex": 0, "modRef": "wabbajack-archive-a"},
+                {"nativeIndex": 1, "modRef": "wabbajack-archive-b"},
+            ],
+            "nativeModRules": [],
+        }}
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        # None of the collection members is installed and neither archive has
+        # been downloaded. They must nevertheless remain visible as portable rows.
+        self.current_state["persistent"]["mods"]["skyrimse"] = {}
+        self.current_state["persistent"]["downloads"]["files"] = {}
+
+        result = self._run_import(matching_rows=[["nexus_mod_id", "file_id"]])
+
+        collection_record = next(
+            item for item in self.current_state["persistent"]["mods"]["skyrimse"].values()
+            if item.get("type") == "collection"
+        )
+        membership_rules = collection_record["rules"]
+        row_keys = [
+            str(rule.get("reference", {}).get("id") or rule.get("reference", {}).get("idHint") or "")
+            for rule in membership_rules
+        ]
+        self.assertEqual(len(membership_rules), 2)
+        self.assertEqual(len(set(row_keys)), 2)
+        self.assertTrue(all(rule["reference"].get("idHint") for rule in membership_rules))
+        self.assertEqual(
+            {rule["reference"]["repo"]["modId"] for rule in membership_rules},
+            {"1", "2"},
+        )
+        self.assertEqual(result["wabbajackMembershipRowsVerified"], 2)
+        self.assertEqual(result["loadOrderRulesPreservedInCollection"], 0)
+        self.assertEqual(result["wabbajackOrderMapping"]["nativeModRulesGenerated"], 0)
 
     def test_collection_import_uses_profile_transfer_mod_matching_rows(self):
         # The source has a MO2 category prefix and an archive filename that
@@ -474,6 +1126,29 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.assertEqual(set(stored_rules[0]), {"type", "source", "reference"})
         self.assertEqual(len(mods["target-a"]["rules"]), 1)
         self.assertEqual(mods["target-a"]["rules"][0]["reference"]["fileExpression"], "External-Mod-999-1-5")
+
+    def test_native_requires_recommends_obey_their_independent_collection_import_option(self):
+        self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = []
+        self.manifest["extensions"]["vortexCollection"] = {
+            "origin": "vortex-native-collection",
+            "rules": [],
+            "nativeModRules": [
+                {"type": "requires", "source": {"modId": "1", "fileId": "11"},
+                 "reference": {"modId": "2", "fileId": "22"}},
+                {"type": "recommends", "source": {"modId": "1", "fileId": "11"},
+                 "reference": {"modId": "2", "fileId": "22"}},
+                {"type": "before", "source": {"modId": "1", "fileId": "11"},
+                 "reference": {"modId": "2", "fileId": "22"}},
+            ],
+        }
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        result = self._run_import(selection={"requires_recommends": False})
+        mods = self.current_state["persistent"]["mods"]["skyrimse"]
+        collection_record = next(item for item in mods.values() if item.get("type") == "collection")
+        stored_rules = collection_record["attributes"]["collection"]["modRules"]
+        self.assertEqual([item["type"] for item in stored_rules], ["before"])
+        self.assertEqual([item["type"] for item in mods["target-a"]["rules"]], ["before"])
+        self.assertEqual(result["loadOrderRulesApplied"], 1)
 
     def test_native_collection_rule_keeps_portable_external_target_like_vortex(self):
         self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = []

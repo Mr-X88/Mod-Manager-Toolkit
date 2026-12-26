@@ -11,38 +11,37 @@ import re
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from .desktop_export import export_vortex_profile
 from .version import APP_VERSION, app_display_name
-from .localization import configure_localization, set_language, translate_source_text as _tr_source
-from .logging_setup import (
-    create_deferred_scan_logger, finish_deferred_scan_logger,
-    finish_run, start_run, write_summary,
+from .localization import (
+    configure_localization, set_language, translate_source_text as _tr_source,
+    refresh_status_if_default,
 )
+from .localization_quality import (
+    LONG_TEXT_PLACEHOLDER_PATTERN, UI_TEXT_PLACEHOLDER_PATTERN, NON_TRANSLATABLE_PRODUCT_BRAND_KEYS,
+    NON_TRANSLATABLE_EXACT_KEYS_BY_LOCALE,
+    load_language_json, format_fields, discover_active_translation_keys,
+)
+from .logging_setup import finish_run, start_run, write_summary
 from .privacy import redact_sensitive_text, expand_restore_path
-from .selection import DEFAULT_SELECTION, SELECTION_UI_GROUPS
-from .transfer import import_bundle_to_mo2_profile, prepare_vortex_handoff, resolve_mo2_instance
+from .selection import DEFAULT_SELECTION
+from .profile_summary import format_source_profile_counts
+from .transfer import resolve_mo2_instance
 from .mo2_instance import detect_mo2_instance, remember_mo2_instance
-from .bundle import inspect_bundle
 from .backup_manager import (create_manager_backup, default_backup_directory, inspect_manager_backup, restore_manager_backup)
+from .progress_steps import StepNumbers
 from .progress_style import ProgressDisplay
 from .manager_dialogs import (
     confirm_and_close_running_mod_managers, close_manager_from_guard_error,
     request_manager_close_async,
 )
-from .vortex_files import (
-    VortexStateFile,
-    discover_vortex_state_file,
-    resolve_vortex_user_data_folder,
-    is_vortex_user_data_folder,
-    load_vortex_state,
-    summarize_vortex_state,
-)
+from .vortex_files import resolve_vortex_user_data_folder, is_vortex_user_data_folder
 
 
 class QueueLogHandler(logging.Handler):
@@ -55,7 +54,7 @@ class QueueLogHandler(logging.Handler):
     GUI_TRACE_PREFIXES = (
         "Transfer sample trace (alphabetically first active source mod):",
         "END-OF-RUN TRANSFER SAMPLE TRACE",
-        "DEPENDENCY-RULE SIX-FIELD MATCH TRACE:",
+        "DEPENDENCY-RULE PORTABLE-FIVE-FIELD MATCH TRACE:",
         "Vortex rule diagnostic:",
         "Vortex rule diagnostic summary:",
         "Applied Vortex->MO2 rule using shared Mod Matching:",
@@ -86,38 +85,7 @@ class QueueLogHandler(logging.Handler):
 
 
 def _project_root() -> Path:
-    """Return the writable application/project directory beside the executable."""
     return Path(__file__).resolve().parents[2]
-
-
-def _language_directory() -> Path:
-    """Locate translation catalogs in source runs and PyInstaller onedir builds.
-
-    PyInstaller 6 stores bundled data files under sys._MEIPASS, which is the
-    application's _internal directory in onedir mode. The executable's parent
-    directory is a different location and is retained for writable user data.
-    """
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        bundled_languages = Path(sys._MEIPASS) / "languages"
-        if bundled_languages.is_dir():
-            return bundled_languages
-    return _project_root() / "languages"
-
-
-def format_source_profile_counts(profile: dict[str, Any], translate: Any) -> str:
-    """Format profile counts without showing a zero-value Uninstalled field."""
-    values = {
-        "enabled": profile.get("enabledModCount", profile.get("activeModCount", 0)),
-        "collections": profile.get("collectionModCount", 0),
-        "disabled": profile.get("disabledModCount", 0),
-        "unknown": profile.get("unknownModCount", 0),
-        "total": profile.get("totalModCount", 0),
-    }
-    parts = [translate("source_profile_mod_counts").format(**values)]
-    uninstalled = int(profile.get("uninstalledModCount", 0) or 0)
-    if uninstalled > 0:
-        parts.append(translate("source_uninstalled_count").format(count=uninstalled))
-    return " · ".join(parts)
 
 
 def _default_output_path(project_root: Path, when: datetime | None = None) -> Path:
@@ -150,8 +118,6 @@ def infer_cleanup_vortex_instance_number(path: str | Path | None) -> int | None:
         match = re.fullmatch(r"Instance(10|[2-9])", candidate.name, flags=re.IGNORECASE)
         if match:
             return int(match.group(1))
-        if candidate.name.casefold() == "profile2":
-            return 2
         from .transfer_gui import default_vortex_user_data_root
         if os.path.normcase(str(candidate)).casefold() == os.path.normcase(
             str(default_vortex_user_data_root())
@@ -192,13 +158,6 @@ def cleanup_vortex_instance_user_data_path(
                 anchor = anchor.parent
             if anchor.name.casefold() == "vortex data":
                 return (anchor / f"Instance{number}").resolve()
-            if anchor.name.casefold() == "profile2":
-                # Preserve the exact legacy Instance2 root until the dedicated
-                # marker-validated migration has renamed it. Never make Cleanup
-                # silently point at a different/empty Instance2 folder.
-                if number == 2:
-                    return anchor
-                return (anchor.parent / f"Instance{number}").resolve()
             if re.fullmatch(r"Instance(?:10|[2-9])", anchor.name, flags=re.IGNORECASE):
                 return (anchor.parent / f"Instance{number}").resolve()
             # Accept either the outer install root or nested application root when Vortex Data exists.
@@ -213,25 +172,106 @@ def cleanup_vortex_instance_user_data_path(
     return vortex_instance_user_data_path(number, vortex_executable or None)
 
 
+
+# One record per game identity. Storefronts are grouped into a compact comma-separated
+# column; Xbox means the Windows Xbox app / PC Game Pass only, never a console.
+# Manager notes describe installation constraints, not a blanket feature guarantee.
+INFO_GAME_COVERAGE: tuple[tuple[str, str, str, str], ...] = (
+    ("The Elder Scrolls III: Morrowind", "info_dlc_morrowind", "Steam, GOG", "info_manager_standard"),
+    ("The Elder Scrolls IV: Oblivion", "info_dlc_oblivion", "Steam, GOG", "info_manager_standard"),
+    ("The Elder Scrolls V: Skyrim Legendary Edition", "info_dlc_skyrim", "Steam", "info_manager_standard"),
+    ("The Elder Scrolls V: Skyrim Special Edition", "info_dlc_skyrim", "Steam, GOG, Epic, Xbox", "info_manager_xbox_limited"),
+    ("The Elder Scrolls V: Skyrim VR", "info_dlc_skyrim", "Steam", "info_manager_standard"),
+    ("The Elder Scrolls Online", "info_dlc_teso", "Steam", "info_manager_standard"),
+    ("Fallout 3", "info_dlc_fallout3", "Steam, GOG", "info_manager_standard"),
+    ("Fallout: New Vegas", "info_dlc_falloutnv", "Steam, GOG, Epic", "info_manager_standard"),
+    ("Fallout 4", "info_dlc_fallout4", "Steam, GOG, Xbox", "info_manager_xbox_limited"),
+    ("Fallout 4 VR", "info_dlc_fallout4vr", "Steam", "info_manager_standard"),
+    ("Starfield", "info_dlc_starfield", "Steam, Xbox", "info_manager_xbox_limited"),
+    ("Enderal: Forgotten Stories", "info_dlc_none", "Steam, GOG", "info_manager_standard"),
+    ("Enderal: Forgotten Stories (Special Edition)", "info_dlc_none", "Steam, GOG", "info_manager_standard"),
+    ("Cyberpunk 2077", "info_dlc_cyberpunk", "Steam, GOG, Epic", "info_manager_standard"),
+    ("Dragon Age: Origins", "info_dlc_dragonage", "Steam, GOG, EA app", "info_manager_standard"),
+    ("Darkest Dungeon", "info_dlc_darkestdungeon", "Steam, GOG", "info_manager_standard"),
+    ("Dark Souls", "info_dlc_darksouls", "Steam", "info_manager_standard"),
+    ("Divinity: Original Sin 2", "info_dlc_divinity", "Steam, GOG", "info_manager_standard"),
+    ("Kerbal Space Program", "info_dlc_kerbal", "Steam", "info_manager_standard"),
+    ("Kingdom Come: Deliverance", "info_dlc_kingdomcome", "Steam, GOG, Epic", "info_manager_standard"),
+    ("Mount & Blade II: Bannerlord", "info_dlc_bannerlord", "Steam, GOG, Epic", "info_manager_standard"),
+    ("No Man's Sky", "info_dlc_nomanssky", "Steam, GOG, Xbox", "info_manager_xbox_limited"),
+    ("Stardew Valley", "info_dlc_stardew", "Steam, GOG", "info_manager_standard"),
+    ("The Witcher 3: Wild Hunt", "info_dlc_witcher", "Steam, GOG, Epic", "info_manager_standard"),
+    ("Valheim", "info_dlc_valheim", "Steam, Xbox", "info_manager_xbox_limited"),
+)
+
+INFO_FEATURE_LINKS: tuple[tuple[str, str], ...] = (
+    ("info_feature_link_nexus", "https://www.nexusmods.com/skyrimspecialedition/mods/203264?tab=description"),
+    ("info_feature_link_github", "https://github.com/Mr-X88/Mod-Manager-Toolkit"),
+)
+
+INFO_RECOMMENDED_LINKS: tuple[tuple[str, str], ...] = (
+    ("info_recommended_root_builder", "https://www.nexusmods.com/skyrimspecialedition/mods/31720?tab=files"),
+    ("info_recommended_fomod_plus", "https://www.nexusmods.com/site/mods/2088?tab=files"),
+)
+
 def _load_language_files(folder: Path) -> dict[str, dict[str, Any]]:
-    """Load drop-in translations. A new <code>.json file adds a language."""
+    """Load language catalogs, normalize legacy structure, and report translation gaps."""
     languages: dict[str, dict[str, Any]] = {}
     if folder.is_dir():
         for path in sorted(folder.glob("*.json"), key=lambda item: item.name.casefold()):
             try:
-                data = json.loads(path.read_text(encoding="utf-8-sig"))
-                translations = data.get("translations") if isinstance(data, dict) else None
-                if isinstance(translations, dict):
-                    code = path.stem.casefold()
-                    languages[code] = {
-                        "name": str(data.get("language_name") or code),
-                        "translations": translations,
-                    }
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                # A malformed optional language file must not prevent app startup.
+                data = load_language_json(path)
+                raw_translations = data.get("translations")
+                if not isinstance(raw_translations, dict):
+                    raise ValueError(f"{path.name}: translations must be a JSON object")
+                translations = {str(key): str(value) for key, value in raw_translations.items()}
+                code = path.stem.casefold()
+                languages[code] = {
+                    "name": str(data.get("language_name") or code),
+                    "translations": translations,
+                }
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Skipping invalid language file %s: %s", path.name, exc)
                 continue
     if "en" not in languages:
         languages["en"] = {"name": "English", "translations": {}}
+
+    english = languages.get("en", {}).get("translations", {})
+    active = discover_active_translation_keys(Path(__file__).resolve().parents[2])
+    english_keys = set(active["keys"]) & set(english) if active["keys"] else set(english)
+    for code, payload in languages.items():
+        current = payload.get("translations", {})
+        missing = sorted(english_keys - set(current)) if code != "en" else []
+        extra = sorted(set(current) - english_keys) if code != "en" else []
+        reserved_placeholders = {
+            key for key, value in current.items()
+            if code != "en" and (
+                LONG_TEXT_PLACEHOLDER_PATTERN.fullmatch(str(value))
+                or UI_TEXT_PLACEHOLDER_PATTERN.fullmatch(str(value))
+            )
+        }
+        untranslated = sorted(
+            key for key in (english_keys & set(current))
+            if code != "en" and key not in reserved_placeholders
+            and key not in NON_TRANSLATABLE_PRODUCT_BRAND_KEYS
+            and key not in NON_TRANSLATABLE_EXACT_KEYS_BY_LOCALE.get(code, set())
+            and str(current.get(key)) == str(english.get(key))
+        )
+        placeholder_mismatches = sorted(
+            key for key in (english_keys & set(current))
+            if code != "en" and key not in reserved_placeholders
+            and format_fields(current.get(key)) != format_fields(english.get(key))
+        )
+        payload["missing_keys"] = missing
+        payload["extra_keys"] = extra
+        payload["untranslated_keys"] = untranslated
+        payload["placeholder_mismatches"] = placeholder_mismatches
+        payload["reserved_placeholders"] = sorted(reserved_placeholders)
+        if missing or untranslated or placeholder_mismatches:
+            logging.getLogger(__name__).warning(
+                "Language %s is incomplete: missing=%d, unchanged-English=%d, placeholder-mismatches=%d",
+                code, len(missing), len(untranslated), len(placeholder_mismatches),
+            )
     return languages
 
 
@@ -239,7 +279,7 @@ class VortexTransferApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.project_root = _project_root()
-        self.language_dir = _language_directory()
+        self.language_dir = self.project_root / "languages"
         self.languages = _load_language_files(self.language_dir)
         self.language_code = "en"
         configure_localization(self.languages, self.language_code)
@@ -253,13 +293,7 @@ class VortexTransferApp(tk.Tk):
         self._configure_responsive_window()
 
         self.messages: queue.Queue = queue.Queue()
-        self.state_data: dict[str, Any] | None = None
-        self.snapshot: VortexStateFile | None = None
-        self.summary: dict[str, Any] | None = None
-        self.game_map: dict[str, str] = {}
-        self.profile_map: dict[str, str] = {}
         self.worker_running = False
-        self.last_log_dir: Path | None = None
         self._deferred_scan_logs: list[dict[str, Any]] = []
         self._deferred_scan_logs_lock = threading.Lock()
         self.cleanup_worker_running = False
@@ -279,20 +313,9 @@ class VortexTransferApp(tk.Tk):
 
         appdata = os.environ.get("APPDATA")
         default_user_data = str(Path(appdata) / "Vortex") if appdata else ""
-        default_output = _default_output_path(self.project_root)
         self.user_data_var = tk.StringVar(value=default_user_data)
-        self.output_var = tk.StringVar(value=str(default_output))
-        self.loot_var = tk.StringVar(value="")
-        self.game_var = tk.StringVar(value="")
-        self.profile_var = tk.StringVar(value="")
         self.language_var = tk.StringVar(value="English")
-        self.status_var = tk.StringVar(value="Select the Vortex data folder and scan it.")
-        self.import_status_var = tk.StringVar(value="")
-        self.snapshot_var = tk.StringVar(value="No source file loaded.")
         self.log_dir_var = tk.StringVar(value=str(self.project_root / "logs"))
-        self.json_export_var = tk.BooleanVar(value=True)
-        self.import_bundle_var = tk.StringVar(value="")
-        self.import_target_manager_var = tk.StringVar(value="MO2")
         detected_mo2 = detect_mo2_instance()
         default_mo2_import = str(detected_mo2) if detected_mo2 else ""
         default_vortex_import = str(Path(appdata) / "Vortex") if appdata else ""
@@ -301,11 +324,7 @@ class VortexTransferApp(tk.Tk):
         self.shared_vortex_user_data_path = default_vortex_import
         self.shared_vortex_user_data_explicit = False
         self._syncing_vortex_paths = False
-        self.import_target_paths = {"MO2": default_mo2_import, "Vortex": default_vortex_import}
-        self._last_import_target_manager = "MO2"
-        self.import_target_path_var = tk.StringVar(value=default_mo2_import)
-        self.import_target_profile_var = tk.StringVar(value="Imported_Profile")
-        self.import_downloads_var = tk.StringVar(value="")
+        self.collection_manager_paths = {"MO2": default_mo2_import, "Vortex": default_vortex_import}
         self.backup_manager_var = tk.StringVar(value="MO2")
         self.backup_manager_paths = {"MO2": default_mo2_import, "Vortex": default_vortex_import}
         self.backup_root_var = tk.StringVar(value=default_mo2_import)
@@ -314,7 +333,7 @@ class VortexTransferApp(tk.Tk):
         self.backup_include_downloads_var = tk.BooleanVar(value=False)
         self.backup_selection_vars: dict[str, tk.BooleanVar] = {
             key: tk.BooleanVar(value=DEFAULT_SELECTION[key])
-            for key in ("profile_membership", "save_games", "game_settings", "plugin_order", "loot_userlist")
+            for key in ("profile_membership", "save_games", "game_settings", "plugin_order")
         }
         self._backup_mo2_profile_membership_choice = True
         self.backup_selection_vars["mod_files"] = self.backup_include_mod_files_var
@@ -325,32 +344,18 @@ class VortexTransferApp(tk.Tk):
         self._backup_selection_groups: dict[str, ttk.LabelFrame] = {}
         self.backup_archive_var = tk.StringVar(value="")
         self.backup_payload_archive_var = tk.StringVar(value="")
-        self.backup_preview_var = tk.StringVar(value="No backup loaded.")
-        self.backup_status_var = tk.StringVar(value="Ready")
+        self.backup_preview_var = tk.StringVar(value=self._t("status_no_backup"))
+        self._backup_default_status_text = self._t("status_ready")
+        self.backup_status_var = tk.StringVar(value=self._backup_default_status_text)
         self.loaded_backup_manifest: dict[str, Any] | None = None
         self.loaded_backup_archive_path: Path | None = None
         self.backup_create_button: ttk.Button | None = None
         self.backup_restore_button: ttk.Button | None = None
         self.backup_load_button: ttk.Button | None = None
-        self.selection_vars: dict[str, tk.BooleanVar] = {
-            key: tk.BooleanVar(value=enabled) for key, enabled in DEFAULT_SELECTION.items()
-            if key not in {"mod_files", "profile_status"}
-        }
-        self.import_selection_vars: dict[str, tk.BooleanVar] = {
-            key: tk.BooleanVar(value=enabled) for key, enabled in DEFAULT_SELECTION.items()
-            if key not in {"mod_files", "profile_status", "fomod_archive_check"}
-        }
-        self.import_selection_vars["fomod_archive_check"] = tk.BooleanVar(value=False)
-        self._import_selection_checks: dict[str, ttk.Checkbutton] = {}
-        self._import_selection_groups: dict[str, ttk.LabelFrame] = {}
         self._labels: dict[str, Any] = {}
-        self._checkboxes: dict[str, ttk.Checkbutton] = {}
-        self._group_frames: dict[str, ttk.LabelFrame] = {}
 
         self._build_ui()
-        self.bind("<Configure>", self._on_window_resize, add="+")
         self._apply_language()
-        self._on_import_target_changed()
         self.after(120, self._drain_messages)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -367,31 +372,6 @@ class VortexTransferApp(tk.Tk):
         self.minsize(min(760, width), min(540, height))
         self.resizable(True, True)
 
-    def _on_window_resize(self, event: Any) -> None:
-        """Keep explanatory labels sized to the actual window width."""
-        if event.widget is not self or event.width < 400:
-            return
-        wrap = max(360, event.width - 90)
-        for key in ("subtitle", "import_note", "fomod_note"):
-            widget = self._labels.get(key)
-            if widget is not None:
-                try:
-                    widget.configure(wraplength=wrap)
-                except tk.TclError:
-                    pass
-        for key in ("intro", "preview", "status"):
-            widget = getattr(self, "_backup_widgets", {}).get(key)
-            if widget is not None:
-                try:
-                    widget.configure(wraplength=wrap)
-                except tk.TclError:
-                    pass
-        panel = getattr(self, "transfer_panel", None)
-        if panel is not None:
-            panel.set_responsive_width(wrap)
-        collection_panel = getattr(self, "collection_panel", None)
-        if collection_panel is not None:
-            collection_panel.set_responsive_width(wrap)
 
     def _t(self, key: str, **values: Any) -> str:
         fallback = self.languages.get("en", {}).get("translations", {})
@@ -444,242 +424,27 @@ class VortexTransferApp(tk.Tk):
 
         self.main_notebook = ttk.Notebook(outer)
         self.main_notebook.pack(fill="both", expand=True)
+        self.info_page = ttk.Frame(self.main_notebook, padding=7)
         self.transfer_page = ttk.Frame(self.main_notebook, padding=7)
         self.collection_page = ttk.Frame(self.main_notebook, padding=5)
-        self.data_page = ttk.Frame(self.main_notebook, padding=7)
         self.backup_page = ttk.Frame(self.main_notebook, padding=7)
         self.skyrim_page = ttk.Frame(self.main_notebook, padding=7)
         self.cleanup_page = ttk.Frame(self.main_notebook, padding=7)
-        # Keep the most commonly used profile workflow first; cleanup is a
-        # separate, explicitly confirmed destructive workflow at the end.
+        self.main_notebook.add(self.info_page, text=self._t("tab_information"))
         self.main_notebook.add(self.transfer_page, text=self._t("tab_profile_transfer"))
         self.main_notebook.add(self.collection_page, text=self._t("tab_collection_transfer"))
         self.main_notebook.add(self.backup_page, text=self._t("tab_backup_restore"))
         self.main_notebook.add(self.skyrim_page, text=self._t("tab_skyrim_versions"))
         self.main_notebook.add(self.cleanup_page, text=self._t("tab_cleanup"))
 
-        # Show the profile transfer workflow immediately in the first tab.
-        # There is no intermediate direction-selection/overview page.
-
-        # Legacy Profile Data widgets remain available internally for compatibility,
-        # but their standalone navigation category has been consolidated into Collections.
-        self.data_canvas = tk.Canvas(self.data_page, highlightthickness=0, borderwidth=0)
-        data_scrollbar = ttk.Scrollbar(self.data_page, orient="vertical", command=self.data_canvas.yview)
-        self.data_canvas.configure(yscrollcommand=data_scrollbar.set)
-        self.data_canvas.pack(side="left", fill="both", expand=True)
-        data_scrollbar.pack(side="right", fill="y")
-        workspace = ttk.Frame(self.data_canvas)
-        self.data_workspace = workspace
-        self._data_canvas_window = self.data_canvas.create_window((0, 0), window=workspace, anchor="nw")
-        workspace.bind("<Configure>", lambda _event: self.data_canvas.configure(scrollregion=self.data_canvas.bbox("all")))
-        self.data_canvas.bind("<Configure>", self._resize_data_canvas)
-        self.data_canvas.bind_all("<MouseWheel>", self._on_data_mousewheel, add="+")
-        header = ttk.Frame(workspace)
-        header.pack(fill="x", pady=(0, 8))
-        self._labels["title"] = ttk.Label(header, font=("Segoe UI", 15, "bold"))
-        self._labels["title"].pack(anchor="w")
-        self._labels["subtitle"] = ttk.Label(header, wraplength=1060)
-        self._labels["subtitle"].pack(anchor="w", pady=(3, 0))
-
-        import_frame = ttk.LabelFrame(workspace, padding=8)
-        import_frame.pack(fill="x", pady=(0, 8))
-        self._group_frames["bundle_import"] = import_frame
-        self._labels["import_note"] = ttk.Label(import_frame, wraplength=1060, foreground="#555555")
-        self._labels["import_note"].grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        self._labels["import_bundle_label"] = ttk.Label(import_frame)
-        self._labels["import_bundle_label"].grid(row=1, column=0, sticky="w")
-        ttk.Entry(import_frame, textvariable=self.import_bundle_var).grid(row=1, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["import_browse_bundle"] = ttk.Button(import_frame, command=self._browse_import_bundle)
-        self._labels["import_browse_bundle"].grid(row=1, column=2, sticky="ew")
-        self._labels["import_target_manager"] = ttk.Label(import_frame)
-        self._labels["import_target_manager"].grid(row=2, column=0, sticky="w")
-        self.import_target_combo = ttk.Combobox(import_frame, textvariable=self.import_target_manager_var,
-                                                state="readonly", values=("MO2", "Vortex"), width=18)
-        self.import_target_combo.grid(row=2, column=1, sticky="w", padx=7, pady=3)
-        self.import_target_combo.bind("<<ComboboxSelected>>", self._on_import_target_changed)
-        self._labels["import_target_path"] = ttk.Label(import_frame)
-        self._labels["import_target_path"].grid(row=3, column=0, sticky="w")
-        ttk.Entry(import_frame, textvariable=self.import_target_path_var).grid(row=3, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["import_browse_target"] = ttk.Button(import_frame, command=self._browse_import_target)
-        self._labels["import_browse_target"].grid(row=3, column=2, sticky="ew")
-        self._labels["import_target_profile"] = ttk.Label(import_frame)
-        self._labels["import_target_profile"].grid(row=4, column=0, sticky="w")
-        ttk.Entry(import_frame, textvariable=self.import_target_profile_var).grid(row=4, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["import_downloads"] = ttk.Label(import_frame)
-        self._labels["import_downloads"].grid(row=5, column=0, sticky="w")
-        ttk.Entry(import_frame, textvariable=self.import_downloads_var).grid(row=5, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["import_browse_downloads"] = ttk.Button(import_frame, command=self._browse_import_downloads)
-        self._labels["import_browse_downloads"].grid(row=5, column=2, sticky="ew")
-        import_selection = ttk.LabelFrame(import_frame, padding=6)
-        import_selection.grid(row=6, column=0, columnspan=3, sticky="ew", padx=2, pady=(4, 2))
-        self._group_frames["import_selection"] = import_selection
-        import_selection.columnconfigure(0, weight=1)
-        import_selection.columnconfigure(1, weight=1)
-        for col, (group_key, keys) in enumerate(SELECTION_UI_GROUPS):
-            group = ttk.LabelFrame(import_selection, padding=5)
-            group.grid(row=0, column=col, sticky="nsew", padx=(0, 6) if col == 0 else (2, 0))
-            group.configure(text=self._t("metadata_group" if group_key == "metadata" else "profile_rules_group"))
-            self._import_selection_groups[group_key] = group
-            for index, key in enumerate(keys):
-                check = ttk.Checkbutton(group, variable=self.import_selection_vars[key])
-                check.configure(text=self._t(f"check_{key}"))
-                check.grid(
-                    row=index, column=0, sticky="w", pady=1,
-                    padx=(20, 0) if key == "clean_all_separators" else 0,
-                )
-                self._import_selection_checks[key] = check
-        self.import_selection_vars["requires_separators"].trace_add(
-            "write", self._sync_import_separator_cleaner_option,
-        )
-        self._sync_import_separator_cleaner_option()
-        self._labels["import_button"] = ttk.Button(import_frame, command=self._start_bundle_import)
-        self._labels["import_button"].grid(row=7, column=1, sticky="w", padx=7, pady=(6, 0))
-        self._labels["import_status"] = ttk.Label(import_frame, textvariable=self.import_status_var if hasattr(self, "import_status_var") else self.status_var)
-        self._labels["import_status"].grid(row=7, column=2, sticky="e", padx=6)
-        import_frame.columnconfigure(1, weight=1)
-
-        source = ttk.LabelFrame(workspace, padding=8)
-        source.pack(fill="x", pady=(0, 8))
-        self._group_frames["source"] = source
-        self._labels["source_desc"] = ttk.Label(source)
-        self._labels["source_desc"].grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Entry(source, textvariable=self.user_data_var).grid(row=1, column=0, sticky="ew", padx=(0, 7), pady=5)
-        self._labels["browse_source"] = ttk.Button(source, command=self._browse_user_data)
-        self._labels["browse_source"].grid(row=1, column=1, sticky="ew", pady=5)
-        self._labels["source_example"] = ttk.Label(source, foreground="#666666")
-        self._labels["source_example"].grid(row=2, column=0, columnspan=2, sticky="w")
-        source.columnconfigure(0, weight=1)
-        actions = ttk.Frame(source)
-        actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self._labels["scan"] = ttk.Button(actions, command=self._start_scan)
-        self._labels["scan"].pack(side="left")
-        ttk.Label(actions, textvariable=self.snapshot_var, foreground="#555555").pack(side="left", padx=10)
-
-        selection = ttk.LabelFrame(workspace, padding=8)
-        selection.pack(fill="x", pady=(0, 8))
-        self._group_frames["selection"] = selection
-        self._labels["game"] = ttk.Label(selection)
-        self._labels["game"].grid(row=0, column=0, sticky="w")
-        self.game_combo = ttk.Combobox(selection, textvariable=self.game_var, state="readonly", width=34)
-        self.game_combo.grid(row=0, column=1, sticky="ew", padx=(7, 18))
-        self.game_combo.bind("<<ComboboxSelected>>", self._on_game_changed)
-        self._labels["profile"] = ttk.Label(selection)
-        self._labels["profile"].grid(row=0, column=2, sticky="w")
-        self.profile_combo = ttk.Combobox(selection, textvariable=self.profile_var, state="readonly", width=95)
-        self.profile_combo.grid(row=0, column=3, sticky="ew", padx=(7, 0))
-        selection.columnconfigure(1, weight=1)
-        selection.columnconfigure(3, weight=2)
-
-        data_frame = ttk.LabelFrame(workspace, padding=8)
-        data_frame.pack(fill="x", pady=(0, 8))
-        self._group_frames["data"] = data_frame
-        self._labels["data_note"] = ttk.Label(data_frame, foreground="#555555")
-        self._labels["data_note"].pack(anchor="w", pady=(0, 6))
-        grid = ttk.Frame(data_frame)
-        grid.pack(fill="x")
-        self._group_frames["metadata"] = ttk.LabelFrame(grid, padding=7)
-        self._group_frames["metadata"].grid(row=0, column=0, sticky="nsew")
-        self._group_frames["profile_rules"] = ttk.LabelFrame(grid, padding=7)
-        self._group_frames["profile_rules"].grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        grid.columnconfigure(0, weight=1)
-        grid.columnconfigure(1, weight=1)
-
-        checkbox_definitions = {
-            "metadata": [
-                ("mod_name", "mod_name"), ("archive", "archive"),
-                ("identifiers", "identifiers"), ("version", "version"),
-                ("categories", "categories"), ("mod_type", "mod_type"),
-                ("source", "source"), ("fomod", "fomod"),
-            ],
-            "profile_rules": [
-                ("dependencies", "dependencies"), ("profile_membership", "profile_membership"),
-                ("mod_status", "mod_status"), ("mod_rules", "mod_rules"),
-                ("requires_separators", "requires_separators"),
-                ("plugin_order", "plugin_order"), ("loot_userlist", "loot_userlist"),
-                ("save_games", "save_games"), ("game_settings", "game_settings"),
-            ],
-        }
-        for group_key, definitions in checkbox_definitions.items():
-            parent = self._group_frames[group_key]
-            for row, (label_key, state_key) in enumerate(definitions):
-                cb = ttk.Checkbutton(parent, variable=self.selection_vars[state_key])
-                cb.grid(
-                    row=row, column=0, sticky="w", pady=2,
-                    padx=(20, 0) if state_key == "clean_all_separators" else 0,
-                )
-                self._checkboxes[state_key] = cb
-                if state_key == "fomod":
-                    archive_check = ttk.Checkbutton(
-                        parent, variable=self.selection_vars["fomod_archive_check"],
-                    )
-                    archive_check.grid(row=row + 1, column=0, sticky="w", padx=(22, 0), pady=(0, 2))
-                    self._checkboxes["fomod_archive_check"] = archive_check
-
-        self.selection_vars["fomod"].trace_add("write", self._update_profile_data_fomod_option)
-        self.selection_vars["requires_separators"].trace_add(
-            "write", self._sync_profile_separator_cleaner_option,
-        )
-        self._update_profile_data_fomod_option()
-        self._sync_profile_separator_cleaner_option()
-
-        self._labels["fomod_note"] = ttk.Label(data_frame, foreground="#356b35", wraplength=1050)
-        self._labels["fomod_note"].pack(anchor="w", pady=(7, 0))
-
-        output = ttk.LabelFrame(workspace, padding=8)
-        output.pack(fill="x", pady=(0, 8))
-        self._group_frames["output"] = output
-        self._labels["output_label"] = ttk.Label(output)
-        self._labels["output_label"].grid(row=0, column=0, sticky="w")
-        ttk.Entry(output, textvariable=self.output_var).grid(row=0, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["browse_output"] = ttk.Button(output, command=self._browse_output)
-        self._labels["browse_output"].grid(row=0, column=2, sticky="ew")
-        self._labels["json_export"] = ttk.Checkbutton(output, variable=self.json_export_var)
-        self._labels["json_export"].grid(row=1, column=1, sticky="w", padx=7, pady=3)
-        self._labels["loot_label"] = ttk.Label(output)
-        self._labels["loot_label"].grid(row=2, column=0, sticky="w")
-        ttk.Entry(output, textvariable=self.loot_var).grid(row=2, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["browse_loot"] = ttk.Button(output, command=self._browse_loot)
-        self._labels["browse_loot"].grid(row=2, column=2, sticky="ew")
-        self._labels["log_label"] = ttk.Label(output)
-        self._labels["log_label"].grid(row=3, column=0, sticky="w")
-        ttk.Entry(output, textvariable=self.log_dir_var).grid(row=3, column=1, sticky="ew", padx=7, pady=3)
-        self._labels["browse_logs"] = ttk.Button(output, command=self._browse_logs)
-        self._labels["browse_logs"].grid(row=3, column=2, sticky="ew")
-        output.columnconfigure(1, weight=1)
-
-        run_row = ttk.Frame(workspace)
-        run_row.pack(fill="x", pady=(2, 8))
-        self.export_button = ttk.Button(run_row, command=self._start_export, state="disabled")
-        self.export_button.pack(side="left")
-        self.data_progress = ProgressDisplay(run_row, textvariable=self.status_var)
-        self.data_progress.pack(side="left", padx=(10, 4), fill="x", expand=True)
-        self.data_progress.set_idle()
-
-        log_frame = ttk.LabelFrame(workspace, padding=8)
-        log_frame.pack(fill="both", expand=True)
-        self._group_frames["logs"] = log_frame
-        log_tools = ttk.Frame(log_frame)
-        log_tools.pack(fill="x")
-        self._labels["clear_log"] = ttk.Button(log_tools, command=self._clear_log)
-        self._labels["clear_log"].pack(side="right")
-        self._labels["open_logs"] = ttk.Button(log_tools, command=self._open_logs)
-        self._labels["open_logs"].pack(side="right", padx=6)
-        self.log_text = tk.Text(log_frame, height=28, wrap="word", state="disabled", font=("Consolas", 9))
-        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=scrollbar.set)
-        self.log_text.pack(side="left", fill="both", expand=True, pady=(5, 0))
-        scrollbar.pack(side="right", fill="y", pady=(5, 0))
-        self.log_text.tag_configure("ERROR", foreground="#b00020")
-        self.log_text.tag_configure("WARNING", foreground="#9a6500")
-
+        self._build_information_tab()
+        self.main_notebook.select(self.info_page)
         self._build_backup_tab()
         self._build_cleanup_tab()
         from .skyrim_version_gui import SkyrimVersionManagerPanel
         self.skyrim_version_panel = SkyrimVersionManagerPanel(self, self.skyrim_page)
         self.skyrim_version_panel.pack(fill="both", expand=True)
 
-        # Instantiate the transfer workflow directly; users do not need to
-        # open a second panel or pass through an overview screen.
         from .transfer_gui import ProfileTransferDialog
         self.transfer_panel = ProfileTransferDialog(self, initial_direction="vortex_to_mo2")
         self.transfer_panel.pack(fill="both", expand=True)
@@ -688,37 +453,206 @@ class VortexTransferApp(tk.Tk):
         self.collection_panel.pack(fill="both", expand=True)
         self._bind_vortex_path_synchronization()
 
-    def _update_profile_data_fomod_option(self, *_args: Any) -> None:
-        checkbox = self._checkboxes.get("fomod_archive_check")
-        if checkbox is None:
-            return
-        checkbox.configure(state="normal" if self.selection_vars["fomod"].get() else "disabled")
+    def _build_information_tab(self) -> None:
+        """Build the compact first-run overview with nested, searchable game coverage."""
+        shell = ttk.Frame(self.info_page)
+        shell.pack(fill="both", expand=True)
+        canvas = tk.Canvas(shell, highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+        content = ttk.Frame(canvas, padding=(8, 4, 8, 12))
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        window_id = canvas.create_window((0, 0), window=content, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        self.info_canvas_window_id = window_id
+        canvas.bind("<Configure>", self._on_info_canvas_resize)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.info_canvas = canvas
+        self.info_content = content
 
-    def _sync_profile_separator_cleaner_option(self, *_args: Any) -> None:
-        checkbox = self._checkboxes.get("clean_all_separators")
-        if checkbox is None:
-            return
-        requirement_separators = bool(self.selection_vars["requires_separators"].get())
-        if requirement_separators:
-            self.selection_vars["clean_all_separators"].set(False)
-        checkbox.configure(state="disabled" if requirement_separators else "normal")
+        self._info_labels: dict[str, ttk.Label] = {}
+        title = ttk.Label(content, text=self._t("info_title"), font=("Segoe UI", 18, "bold"))
+        title.pack(anchor="w", pady=(2, 5))
+        intro = ttk.Label(content, text=self._t("info_intro"), justify="left", wraplength=1250)
+        intro.pack(anchor="w", fill="x", pady=(0, 12))
+        self._info_labels["title"] = title
+        self._info_labels["intro"] = intro
 
-    def _sync_import_separator_cleaner_option(self, *_args: Any) -> None:
-        checkbox = self._import_selection_checks.get("clean_all_separators")
-        if checkbox is None:
+        def section(key: str, heading_key: str, body_key: str) -> ttk.LabelFrame:
+            frame = ttk.LabelFrame(content, text=self._t(heading_key), padding=9)
+            frame.pack(fill="x", expand=True, pady=(0, 9))
+            label = ttk.Label(frame, text=self._t(body_key), justify="left", wraplength=1220)
+            label.pack(anchor="w", fill="x")
+            self._info_labels[key] = label
+            return frame
+
+        features_frame = section("features", "info_features_title", "info_features_body")
+        feature_links_row = ttk.Frame(features_frame)
+        feature_links_row.pack(anchor="w", fill="x", pady=(6, 0))
+        self._info_link_labels: dict[str, ttk.Label] = {}
+        for index, (text_key, url) in enumerate(INFO_FEATURE_LINKS):
+            link = self._add_info_hyperlink(feature_links_row, text_key, url)
+            if index:
+                link.pack_configure(padx=(12, 0))
+            self._info_link_labels[text_key] = link
+
+        section("pages", "info_pages_title", "info_pages_body")
+
+        games_frame = ttk.LabelFrame(content, text=self._t("info_games_title"), padding=9)
+        games_frame.pack(fill="x", expand=True, pady=(0, 9))
+        self._info_labels["games_title"] = games_frame
+        self._info_labels["storefront"] = ttk.Label(
+            games_frame, text=self._t("info_storefront_note"), justify="left", wraplength=1220
+        )
+        self._info_labels["storefront"].pack(anchor="w", fill="x", pady=(0, 7))
+
+        # Put the filter directly above the independently scrollable list.
+        filter_row = ttk.Frame(games_frame)
+        filter_row.pack(fill="x", pady=(0, 4))
+        self._info_labels["game_filter"] = ttk.Label(filter_row, text=self._t("info_game_filter_label"))
+        self._info_labels["game_filter"].pack(side="left", padx=(0, 7))
+        self.info_game_filter_var = tk.StringVar(value="")
+        filter_entry = ttk.Entry(filter_row, textvariable=self.info_game_filter_var)
+        filter_entry.pack(side="left", fill="x", expand=True)
+        self.info_game_filter_entry = filter_entry
+        filter_entry.bind("<KeyRelease>", self._filter_info_game_rows)
+        self._info_labels["game_count"] = ttk.Label(filter_row, text="")
+        self._info_labels["game_count"].pack(side="right", padx=(10, 0))
+
+        list_frame = ttk.Frame(games_frame)
+        list_frame.pack(fill="x", expand=True)
+        # One compact row per game, in the order requested: game, DLC, stores, manager note.
+        columns = ("game", "dlc", "store", "manager")
+        self.info_games_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=11, selectmode="browse")
+        self.info_games_heading_keys = {
+            "game": "info_game_col_edition", "dlc": "info_game_col_dlc",
+            "store": "info_game_col_storefront", "manager": "info_game_col_manager",
+        }
+        widths = {"game": 340, "dlc": 360, "store": 250, "manager": 430}
+        for column, key in self.info_games_heading_keys.items():
+            self.info_games_tree.heading(column, text=self._t(key))
+            self.info_games_tree.column(column, width=widths[column], minwidth=120, stretch=True)
+        y_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.info_games_tree.yview)
+        x_scroll = ttk.Scrollbar(list_frame, orient="horizontal", command=self.info_games_tree.xview)
+        self.info_games_scrollbars = (y_scroll, x_scroll)
+        self.info_games_tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.info_games_tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        list_frame.grid_rowconfigure(0, weight=1)
+        list_frame.grid_columnconfigure(0, weight=1)
+        self._info_game_rows = INFO_GAME_COVERAGE
+        self._populate_info_game_rows()
+        self.info_game_filter_var.trace_add("write", lambda *_args: self._filter_info_game_rows())
+
+        recommended_frame = ttk.LabelFrame(
+            games_frame, text=self._t("info_recommended_title"), padding=8
+        )
+        recommended_frame.pack(fill="x", expand=True, pady=(8, 0))
+        self._info_labels["recommended_title"] = recommended_frame
+        recommended_links_row = ttk.Frame(recommended_frame)
+        recommended_links_row.pack(anchor="w", fill="x")
+        for index, (text_key, url) in enumerate(INFO_RECOMMENDED_LINKS):
+            link = self._add_info_hyperlink(recommended_links_row, text_key, url)
+            if index:
+                link.pack_configure(padx=(12, 0))
+            self._info_link_labels[text_key] = link
+
+        self._info_labels["dlc"] = ttk.Label(
+            games_frame, text=self._t("info_dlc_note"), justify="left", wraplength=1220
+        )
+        self._info_labels["dlc"].pack(anchor="w", fill="x", pady=(7, 0))
+        self._info_labels["scope"] = ttk.Label(
+            content, text=self._t("info_support_note"), justify="left", wraplength=1250
+        )
+        self._info_labels["scope"].pack(anchor="w", fill="x", pady=(0, 4))
+
+        # Scroll the whole Overview except when the pointer is over the nested table.
+        self.bind_all("<MouseWheel>", self._on_info_mousewheel, add="+")
+        self.bind_all("<Button-4>", self._on_info_mousewheel, add="+")
+        self.bind_all("<Button-5>", self._on_info_mousewheel, add="+")
+
+    def _add_info_hyperlink(self, parent: tk.Misc, text_key: str, url: str) -> ttk.Label:
+        """Create a clearly styled, keyboard/mouse accessible external hyperlink."""
+        label = ttk.Label(
+            parent, text=self._t(text_key), foreground="#2468a0", cursor="hand2",
+            font=("Segoe UI", 9, "underline"), takefocus=True,
+        )
+        label.pack(side="left")
+        label.bind("<Button-1>", lambda _event, target=url: webbrowser.open_new_tab(target))
+        label.bind("<Return>", lambda _event, target=url: webbrowser.open_new_tab(target))
+        label.bind("<Enter>", lambda _event: label.configure(cursor="hand2"))
+        return label
+
+    def _on_info_canvas_resize(self, event: Any) -> None:
+        """Keep Overview text inside the viewport while preserving vertical scrolling."""
+        try:
+            self.info_canvas.itemconfigure(self.info_canvas_window_id, width=max(1, int(event.width)))
+            wrap = max(280, int(event.width) - 42)
+            for key in ("intro", "features", "pages", "storefront", "dlc", "scope"):
+                label = self._info_labels.get(key)
+                if label is not None:
+                    label.configure(wraplength=wrap)
+        except (AttributeError, tk.TclError, TypeError, ValueError):
             return
-        requirement_separators = bool(self.import_selection_vars["requires_separators"].get())
-        target_is_mo2 = self.import_target_manager_var.get() == "MO2"
-        enabled = target_is_mo2 and not requirement_separators
-        if not enabled:
-            self.import_selection_vars["clean_all_separators"].set(False)
-        checkbox.configure(state="normal" if enabled else "disabled")
+
+    def _populate_info_game_rows(self) -> None:
+        if getattr(self, "info_games_tree", None) is not None:
+            self._filter_info_game_rows()
+
+    def _filter_info_game_rows(self, _event: Any = None) -> None:
+        tree = getattr(self, "info_games_tree", None)
+        if tree is None:
+            return
+        query = str(self.info_game_filter_var.get() or "").strip().casefold()
+        for item in tree.get_children(""):
+            tree.delete(item)
+        visible = 0
+        for index, (game, dlc_key, stores, manager_key) in enumerate(self._info_game_rows):
+            dlc = self._t(dlc_key)
+            manager = self._t(manager_key)
+            values = (game, dlc, stores, manager)
+            if query and query not in " ".join(values).casefold():
+                continue
+            tree.insert("", "end", iid=f"info-game-{index:03d}", values=values)
+            visible += 1
+        count = self._info_labels.get("game_count")
+        if count is not None:
+            count.configure(text=self._t("info_game_results", visible=visible, total=len(self._info_game_rows)))
+
+    def _on_info_mousewheel(self, event: Any) -> str | None:
+        """Route wheel input to the game list or the complete Overview page."""
+        try:
+            if self.main_notebook.select() != str(self.info_page):
+                return None
+            node = self.winfo_containing(event.x_root, event.y_root)
+            inner_list_widgets = (self.info_games_tree, *getattr(self, "info_games_scrollbars", ()))
+            inside_tree = False
+            while node is not None:
+                if any(node == widget for widget in inner_list_widgets):
+                    inside_tree = True
+                    break
+                parent_name = node.winfo_parent() if hasattr(node, "winfo_parent") else ""
+                if not parent_name:
+                    break
+                node = node._nametowidget(parent_name)
+            if getattr(event, "num", None) == 4:
+                units = -3
+            elif getattr(event, "num", None) == 5:
+                units = 3
+            else:
+                delta = int(getattr(event, "delta", 0) or 0)
+                units = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            target = self.info_games_tree if inside_tree else self.info_canvas
+            target.yview_scroll(units, "units")
+            return "break"
+        except (AttributeError, tk.TclError, KeyError):
+            return None
 
     def _remember_vortex_user_data(self, raw_path: str | Path, *, origin: str = "") -> Path | None:
         """Normalize a Vortex root without coupling Profile Transfer endpoints.
 
-        The application-wide Vortex root remains a shared default for the other
-        tabs. Profile Transfer is different: its source and destination may be
+        The application-wide Vortex root remains a shared default for active workflows. Profile Transfer is different: its source and destination may be
         two independent Vortex installations, so transfer_source may update
         only the source endpoint and transfer_target may update only the target.
         """
@@ -741,26 +675,9 @@ class VortexTransferApp(tk.Tk):
         self._syncing_vortex_paths = True
         try:
             self.backup_manager_paths["Vortex"] = value
-            self.import_target_paths["Vortex"] = value
+            self.collection_manager_paths["Vortex"] = value
             if self.backup_manager_var.get() == "Vortex":
                 self.backup_root_var.set(value)
-            if self.import_target_manager_var.get() == "Vortex":
-                self.import_target_path_var.set(value)
-
-            # The Profile Data scanner's loaded snapshot belongs to exactly one
-            # user-data root. Invalidate it when the shared root changes.
-            if changed:
-                self.state_data = None
-                self.snapshot = None
-                self.summary = None
-                self.game_map.clear()
-                self.profile_map.clear()
-                try:
-                    self.export_button.configure(state="disabled")
-                    self.game_combo.configure(values=[])
-                    self.profile_combo.configure(values=[])
-                except (AttributeError, tk.TclError):
-                    pass
             self.user_data_var.set(value)
 
             transfer = getattr(self, "transfer_panel", None)
@@ -815,9 +732,8 @@ class VortexTransferApp(tk.Tk):
                     if target_changed:
                         transfer._target_folder_resolution = None
 
-                # Changes originating in the generic Profile Data, backup,
-                # or import tabs update the shared default above, but do not
-                # overwrite either independently selected transfer endpoint.
+                # Backup and Collection changes update the shared default but
+                # never overwrite independently selected transfer endpoints.
 
             collection = getattr(self, "collection_panel", None)
             if collection is not None:
@@ -861,8 +777,6 @@ class VortexTransferApp(tk.Tk):
                 ),
             )
 
-        bind(self.user_data_var, lambda: True, "profile_data")
-        bind(self.import_target_path_var, lambda: self.import_target_manager_var.get() == "Vortex", "profile_data_import")
         bind(self.backup_root_var, lambda: self.backup_manager_var.get() == "Vortex", "backup")
         transfer = self.transfer_panel
         bind(transfer.source_path_var, lambda: transfer._direction()[0] == "Vortex", "transfer_source")
@@ -912,7 +826,7 @@ class VortexTransferApp(tk.Tk):
         backup_selection = ttk.LabelFrame(create_group, text=self._t("backup_selection_group"), padding=6)
         backup_selection.grid(row=3, column=0, columnspan=3, sticky="ew", padx=2, pady=(6, 2))
         self._backup_widgets["selection_group"] = backup_selection
-        for index, key in enumerate(("profile_membership", "save_games", "game_settings", "plugin_order", "loot_userlist", "mod_files", "downloads")):
+        for index, key in enumerate(("profile_membership", "save_games", "game_settings", "plugin_order", "mod_files", "downloads")):
             check = ttk.Checkbutton(
                 backup_selection,
                 text=(self._t("backup_include_mod_files") if key == "mod_files" else
@@ -1007,6 +921,7 @@ class VortexTransferApp(tk.Tk):
         status.pack(fill="x", anchor="w", pady=(4, 0))
         self._backup_widgets["status"] = status
         backup_logs = ttk.LabelFrame(self.backup_content, text=self._t("logs_group"), padding=8)
+        self.backup_logs_frame = backup_logs
         backup_logs.pack(fill="both", expand=True, pady=(8, 0))
         self.backup_log_text = tk.Text(backup_logs, height=28, wrap="word", state="disabled", font=("Consolas", 9))
         backup_log_scroll = ttk.Scrollbar(backup_logs, orient="vertical", command=self.backup_log_text.yview)
@@ -1038,7 +953,8 @@ class VortexTransferApp(tk.Tk):
         self.cleanup_root_var = tk.StringVar(value=default_mo2)
         self.cleanup_game_var = tk.StringVar(value="")
         self.cleanup_game_folder_var = tk.StringVar(value="")
-        self.cleanup_status_var = tk.StringVar(value=self._t("cleanup_idle"))
+        self._cleanup_default_status_text = self._t("cleanup_idle")
+        self.cleanup_status_var = tk.StringVar(value=self._cleanup_default_status_text)
         self.cleanup_progress_var = tk.StringVar(value="")
         self.cleanup_gamefolder_var = tk.BooleanVar(value=False)
         self.cleanup_mode_vars: dict[str, tk.BooleanVar] = {
@@ -1244,6 +1160,7 @@ class VortexTransferApp(tk.Tk):
         self._cleanup_widgets["keep_tree"] = self.cleanup_keep_tree
         self._cleanup_widgets["delete_tree"] = self.cleanup_delete_tree
         cleanup_logs = ttk.LabelFrame(self.cleanup_content, text=self._t("logs_group"), padding=8)
+        self.cleanup_logs_frame = cleanup_logs
         cleanup_logs.pack(fill="both", expand=True, pady=(8, 0))
         self.cleanup_log_text = tk.Text(cleanup_logs, height=28, wrap="word", state="disabled", font=("Consolas", 9))
         cleanup_log_scroll = ttk.Scrollbar(cleanup_logs, orient="vertical", command=self.cleanup_log_text.yview)
@@ -1258,6 +1175,17 @@ class VortexTransferApp(tk.Tk):
 
     def _apply_cleanup_language(self) -> None:
         widgets = getattr(self, "_cleanup_widgets", {})
+        if hasattr(self, "cleanup_status_var"):
+            self._cleanup_default_status_text = refresh_status_if_default(
+                self.cleanup_status_var, getattr(self, "_cleanup_default_status_text", ""),
+                self._t("cleanup_idle"),
+            )
+        cleanup_logs_frame = getattr(self, "cleanup_logs_frame", None)
+        if cleanup_logs_frame is not None:
+            try:
+                cleanup_logs_frame.configure(text=self._t("logs_group"))
+            except tk.TclError:
+                pass
         mapping = {
             "intro": "cleanup_intro", "source_group": "cleanup_source_group",
             "options_group": "cleanup_options_group", "warning": "cleanup_warning",
@@ -1886,36 +1814,66 @@ class VortexTransferApp(tk.Tk):
                 self.messages.put(("cleanup_worker_done",))
         threading.Thread(target=worker, daemon=True).start()
 
+    def _cleanup_step_plan(self, first: str) -> tuple[str, ...]:
+        """Return the operations of a clean-up preview or of its execution."""
+        if first == "scanning":
+            return "scanning", "rendering"
+        plan = getattr(self, "cleanup_plan", None)
+        plan = plan if isinstance(plan, dict) else {}
+        if plan.get("vortex_game_category"):
+            work = ("vortex_deployment_purge", "deleting_game_category")
+        elif plan.get("mo2_game_category"):
+            work = ("deleting_game_category",)
+        else:
+            work = ("recycling",)
+        return "revalidating", "validating", *work, "metadata"
+
     def _set_cleanup_progress(self, phase: str, completed: int = 0, total: int = 0, **details: Any) -> None:
         """Update the Delete & Clean progress indicator on the Tk thread."""
         bar = getattr(self, "cleanup_progress", None)
         label = getattr(self, "cleanup_progress_var", None)
         if bar is None or label is None:
             return
+        if phase in {"scanning", "revalidating"}:
+            self._cleanup_steps = StepNumbers(self._cleanup_step_plan(phase))
+        steps = getattr(self, "_cleanup_steps", None)
+        step = {
+            "recycling_started": "recycling", "recycling_paths": "recycling",
+            "deleting_game_category_started": "deleting_game_category",
+            "vortex_deployment_purge_started": "vortex_deployment_purge",
+        }.get(phase, phase)
+
+        def show(text: str) -> None:
+            """Put the number of the running operation in front of the text."""
+            if steps is not None:
+                number, total_steps = steps.position(step)
+                text = f"{number}/{total_steps} {text}"
+            label.set(text)
+
         try:
             if phase in {"scanning", "revalidating", "validating", "recycling_started", "deleting_game_category_started", "vortex_deployment_purge_started", "metadata"}:
                 bar.stop()
                 bar.configure(mode="indeterminate", maximum=100)
                 bar.start(12)
                 if phase == "recycling_started":
-                    label.set(self._t("cleanup_progress_recycling"))
+                    show(self._t("cleanup_progress_recycling"))
                 elif phase == "deleting_game_category_started":
-                    label.set(self._t("cleanup_progress_permanent_deletion"))
+                    show(self._t("cleanup_progress_permanent_deletion"))
                 elif phase == "vortex_deployment_purge_started":
-                    label.set(self._t("cleanup_progress_permanent_deletion"))
+                    show(self._t("cleanup_progress_permanent_deletion"))
                 else:
-                    label.set(self._t(f"cleanup_progress_{phase}"))
+                    show(self._t(f"cleanup_progress_{phase}"))
             elif phase == "rendering":
                 bar.stop()
                 safe_total = max(1, int(total))
                 bar.configure(mode="determinate", maximum=safe_total)
                 bar["value"] = min(safe_total, max(0, int(completed)))
-                label.set(self._t("cleanup_progress_rendering", current=max(0, int(completed)), total=max(0, int(total))))
+                show(self._t("cleanup_progress_rendering", current=max(0, int(completed)), total=max(0, int(total))))
             elif phase == "preview_ready":
                 bar.stop()
                 bar.configure(mode="determinate", maximum=100)
                 bar["value"] = 100
-                label.set(self._t("cleanup_progress_preview_ready", keep=int(details.get("keep", 0)),
+                show(self._t("cleanup_progress_preview_ready", keep=int(details.get("keep", 0)),
                                 delete=int(details.get("delete", 0))))
             elif phase == "recycling":
                 bar.stop()
@@ -1923,38 +1881,38 @@ class VortexTransferApp(tk.Tk):
                     percent = max(0, min(100, round(100 * int(completed) / int(total))))
                     bar.configure(mode="determinate", maximum=100)
                     bar["value"] = percent
-                    label.set(self._t("cleanup_progress_delete_percent", percent=percent))
+                    show(self._t("cleanup_progress_delete_percent", percent=percent))
                 else:
                     bar.configure(mode="indeterminate", maximum=100)
                     bar.start(12)
-                    label.set(self._t("cleanup_progress_recycling"))
+                    show(self._t("cleanup_progress_recycling"))
             elif phase in {"deleting_game_category", "vortex_deployment_purge"}:
                 bar.stop()
                 if int(total) > 0:
                     percent = max(0, min(100, round(100 * int(completed) / int(total))))
                     bar.configure(mode="determinate", maximum=100)
                     bar["value"] = percent
-                    label.set(self._t("cleanup_progress_permanent_delete_percent", percent=percent))
+                    show(self._t("cleanup_progress_permanent_delete_percent", percent=percent))
                 else:
                     bar.configure(mode="indeterminate", maximum=100)
                     bar.start(12)
-                    label.set(self._t("cleanup_progress_permanent_deletion"))
+                    show(self._t("cleanup_progress_permanent_deletion"))
             elif phase == "recycling_paths":
                 bar.stop()
                 safe_total = max(1, int(total))
                 bar.configure(mode="determinate", maximum=safe_total)
                 bar["value"] = min(safe_total, max(0, int(completed)))
-                label.set(self._t("cleanup_progress_delete_paths", current=max(0, int(completed)),
+                show(self._t("cleanup_progress_delete_paths", current=max(0, int(completed)),
                                 total=max(0, int(total))))
             elif phase == "complete":
                 bar.stop()
                 bar.configure(mode="determinate", maximum=100)
                 bar["value"] = 100
-                label.set(self._t("cleanup_progress_complete"))
+                show(self._t("cleanup_progress_complete"))
             elif phase == "failed":
                 bar.stop()
                 bar.configure(mode="determinate", maximum=100)
-                label.set(self._t("cleanup_progress_failed"))
+                show(self._t("cleanup_progress_failed"))
             else:  # idle
                 bar.stop()
                 bar.configure(mode="determinate", maximum=100)
@@ -2185,15 +2143,6 @@ class VortexTransferApp(tk.Tk):
         except (tk.TclError, AttributeError):
             return
 
-    def _resize_data_canvas(self, event: Any) -> None:
-        try:
-            requested_height = self.data_workspace.winfo_reqheight()
-            self.data_canvas.itemconfigure(
-                self._data_canvas_window, width=event.width,
-                height=max(event.height, requested_height),
-            )
-        except (tk.TclError, AttributeError):
-            return
 
     def _resize_backup_canvas(self, event: Any) -> None:
         try:
@@ -2214,6 +2163,17 @@ class VortexTransferApp(tk.Tk):
 
     def _apply_backup_language(self) -> None:
         widgets = getattr(self, "_backup_widgets", {})
+        if hasattr(self, "backup_status_var"):
+            self._backup_default_status_text = refresh_status_if_default(
+                self.backup_status_var, getattr(self, "_backup_default_status_text", ""),
+                self._t("status_ready"),
+            )
+        backup_logs_frame = getattr(self, "backup_logs_frame", None)
+        if backup_logs_frame is not None:
+            try:
+                backup_logs_frame.configure(text=self._t("logs_group"))
+            except tk.TclError:
+                pass
         for key, translation in {
             "intro": "backup_intro", "create_group": "backup_create_group",
             "selection_group": "backup_selection_group", "core_note": "backup_core_note",
@@ -2374,22 +2334,18 @@ class VortexTransferApp(tk.Tk):
                if not item.get("payload_included", True) else "")
             for item in manifest.get("roots", [])
         )
-        # Legacy archives do not carry an explicit profile-data selection.
-        mode_key = "backup_mode_full" if manifest.get("backup_mode", "full") == "full" else "backup_mode_manager_state"
-        backup_selection = manifest.get("backup_selection")
-        if isinstance(backup_selection, dict):
-            labels = []
-            for key in ("profile_membership", "save_games", "game_settings", "plugin_order", "loot_userlist", "mod_files", "downloads"):
-                if backup_selection.get(key):
-                    labels.append(
-                        self._t("backup_include_mod_files") if key == "mod_files" else
-                        self._t("backup_include_downloads") if key == "downloads" else self._t(f"check_{key}")
-                    )
-            selection_text = self._t("backup_preview_selection").format(
-                data=", ".join(labels) if labels else self._t("backup_selection_none"),
-            )
-        else:
-            selection_text = self._t("backup_preview_legacy_selection")
+        mode_key = "backup_mode_full" if manifest["backup_mode"] == "full" else "backup_mode_manager_state"
+        backup_selection = manifest["backup_selection"]
+        labels = []
+        for key in ("profile_membership", "save_games", "game_settings", "plugin_order", "mod_files", "downloads"):
+            if backup_selection.get(key):
+                labels.append(
+                    self._t("backup_include_mod_files") if key == "mod_files" else
+                    self._t("backup_include_downloads") if key == "downloads" else self._t(f"check_{key}")
+                )
+        selection_text = self._t("backup_preview_selection").format(
+            data=", ".join(labels) if labels else self._t("backup_selection_none"),
+        )
         sidecar = manifest.get("additional_payloads") if isinstance(manifest.get("additional_payloads"), dict) else None
         sidecar_text = ""
         if sidecar:
@@ -2669,7 +2625,6 @@ class VortexTransferApp(tk.Tk):
                 deferred_scan_logs=self._take_deferred_scan_logs(),
             )
             context.logger.addHandler(QueueLogHandler(self.messages))
-            self.messages.put(("logdir", str(context.run_dir)))
             from .vortex_direct import close_running_mod_managers, ensure_mod_managers_closed
             if approved_managers:
                 remaining = close_running_mod_managers(
@@ -2714,11 +2669,8 @@ class VortexTransferApp(tk.Tk):
                     # Keep the .mvtbackup usable if the optional native mirror
                     # cannot be persisted, but report that clearly as a warning.
                     try:
-                        from .backup_manager import default_backup_directory
-                        from .vortex_direct import (
-                            create_bridge_vortex_cli_merge_preflight,
-                            persist_vortex_state_backups,
-                        )
+                        from .vortex_cli import create_bridge_vortex_cli_merge_preflight
+                        from .vortex_direct import persist_vortex_state_backups
                         preflight = create_bridge_vortex_cli_merge_preflight(
                             root, output_dir, context.logger,
                             vortex_executable=vortex_executable,
@@ -2753,11 +2705,8 @@ class VortexTransferApp(tk.Tk):
                     # target has no prior manager state that needs a JSON copy.
                     state_database = root / "state.v2"
                     if state_database.is_file() or state_database.is_dir():
-                        from .backup_manager import default_backup_directory
-                        from .vortex_direct import (
-                            create_bridge_vortex_cli_merge_preflight,
-                            persist_vortex_state_backups,
-                        )
+                        from .vortex_cli import create_bridge_vortex_cli_merge_preflight
+                        from .vortex_direct import persist_vortex_state_backups
                         preflight = create_bridge_vortex_cli_merge_preflight(
                             root, default_backup_directory(), context.logger,
                             vortex_executable=vortex_executable,
@@ -2799,11 +2748,25 @@ class VortexTransferApp(tk.Tk):
     def _apply_language(self) -> None:
         self.title(f"{app_display_name()} v{APP_VERSION}")
         self._labels["language"].configure(text=self._t("language"))
+        self.main_notebook.tab(self.info_page, text=self._t("tab_information"))
         self.main_notebook.tab(self.transfer_page, text=self._t("tab_profile_transfer"))
         self.main_notebook.tab(self.collection_page, text=self._t("tab_collection_transfer"))
         self.main_notebook.tab(self.backup_page, text=self._t("tab_backup_restore"))
         self.main_notebook.tab(self.skyrim_page, text=self._t("tab_skyrim_versions"))
         self.main_notebook.tab(self.cleanup_page, text=self._t("tab_cleanup"))
+        if hasattr(self, "_info_labels"):
+            for key, translation_key in (("title", "info_title"), ("intro", "info_intro"),
+                                         ("features", "info_features_body"), ("pages", "info_pages_body"),
+                                         ("storefront", "info_storefront_note"), ("dlc", "info_dlc_note"),
+                                         ("scope", "info_support_note"), ("game_filter", "info_game_filter_label")):
+                self._info_labels[key].configure(text=self._t(translation_key))
+            self._info_labels["games_title"].configure(text=self._t("info_games_title"))
+            self._info_labels["recommended_title"].configure(text=self._t("info_recommended_title"))
+            for column, translation_key in self.info_games_heading_keys.items():
+                self.info_games_tree.heading(column, text=self._t(translation_key))
+            for text_key, label in self._info_link_labels.items():
+                label.configure(text=self._t(text_key))
+            self._filter_info_game_rows()
         self._apply_backup_language()
         self._apply_cleanup_language()
         skyrim_panel = getattr(self, "skyrim_version_panel", None)
@@ -2815,327 +2778,25 @@ class VortexTransferApp(tk.Tk):
         collection_panel = getattr(self, "collection_panel", None)
         if collection_panel is not None and collection_panel.winfo_exists():
             collection_panel.apply_language()
-        self._labels["title"].configure(text=app_display_name())
-        self._labels["subtitle"].configure(text=self._t("subtitle"))
-        self._group_frames["bundle_import"].configure(text=self._t("import_group"))
-        self._labels["import_note"].configure(text=self._t("import_note"))
-        self._labels["import_bundle_label"].configure(text=self._t("import_bundle_label"))
-        self._labels["import_browse_bundle"].configure(text=self._t("browse"))
-        self._labels["import_target_manager"].configure(text=self._t("import_target_manager"))
-        self._labels["import_target_path"].configure(text=self._t("import_target_path"))
-        self._labels["import_browse_target"].configure(text=self._t("browse"))
-        self._labels["import_target_profile"].configure(text=self._t("import_target_profile"))
-        self._labels["import_downloads"].configure(text=self._t("import_downloads"))
-        self._labels["import_browse_downloads"].configure(text=self._t("browse"))
-        for group_key, group in self._import_selection_groups.items():
-            group.configure(text=self._t("metadata_group" if group_key == "metadata" else "profile_rules_group"))
-        for key, check in self._import_selection_checks.items():
-            check.configure(text=self._t(f"check_{key}"))
-        self._labels["import_button"].configure(text=self._t("import_run"))
-        self._labels["source_desc"].configure(text=self._t("source_desc"))
-        self._labels["browse_source"].configure(text=self._t("browse"))
-        self._labels["source_example"].configure(text=self._t("source_example"))
-        self._labels["scan"].configure(text=self._t("scan"))
-        self._group_frames["source"].configure(text=self._t("source_group"))
-        self._group_frames["selection"].configure(text=self._t("selection_group"))
-        self._labels["game"].configure(text=self._t("game"))
-        self._labels["profile"].configure(text=self._t("profile"))
-        self._group_frames["data"].configure(text=self._t("data_group"))
-        self._labels["data_note"].configure(text=self._t("data_note"))
-        self._group_frames["metadata"].configure(text=self._t("metadata_group"))
-        self._group_frames["profile_rules"].configure(text=self._t("profile_rules_group"))
-        for key, widget in self._checkboxes.items():
-            widget.configure(text=self._t(f"check_{key}"))
-        self._labels["fomod_note"].configure(text=self._t("fomod_note"))
-        self._group_frames["output"].configure(text=self._t("output_group"))
-        self._labels["output_label"].configure(text=self._t("output_label"))
-        self._labels["browse_output"].configure(text=self._t("browse"))
-        self._labels["json_export"].configure(text=self._t("json_export"))
-        self._labels["loot_label"].configure(text=self._t("loot_label"))
-        self._labels["browse_loot"].configure(text=self._t("choose_file"))
-        self._labels["log_label"].configure(text=self._t("log_label"))
-        self._labels["browse_logs"].configure(text=self._t("choose_folder"))
-        self.export_button.configure(text=self._t("export"))
-        self._group_frames["logs"].configure(text=self._t("logs_group"))
-        self._labels["clear_log"].configure(text=self._t("clear_log"))
-        self._labels["open_logs"].configure(text=self._t("open_logs"))
-
-    def _on_data_mousewheel(self, event: Any) -> None:
-        # Scroll the data page only while that tab is active.
-        try:
-            if self.main_notebook.select() == str(self.data_page):
-                self.data_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        except (tk.TclError, AttributeError):
-            return
 
     def _on_language_changed(self, _event: Any = None) -> None:
         self.language_code = self.language_display_to_code.get(self.language_var.get(), "en")
         set_language(self.language_code)
         self._apply_language()
-        self.import_status_var.set(self._t("import_vortex_status" if self.import_target_manager_var.get() == "Vortex" else "import_mo2_status"))
 
-    def _browse_import_bundle(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title=self._t("import_choose_bundle"),
-            filetypes=[("Mod Manager Toolkit Bundle", "*.mvtb"), ("ZIP files", "*.zip"), ("All files", "*.*")],
-        )
-        if chosen:
-            self.import_bundle_var.set(chosen)
-            try:
-                inspect_bundle(Path(chosen))
-                self._append_log(f"Validated selected bundle: {chosen}")
-            except Exception as exc:
-                messagebox.showerror(self._t("import_error_title"), str(exc))
 
-    def _on_import_target_changed(self, _event: Any = None) -> None:
-        previous = getattr(self, "_last_import_target_manager", "MO2")
-        self.import_target_paths[previous] = self.import_target_path_var.get().strip().strip('"')
-        target = self.import_target_manager_var.get()
-        self._last_import_target_manager = target
-        self.import_target_path_var.set(self.import_target_paths.get(target, ""))
-        if target == "Vortex" and self.shared_vortex_user_data_path:
-            self.import_target_path_var.set(self.shared_vortex_user_data_path)
-        self.import_status_var.set(self._t("import_vortex_status" if target == "Vortex" else "import_mo2_status"))
-        self._sync_import_separator_cleaner_option()
 
-    def _browse_import_target(self) -> None:
-        target = self.import_target_manager_var.get()
-        current = self.import_target_path_var.get() or str(Path.home())
-        chosen = filedialog.askdirectory(
-            title=self._t("import_choose_target"), initialdir=current,
-        )
-        if chosen:
-            manager = self.import_target_manager_var.get()
-            try:
-                normalized = resolve_mo2_instance(chosen) if manager == "MO2" else Path(chosen).expanduser()
-                if manager == "MO2":
-                    remember_mo2_instance(normalized)
-            except (OSError, RuntimeError, ValueError) as exc:
-                messagebox.showerror(self._t("import_error_title"), str(exc))
-                return
-            self.import_target_path_var.set(str(normalized))
-            self.import_target_paths[manager] = str(normalized)
 
-    def _browse_import_downloads(self) -> None:
-        chosen = filedialog.askdirectory(
-            title=self._t("transfer_choose_downloads"),
-            initialdir=self.import_downloads_var.get() or str(Path.home()),
-        )
-        if chosen:
-            self.import_downloads_var.set(chosen)
 
-    def _start_bundle_import(self) -> None:
-        if self._operation_in_progress():
-            return
-        bundle = Path(self.import_bundle_var.get().strip().strip('"')).expanduser()
-        target = Path(self.import_target_path_var.get().strip().strip('"')).expanduser()
-        target_manager = self.import_target_manager_var.get()
-        target_profile = self.import_target_profile_var.get().strip()
-        if not bundle.is_file():
-            messagebox.showwarning(self._t("import_error_title"), self._t("import_bundle_missing"))
-            return
-        if not target.is_dir():
-            messagebox.showwarning(self._t("import_error_title"), self._t("import_target_missing"))
-            return
-        if not target_profile:
-            messagebox.showwarning(self._t("import_error_title"), self._t("transfer_target_name_missing"))
-            return
-        try:
-            inspect_bundle(bundle)
-            if target_manager == "MO2":
-                target = resolve_mo2_instance(target)
-                remember_mo2_instance(target)
-                self.import_target_path_var.set(str(target))
-                self.import_target_paths["MO2"] = str(target)
-        except Exception as exc:
-            messagebox.showerror(self._t("import_error_title"), str(exc))
-            return
 
-        confirmation = self._t("import_confirm_mo2") if target_manager == "MO2" else self._t("import_confirm_vortex")
-        if not messagebox.askyesno(self._t("import_confirm_title"), confirmation):
-            return
-        options = {
-            "bundle": bundle,
-            "target_manager": target_manager,
-            "target_path": target,
-            "target_profile": target_profile,
-            "downloads_dir": Path(self.import_downloads_var.get().strip().strip('"')).expanduser()
-                if self.import_downloads_var.get().strip() else None,
-            "matching_rows": [list(row) for row in getattr(self.transfer_panel, "matching_rows", [])],
-            "selection": {key: bool(variable.get()) for key, variable in self.import_selection_vars.items()},
-        }
-        self.worker_running = True
-        self._set_busy(True, self._t("import_running"))
-        self.import_status_var.set(self._t("import_running"))
-        threading.Thread(target=self._bundle_import_worker, args=(options,), daemon=True).start()
 
-    def _bundle_import_worker(self, options: dict[str, Any]) -> None:
-        context = None
-        status = "success"
-        try:
-            context = start_run(
-                Path(self.log_dir_var.get()).expanduser(),
-                operation="import-selected-profile-data",
-                deferred_scan_logs=self._take_deferred_scan_logs(),
-            )
-            context.logger.addHandler(QueueLogHandler(self.messages))
-            self.messages.put(("logdir", str(context.run_dir)))
-            bundle = options["bundle"]
-            target_manager = options["target_manager"]
-            target_path = options["target_path"]
-            target_profile = options["target_profile"]
-            context.logger.info("Import selected-data bundle: %s", bundle)
-            context.logger.info("Import destination: manager=%s path=%s profile=%s", target_manager, target_path, target_profile)
-            if target_manager == "MO2":
-                result = import_bundle_to_mo2_profile(
-                    bundle, target_path, target_profile, context.logger,
-                    matching_rows=options.get("matching_rows"),
-                    selection=options["selection"],
-                )
-                matched = result.get("matchedMods", 0)
-                unmatched = result.get("unmatchedMods", [])
-                plugin_activation_incomplete = bool(result.get("pluginActivationIncomplete"))
-                status = "completed_with_warnings" if (unmatched or plugin_activation_incomplete) else "success"
-                details = [
-                    f"MO2 profile: {result.get('targetProfile')}",
-                    f"Metadata records updated={result.get('metadataUpdated', 0)}",
-                    f"Plugin order entries written={result.get('pluginOrderWritten', 0)}",
-                    f"Plugin activation imported={'yes' if result.get('pluginActivationImported') else 'no'}",
-                ]
-                plugin_diagnostics = result.get("profileDataRestore", {}).get("pluginActivationDiagnostics", {})
-                if isinstance(plugin_diagnostics, dict) and plugin_diagnostics:
-                    details.append(
-                        "Enabled plugins imported="
-                        f"{plugin_diagnostics.get('diskEnabledPlugins', plugin_diagnostics.get('outputEnabledPlugins', 0))}/"
-                        f"{plugin_diagnostics.get('outputPluginEntries', 0)}"
-                    )
-                    details.append(
-                        "Plugin files read-back verified="
-                        f"{'yes' if plugin_diagnostics.get('diskReadbackVerified') else 'no'} "
-                        f"(activation={'yes' if result.get('pluginActivationVerified') else 'no'}, "
-                        f"loadorder={'yes' if result.get('pluginOrderVerified') else 'no'})"
-                    )
-                elif plugin_activation_incomplete:
-                    details.append("WARNING: Vortex plugins.txt activation list was missing; enabled states were not guessed")
-                write_summary(context, status=status, source_manager="MVTB", target_manager="MO2",
-                              source_active=matched + len(unmatched), transferred=matched,
-                              failed=unmatched, details=details)
-            else:
-                safe_name = __import__("re").sub(r"[^A-Za-z0-9._-]+", "_", target_profile).strip("._") or "Imported_Profile"
-                output = (target_path / "Vortex_Profile_Transfer_Tool" / "incoming" /
-                          f"{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-                result = prepare_vortex_handoff(
-                    bundle, target_path, output, options["downloads_dir"], context.logger,
-                    target_profile_name=target_profile,
-                    selection=options["selection"],
-                )
-                status = "completed_with_warnings" if result.get("missingArchives") else "success"
-                write_summary(context, status=status, source_manager="MVTB", target_manager="Vortex",
-                              source_active=result.get("archiveCountExpected", 0),
-                              transferred=result.get("archiveCountCopied", 0),
-                              failed=[{"name": name, "status": "archive_not_found"}
-                                      for name in result.get("missingArchives", [])],
-                              details=["Vortex live state.v2 was not modified.",
-                                  f"Handoff output: {result.get('output')}",
-                                  f"Archives copied={result.get('archiveCountCopied', 0)}/{result.get('archiveCountExpected', 0)}"])
-            context.logger.info("Bundle import prepared: %s", result.get("status"))
-            self.messages.put(("bundle_import_done", result, str(context.run_dir), target_manager))
-        except Exception as exc:
-            status = "failed"
-            if context:
-                write_summary(context, status=status, source_manager="MVTB",
-                              target_manager=options.get("target_manager"),
-                              failed=[f"{type(exc).__name__}: {exc}"])
-                context.logger.exception("Selected-data import failed: %s", exc)
-            self.messages.put(("bundle_import_error", str(exc)))
-        finally:
-            if context:
-                finish_run(context, status)
-            self.messages.put(("bundle_import_worker_done",))
 
-    def _browse_user_data(self) -> None:
-        chosen = filedialog.askdirectory(title=self._t("choose_vortex_folder"), initialdir=self.user_data_var.get() or str(Path.home()))
-        if chosen:
-            selected_path = Path(chosen).expanduser().resolve()
-            resolved_path = self._remember_vortex_user_data(selected_path, origin="profile_data") or resolve_vortex_user_data_folder(selected_path)
-            self.user_data_var.set(str(resolved_path))
-            self.state_data = None
-            self.snapshot = None
-            self.summary = None
-            self.export_button.configure(state="disabled")
 
-    def _browse_output(self) -> None:
-        current = Path(self.output_var.get())
-        chosen = filedialog.asksaveasfilename(
-            title=self._t("choose_output"), defaultextension=".mvtb",
-            filetypes=[("Mod Manager Toolkit Bundle", "*.mvtb"), ("All files", "*.*")],
-            initialdir=str(current.parent), initialfile=current.name or "Vortex_Profile.mvtb",
-        )
-        if chosen:
-            self.output_var.set(chosen)
 
-    def _browse_loot(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title=self._t("choose_loot"), filetypes=[("YAML files", "*.yaml *.yml"), ("All files", "*.*")]
-        )
-        if chosen:
-            self.loot_var.set(chosen)
-            self.selection_vars["loot_userlist"].set(True)
 
-    def _browse_logs(self) -> None:
-        chosen = filedialog.askdirectory(title=self._t("choose_log_folder"), initialdir=self.log_dir_var.get() or str(self.project_root))
-        if chosen:
-            self.log_dir_var.set(chosen)
 
-    def _selected_ids(self, combo_var: tk.StringVar, mapping: dict[str, str]) -> str | None:
-        return mapping.get(combo_var.get())
 
-    def _refresh_profiles(self, preferred_id: str | None = None) -> None:
-        if not self.summary:
-            return
-        game_id = self._selected_ids(self.game_var, self.game_map)
-        options: list[str] = []
-        self.profile_map.clear()
-        for profile in self.summary.get("profiles", []):
-            profile_game = profile.get("gameId")
-            if profile_game not in (None, "", game_id):
-                continue
-            count_text = format_source_profile_counts(profile, self._t)
-            label = f"{profile.get('name', profile.get('id'))} [{profile.get('id')}] — {count_text}"
-            options.append(label)
-            self.profile_map[label] = str(profile["id"])
-        self.profile_combo["values"] = options
-        selected = next((label for label in options if self.profile_map[label] == preferred_id), None)
-        if selected is None:
-            selected = next((label for label in options if any(
-                p.get("id") == self.profile_map[label] and p.get("active") for p in self.summary.get("profiles", [])
-            )), options[0] if options else "")
-        self.profile_var.set(selected or "")
 
-    def _on_game_changed(self, _event: Any = None) -> None:
-        self._refresh_profiles()
-
-    def _start_scan(self) -> None:
-        if self.worker_running:
-            return
-        raw = self.user_data_var.get().strip().strip('"')
-        if not raw:
-            messagebox.showwarning(self._t("missing_user_data"), self._t("enter_user_data"))
-            return
-        path = self._remember_vortex_user_data(raw, origin="profile_data") or resolve_vortex_user_data_folder(Path(raw).expanduser())
-        if str(path) != str(Path(raw).expanduser().resolve()):
-            self.user_data_var.set(str(path))
-        if not path.is_dir():
-            messagebox.showerror(self._t("folder_not_found"), self._t("folder_missing", path=path))
-            return
-        self.state_data = None
-        self.snapshot = None
-        self.summary = None
-        self.game_map.clear()
-        self.profile_map.clear()
-        self.export_button.configure(state="disabled")
-        self._set_busy(True, self._t("scanning"))
-        threading.Thread(target=self._scan_worker, args=(path,), daemon=True).start()
 
     def _new_context(self, operation: str, log_root: Path):
         context = start_run(
@@ -3144,38 +2805,11 @@ class VortexTransferApp(tk.Tk):
         )
         handler = QueueLogHandler(self.messages)
         context.logger.addHandler(handler)
-        self.last_log_dir = context.run_dir
+        # Publish the run folder after the queue handler is attached so the
+        # UI always learns where this operation's logs are stored.
         self.messages.put(("logdir", str(context.run_dir)))
         return context
 
-    def _scan_worker(self, user_data: Path) -> None:
-        operation = "inspect-vortex-user-data"
-        logger, collector = create_deferred_scan_logger(operation)
-        queue_handler = QueueLogHandler(self.messages)
-        logger.addHandler(queue_handler)
-        try:
-            logger.info("Vortex user-data folder: %s", user_data)
-            logger.info("Equivalent Vortex argument: --user-data %r", str(user_data))
-            snapshot = discover_vortex_state_file(vortex_dir=user_data, logger=logger)
-            state = load_vortex_state(snapshot, logger)
-            summary = summarize_vortex_state(state, snapshot)
-            logger.info("Detected %d game(s) and %d profile(s)", len(summary["games"]), len(summary["profiles"]))
-            for profile in summary["profiles"]:
-                logger.info(
-                    "Profile count: %s enabled=%d collections=%d disabled=%d uninstalled=%d unknown=%d total=%d",
-                    profile["name"], profile.get("enabledModCount", profile["activeModCount"]),
-                    profile.get("collectionModCount", 0), profile.get("disabledModCount", 0),
-                    profile.get("uninstalledModCount", 0), profile.get("unknownModCount", 0),
-                    profile["totalModCount"],
-                )
-            self.messages.put(("scan_done", state, snapshot, summary))
-        except Exception as exc:
-            logger.exception("Vortex data discovery failed: %s", exc)
-            self.messages.put(("error", str(exc)))
-        finally:
-            self._store_deferred_scan_logs(operation, collector.entries)
-            finish_deferred_scan_logger(logger)
-            self.messages.put(("worker_done",))
 
     def _operation_in_progress(self) -> bool:
         transfer_panel = getattr(self, "transfer_panel", None)
@@ -3184,118 +2818,26 @@ class VortexTransferApp(tk.Tk):
         collection_busy = bool(collection_panel is not None and getattr(collection_panel, "worker_running", False))
         return bool(self.worker_running or transfer_busy or collection_busy)
 
-    def _start_export(self) -> None:
-        if self._operation_in_progress():
-            return
-        if self.state_data is None or self.snapshot is None:
-            messagebox.showwarning(self._t("no_source"), self._t("scan_first"))
-            return
-        game_id = self._selected_ids(self.game_var, self.game_map)
-        profile_id = self._selected_ids(self.profile_var, self.profile_map)
-        if not game_id:
-            messagebox.showwarning(self._t("select_game"), self._t("select_game_desc"))
-            return
-        if not profile_id:
-            messagebox.showwarning(self._t("select_profile"), self._t("select_profile_desc"))
-            return
-        output_text = self.output_var.get().strip().strip('"')
-        if not output_text:
-            messagebox.showwarning(self._t("output_missing"), self._t("output_missing_desc"))
-            return
-        output = Path(output_text).expanduser()
-        if output.suffix.lower() != ".mvtb":
-            output = output.with_suffix(".mvtb")
-            self.output_var.set(str(output))
-        existing_outputs = [output] + ([output.with_suffix(".json")] if self.json_export_var.get() else [])
-        existing_outputs = [path for path in existing_outputs if path.exists()]
-        if existing_outputs and not messagebox.askyesno(
-            self._t("overwrite_exists"),
-            self._t("overwrite_confirm", files="\n".join(str(path) for path in existing_outputs)),
-        ):
-            return
-        loot_path = Path(self.loot_var.get().strip().strip('"')).expanduser() if self.loot_var.get().strip() else None
-        selection = {key: variable.get() for key, variable in self.selection_vars.items()}
-        log_root = Path(self.log_dir_var.get()).expanduser()
-        state = self.state_data
-        snapshot = self.snapshot
-        readable_json = self.json_export_var.get()
-        self._set_busy(True, self._t("exporting"))
-        threading.Thread(
-            target=self._export_worker,
-            args=(state, snapshot, game_id, profile_id, output, loot_path, selection, readable_json, log_root),
-            daemon=True,
-        ).start()
 
-    def _export_worker(self, state: dict[str, Any], snapshot: VortexStateFile,
-                       game_id: str, profile_id: str, output: Path,
-                       loot_path: Path | None, selection: dict[str, bool],
-                       readable_json: bool, log_root: Path) -> None:
-        context = None
-        status = "success"
-        try:
-            context = self._new_context("export-vortex-profile-to-mvtb", log_root)
-            result = export_vortex_profile(
-                state=state, snapshot=snapshot, game_id=game_id, profile_id=profile_id,
-                output=output, loot_userlist=loot_path, selection=selection,
-                logger=context.logger, readable_json=readable_json,
-            )
-            stats = result.get("activeOnlyStats", {})
-            export_count = int(result.get("profileMemberCount", result.get("activeModCount", result.get("modCount", 0))))
-            excluded_disabled = int(stats.get("excludedDisabled", 0))
-            excluded_unknown = int(stats.get("excludedUnknown", 0))
-            excluded_duplicates = int(stats.get("excludedDuplicateVersions", 0))
-            excluded_count = excluded_disabled + excluded_unknown + excluded_duplicates
-            status = "completed_with_warnings" if (excluded_unknown or excluded_duplicates) else "success"
-            enabled_in_profile = int(result.get("enabledInProfileCount", result.get("activeModCount", export_count)))
-            disabled_in_profile = int(result.get("disabledInProfileCount", 0))
-            write_summary(context, status=status, source_manager="Vortex", target_manager="MVTB",
-                          source_active=export_count, source_enabled=enabled_in_profile,
-                          transferred=export_count, excluded=excluded_count,
-                          details=[f"Profile members exported={export_count}; enabled={enabled_in_profile}; disabled={disabled_in_profile}; excluded: uninstalled_or_unknown={excluded_unknown}; ambiguous_versions={excluded_duplicates}",
-                                   f"FOMOD known={result.get('fomodCounts', {}).get('known', 0)}; partial={result.get('fomodCounts', {}).get('partial', 0)}; unknown={result.get('fomodCounts', {}).get('unknown', 0)}"])
-            self.messages.put(("export_done", result, str(context.run_dir)))
-        except Exception as exc:
-            status = "failed"
-            if context:
-                context.logger.exception("Vortex profile export failed: %s", exc)
-            self.messages.put(("error", str(exc)))
-        finally:
-            if context:
-                finish_run(context, status)
-            self.messages.put(("worker_done",))
 
     def _set_busy(self, busy: bool, status: str) -> None:
+        """Update the active manager-backup controls and progress indicator."""
         self.worker_running = busy
-        busy_kind = getattr(self, "_active_busy_kind", "data")
-        backup_busy_kinds = {"backup_create", "backup_restore", "backup_inspect"}
-        if busy:
-            if busy_kind in backup_busy_kinds:
-                self.backup_status_var.set(status)
-            else:
-                self.status_var.set(status)
-        elif busy_kind in backup_busy_kinds:
-            self.backup_status_var.set(status)
-        else:
-            self.status_var.set(status)
+        busy_kind = getattr(self, "_active_busy_kind", "")
+        self.backup_status_var.set(status)
+
         if busy_kind == "backup_create":
-            progress = getattr(self, "backup_create_progress", None)
-        elif busy_kind in {"backup_restore", "backup_inspect"}:
-            progress = getattr(self, "backup_restore_progress", None)
+            active_progress = self.backup_create_progress
         else:
-            progress = getattr(self, "data_progress", None)
-        for item in (getattr(self, "data_progress", None),
-                     getattr(self, "backup_create_progress", None),
-                     getattr(self, "backup_restore_progress", None)):
-            if item is not None:
-                item.set_idle()
-        if busy and progress is not None:
-            progress.set_indeterminate(status)
-        if not busy:
-            self._active_busy_kind = "data"
-        self._labels["scan"].configure(state="disabled" if busy else "normal")
-        can_export = not busy and self.state_data is not None and bool(self.profile_map)
-        self.export_button.configure(state="normal" if can_export else "disabled")
-        self._labels["import_button"].configure(state="disabled" if busy else "normal")
+            active_progress = self.backup_restore_progress
+
+        for progress in (self.backup_create_progress, self.backup_restore_progress):
+            progress.set_idle()
+        if busy:
+            active_progress.set_indeterminate(status)
+        else:
+            self._active_busy_kind = ""
+
         if self.backup_create_button is not None:
             self.backup_create_button.configure(state="disabled" if busy else "normal")
         if self.backup_restore_button is not None:
@@ -3305,92 +2847,25 @@ class VortexTransferApp(tk.Tk):
         if self.backup_load_button is not None:
             self.backup_load_button.configure(state="disabled" if busy else "normal")
 
-    def _append_log(self, line: str, level: int | None = None) -> None:
-        self.log_text.configure(state="normal")
-        tag = "ERROR" if level and level >= logging.ERROR else "WARNING" if level and level >= logging.WARNING else None
-        self.log_text.insert("end", line + "\n", tag or ())
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+
 
     def _drain_messages(self) -> None:
         try:
             while True:
                 message = self.messages.get_nowait()
                 kind = message[0]
-                if kind == "log":
+                if kind == "logdir":
+                    self.last_log_dir = Path(message[1])
+                elif kind == "log":
                     if getattr(self, "cleanup_worker_running", False):
                         self._append_category_log(getattr(self, "cleanup_log_text", None), message[1], message[2])
-                    elif getattr(self, "_active_busy_kind", "") in {"backup_create", "backup_restore"}:
+                    elif getattr(self, "_active_busy_kind", "") in {"backup_create", "backup_restore", "backup_inspect"}:
                         self._append_category_log(getattr(self, "backup_log_text", None), message[1], message[2])
-                    else:
-                        self._append_log(message[1], message[2])
                 elif kind == "cleanup_log":
                     self._append_category_log(self.cleanup_log_text, message[1], message[2])
                 elif kind == "cleanup_progress":
                     _, phase, completed, total = message
                     self._set_cleanup_progress(str(phase), int(completed), int(total))
-                elif kind == "logdir":
-                    self.last_log_dir = Path(message[1])
-                    self._append_log(f"Log directory: {message[1]}")
-                elif kind == "scan_done":
-                    _, self.state_data, self.snapshot, self.summary = message
-                    self.snapshot_var.set(self._t("snapshot_loaded", filename=self.snapshot.path.name,
-                                                 modified=self.snapshot.modified_at.strftime("%d.%m.%Y %H:%M")))
-                    games = self.summary.get("games", [])
-                    self.game_map = {}
-                    labels = []
-                    for game in games:
-                        label = f"{game.get('id')}  ({game.get('modCount', 0)} mods)"
-                        labels.append(label)
-                        self.game_map[label] = str(game["id"])
-                    self.game_combo["values"] = labels
-                    active_game = self.summary.get("activeGameId")
-                    selected_game = next((label for label in labels if self.game_map[label] == active_game), labels[0] if labels else "")
-                    self.game_var.set(selected_game)
-                    active_profile = self.summary.get("activeProfileId")
-                    self._refresh_profiles(active_profile)
-                    self.export_button.configure(state="normal" if games and self.profile_map else "disabled")
-                    self.status_var.set(self._t("detected", games=len(games), profiles=len(self.summary.get("profiles", []))))
-                    self._append_log(_tr_source("Vortex profile overview loaded."))
-                elif kind == "export_done":
-                    _, result, log_dir = message
-                    self.status_var.set(self._t("export_success_status", count=result["modCount"]))
-                    self._append_log(f"BUNDLE CREATED: {result['path']}")
-                    self._append_log(f"Integrity: {result['integrity']} · members: {', '.join(result['members'])}")
-                    if result.get("readableJsonPath"):
-                        self._append_log(f"READABLE JSON: {result['readableJsonPath']}")
-                    details = self._t("export_success_message", path=result["path"], count=result["modCount"],
-                                      integrity=result["integrity"], logs=log_dir)
-                    if result.get("readableJsonPath"):
-                        details += "\n\n" + self._t("json_sidecar_message", path=result["readableJsonPath"])
-                    messagebox.showinfo(self._t("export_success_title"), details)
-                elif kind == "bundle_import_done":
-                    _, result, log_dir, target_manager = message
-                    self.import_status_var.set(self._t("import_complete"))
-                    self.status_var.set(self._t("import_complete"))
-                    if target_manager == "MO2":
-                        location = result.get("targetProfile", "")
-                        matched = result.get("matchedMods", 0)
-                        unmatched = len(result.get("unmatchedMods", []))
-                        details = self._t("import_mo2_complete_details", matched=matched, unmatched=unmatched)
-                    else:
-                        location = result.get("output", "")
-                        copied = result.get("archiveCountCopied", 0)
-                        expected = result.get("archiveCountExpected", 0)
-                        details = self._t("import_vortex_complete_details", copied=copied, expected=expected)
-                    self._append_log(f"BUNDLE IMPORT RESULT: {result.get('status')} · {location}")
-                    messagebox.showinfo(self._t("import_complete_title"),
-                                        self._t("import_complete_message", location=location,
-                                                details=details, logs=log_dir))
-                elif kind == "bundle_import_error":
-                    self.import_status_var.set(self._t("import_failed"))
-                    self.status_var.set(self._t("import_failed"))
-                    self._append_log("ERROR: " + message[1], logging.ERROR)
-                    messagebox.showerror(self._t("import_error_title"), message[1])
-                elif kind == "error":
-                    self.status_var.set(self._t("error_status"))
-                    self._append_log("ERROR: " + message[1], logging.ERROR)
-                    messagebox.showerror(self._t("error_title"), message[1])
                 elif kind == "cleanup_gamefolder_candidates_ready":
                     _, candidates = message
                     self.cleanup_gamefolder_detected_count = len(candidates)
@@ -3422,24 +2897,20 @@ class VortexTransferApp(tk.Tk):
                         item = candidates[0]
                         self.cleanup_gamefolder_detection_status_var.set(self._t(
                             "cleanup_detected_path_selected", game=item.get("game_name", ""),
-                            variant=item.get("variant", ""), source=item.get("source", ""),
+                            variant=item.get("variant", ""), source=item.get("source", "")
                         ))
                     elif not current and len(detected_paths) > 1:
-                        self.cleanup_gamefolder_detection_status_var.set(self._t(
-                            "cleanup_detected_path_multiple", count=len(detected_paths)
-                        ))
+                        self.cleanup_gamefolder_detection_status_var.set(self._t("cleanup_detected_path_multiple", count=len(detected_paths)))
                     elif current and os.path.normcase(current) in self.cleanup_gamefolder_candidate_meta:
                         item = self.cleanup_gamefolder_candidate_meta[os.path.normcase(current)]
                         self.cleanup_gamefolder_detection_status_var.set(self._t(
                             "cleanup_detected_path_selected", game=item.get("game_name", ""),
-                            variant=item.get("variant", ""), source=item.get("source", ""),
+                            variant=item.get("variant", ""), source=item.get("source", "")
                         ))
                     elif not detected_paths:
                         self.cleanup_gamefolder_detection_status_var.set(self._t("cleanup_detected_path_none"))
                     else:
-                        self.cleanup_gamefolder_detection_status_var.set(self._t(
-                            "cleanup_detected_path_multiple", count=len(detected_paths)
-                        ))
+                        self.cleanup_gamefolder_detection_status_var.set(self._t("cleanup_detected_path_multiple", count=len(detected_paths)))
                 elif kind == "cleanup_gamefolder_detection_error":
                     self.cleanup_gamefolder_detected_count = -1
                     self.cleanup_gamefolder_detection_status_var.set(self._t("cleanup_detected_path_failed"))
@@ -3449,8 +2920,7 @@ class VortexTransferApp(tk.Tk):
                     detect_button = self._cleanup_widgets.get("detect_gamefolder")
                     if detect_button is not None:
                         detect_button.configure(state="normal")
-                    if hasattr(self, "cleanup_gamefolder_detection_status_var"):
-                        self.cleanup_gamefolder_detection_status_var.set(self._cleanup_gamefolder_detection_status())
+                    self.cleanup_gamefolder_detection_status_var.set(self._cleanup_gamefolder_detection_status())
                 elif kind == "cleanup_games_ready":
                     _, games = message
                     self.cleanup_game_map = {}
@@ -3464,8 +2934,7 @@ class VortexTransferApp(tk.Tk):
                     self.cleanup_status_var.set(self._t("cleanup_games_loaded", count=len(games)))
                 elif kind == "cleanup_preview_ready":
                     _, plan = message
-                    expected_signature = plan.get("_ui_selection_signature")
-                    if expected_signature != self._cleanup_selection_signature():
+                    if plan.get("_ui_selection_signature") != self._cleanup_selection_signature():
                         self._clear_cleanup_preview()
                         self.cleanup_status_var.set(self._t("cleanup_preview_stale"))
                         continue
@@ -3477,36 +2946,22 @@ class VortexTransferApp(tk.Tk):
                     self.cleanup_preview_rows = {"keep": preview_keep, "delete": preview_delete}
                     self.cleanup_preview_pages = {"keep": 0, "delete": 0}
                     self.cleanup_preview_rendered_rows = 0
-                    self.cleanup_preview_render_total = (
-                        min(len(preview_keep), self.cleanup_preview_page_size)
-                        + min(len(preview_delete), self.cleanup_preview_page_size)
-                    )
+                    self.cleanup_preview_render_total = min(len(preview_keep), self.cleanup_preview_page_size) + min(len(preview_delete), self.cleanup_preview_page_size)
                     self.cleanup_preview_rendering = True
                     self._set_cleanup_progress("rendering", 0, self.cleanup_preview_render_total)
                     self._render_cleanup_tree_page("keep")
                     self._render_cleanup_tree_page("delete")
                     self.cleanup_preview_rendering = False
                     summary = plan.get("summary", {})
-                    self._set_cleanup_progress("preview_ready", keep=summary.get("keep_count", len(preview_keep)),
-                                               delete=summary.get("delete_count", len(preview_delete)))
-                    preview_status = self._t(
-                        "cleanup_preview_done", profiles=summary.get("profile_count", 0),
-                        keep=summary.get("keep_count", 0), delete=summary.get("delete_count", 0),
-                        paths=summary.get("path_count", 0),
-                    )
+                    self._set_cleanup_progress("preview_ready", keep=summary.get("keep_count", len(preview_keep)), delete=summary.get("delete_count", len(preview_delete)))
+                    preview_status = self._t("cleanup_preview_done", profiles=summary.get("profile_count", 0), keep=summary.get("keep_count", 0), delete=summary.get("delete_count", 0), paths=summary.get("path_count", 0))
                     if plan.get("manager") == "GameFolder":
                         detected = plan.get("gamefolder", {})
-                        preview_status += " · " + self._t(
-                            "cleanup_gamefolder_detected", game=plan.get("game_name"),
-                            variant=detected.get("variant", ""),
-                        )
-                    preview_warnings = plan.get("warnings", [])
-                    if isinstance(preview_warnings, str):
-                        preview_warnings = [preview_warnings]
-                    if isinstance(preview_warnings, (list, tuple)):
-                        warning_lines = [str(value).strip() for value in preview_warnings if str(value).strip()]
-                    else:
-                        warning_lines = []
+                        preview_status += " · " + self._t("cleanup_gamefolder_detected", game=plan.get("game_name"), variant=detected.get("variant", ""))
+                    warnings = plan.get("warnings", [])
+                    if isinstance(warnings, str):
+                        warnings = [warnings]
+                    warning_lines = [str(value).strip() for value in warnings if str(value).strip()] if isinstance(warnings, (list, tuple)) else []
                     if warning_lines:
                         preview_status += "\n" + "\n".join(f"⚠ {value}" for value in warning_lines)
                     self.cleanup_status_var.set(preview_status)
@@ -3517,49 +2972,37 @@ class VortexTransferApp(tk.Tk):
                     self.cleanup_status_var.set(self._t("cleanup_done_status"))
                     self._set_cleanup_progress("complete")
                     done_key = (
-                        "cleanup_game_category_done_message"
-                        if plan.get("manager") == "Vortex" and plan.get("vortex_game_category")
-                        else "cleanup_mo2_game_category_done_message"
-                        if plan.get("manager") == "MO2" and plan.get("mo2_game_category")
-                        else "cleanup_archives_done_message"
-                        if plan.get("mode") == "uninstalled_archives" else "cleanup_done_message"
+                        "cleanup_game_category_done_message" if plan.get("manager") == "Vortex" and plan.get("vortex_game_category")
+                        else "cleanup_mo2_game_category_done_message" if plan.get("manager") == "MO2" and plan.get("mo2_game_category")
+                        else "cleanup_archives_done_message" if plan.get("mode") == "uninstalled_archives"
+                        else "cleanup_done_message"
                     )
                     deployment_status = str(plan.get("vortex_forget_game_deployment_status") or "unknown")
-                    deployment_result_key = (
-                        "cleanup_game_category_deployment_ready_result"
-                        if deployment_status == "ready"
-                        else "cleanup_game_category_deployment_skipped_result"
-                        if deployment_status.startswith("skipped_")
-                        else "cleanup_game_category_deployment_not_required_result"
-                    )
+                    deployment_result_key = "cleanup_game_category_deployment_ready_result" if deployment_status == "ready" else "cleanup_game_category_deployment_skipped_result" if deployment_status.startswith("skipped_") else "cleanup_game_category_deployment_not_required_result"
                     details = self._t(done_key).format(
                         game=plan.get("game_name") or plan.get("game_id") or "",
-                        mods=(result.get("mo2_mod_folders_removed", 0) if plan.get("mo2_game_category") else result.get("mod_records", 0)),
+                        mods=result.get("mo2_mod_folders_removed", 0) if plan.get("mo2_game_category") else result.get("mod_records", 0),
                         archives=result.get("archives_removed", 0),
-                        paths=(len(result.get("permanently_deleted_paths", [])) + len(result.get("trashed_paths", []))),
-                        profiles=(result.get("mo2_profiles_removed", 0) if plan.get("mo2_game_category") else result.get("profile_entries_removed", 0)),
-                        backup="",
-                        deployment_result=self._t(deployment_result_key),
+                        paths=len(result.get("permanently_deleted_paths", [])) + len(result.get("trashed_paths", [])),
+                        profiles=result.get("mo2_profiles_removed", 0) if plan.get("mo2_game_category") else result.get("profile_entries_removed", 0),
+                        backup="", deployment_result=self._t(deployment_result_key),
                     )
                     messagebox.showinfo(self._t("cleanup_done_title"), details)
-                    self._append_category_log(self.cleanup_log_text, f"CLEANUP COMPLETE: game={plan.get('game_id')} mods={result.get('mod_records')} archives={result.get('archives_removed', 0)} paths={len(result.get('permanently_deleted_paths', [])) + len(result.get('trashed_paths', []))} permanent_files={result.get('permanently_deleted_files', 0)}")
-                    # Remove the old preview after success to avoid applying it twice.
+                    self._append_category_log(
+                        self.cleanup_log_text,
+                        f"CLEANUP COMPLETE: game={plan.get('game_id')} mods={result.get('mod_records')} archives={result.get('archives_removed', 0)} paths={len(result.get('permanently_deleted_paths', [])) + len(result.get('trashed_paths', []))} permanent_files={result.get('permanently_deleted_files', 0)}",
+                    )
                     self._clear_cleanup_preview()
                 elif kind == "cleanup_cancelled":
                     self.cleanup_status_var.set(self._t("cleanup_cancelled_status"))
                     self._set_cleanup_progress("failed")
-                    self._append_category_log(self.cleanup_log_text, "CLEANUP CANCELLED: " + message[1], logging.WARNING)
-                    # Include per-path Shell results: some entries may have been
-                    # recycled and their matching metadata cleaned before the
-                    # user/system interruption stopped the remaining batch.
+                    self._append_category_log(self.cleanup_log_text, "CLEANUP CANCELLED: " + str(message[1]), logging.WARNING)
                     messagebox.showwarning(self._t("cleanup_cancelled_title"), str(message[1]))
                 elif kind == "cleanup_error":
                     self.cleanup_status_var.set(self._t("cleanup_failed_status"))
                     self._set_cleanup_progress("failed")
-                    self._append_category_log(self.cleanup_log_text, "CLEANUP ERROR: " + message[1], logging.ERROR)
-                    handled, _closed = close_manager_from_guard_error(
-                        self, self._t, message[1], status_var=self.cleanup_status_var,
-                    )
+                    self._append_category_log(self.cleanup_log_text, "CLEANUP ERROR: " + str(message[1]), logging.ERROR)
+                    handled, _closed = close_manager_from_guard_error(self, self._t, message[1], status_var=self.cleanup_status_var)
                     if not handled:
                         messagebox.showerror(self._t("cleanup_error_title"), message[1])
                 elif kind == "cleanup_worker_done":
@@ -3579,7 +3022,6 @@ class VortexTransferApp(tk.Tk):
                         self._refresh_backup_preview()
                         self.backup_status_var.set(self._t("backup_failed_status"))
                         self._append_category_log(self.backup_log_text, "BACKUP VALIDATION ERROR: " + error, logging.ERROR)
-                        self._append_log("BACKUP VALIDATION ERROR: " + error, logging.ERROR)
                         if not silent:
                             messagebox.showerror(self._t("backup_error_title"), error)
                     else:
@@ -3593,11 +3035,9 @@ class VortexTransferApp(tk.Tk):
                             self.backup_payload_archive_var.set("")
                         self._refresh_backup_preview()
                         self.backup_status_var.set(self._t("backup_loaded_status"))
-                        self._append_log(f"Validated manager backup archive: {archive_path}")
                         self._append_category_log(self.backup_log_text, f"Validated manager backup archive: {archive_path}")
                 elif kind == "manager_backup_done":
                     _, result, log_dir = message
-                    self.last_log_dir = Path(log_dir)
                     self.backup_archive_var.set(result["path"])
                     self.loaded_backup_manifest = result
                     self.loaded_backup_archive_path = Path(result["path"]).expanduser().resolve()
@@ -3609,92 +3049,48 @@ class VortexTransferApp(tk.Tk):
                         self.backup_payload_archive_var.set("")
                     self._refresh_backup_preview()
                     warnings = list(result.get("warnings") or [])
-                    self.backup_status_var.set(
-                        self._t("backup_created_with_warnings_status") if warnings
-                        else self._t("backup_created_status")
-                    )
-                    self._append_log(f"MANAGER BACKUP CREATED: {result['path']}")
+                    self.backup_status_var.set(self._t("backup_created_with_warnings_status") if warnings else self._t("backup_created_status"))
                     self._append_category_log(self.backup_log_text, f"MANAGER BACKUP CREATED: {result['path']}")
-                    self._append_log(
-                        f"Manager={result['manager']} mode={result.get('backup_mode', 'manager_state')} "
-                        f"files={result['file_count']} bytes={result['total_bytes']}"
-                    )
                     details = self._t("backup_create_success_message").format(
                         path=result["path"], files=result["file_count"], logs=log_dir,
                         mode=self._t("backup_mode_full" if result.get("backup_mode") == "full" else "backup_mode_manager_state"),
                     )
                     native_paths = result.get("vortex_state_backups")
                     if isinstance(native_paths, dict):
-                        native_details = self._t("backup_vortex_native_backups").format(
+                        details += "\n\n" + self._t("backup_vortex_native_backups").format(
                             bridge=native_paths.get("bridge", ""),
                             vortex=native_paths.get("vortex_timestamped", ""),
                             manual=native_paths.get("vortex_manual", ""),
                         )
-                        details += "\n\n" + native_details
                     for warning in warnings:
                         details += "\n\n" + self._t("backup_vortex_native_backup_warning").format(warning=warning)
                         self._append_category_log(self.backup_log_text, "WARNING: " + warning, logging.WARNING)
                     messagebox.showinfo(self._t("backup_create_success_title"), details)
                 elif kind == "manager_restore_done":
                     _, result, log_dir = message
-                    self.last_log_dir = Path(log_dir)
                     self.backup_status_var.set(self._t("backup_restore_success_status"))
-                    self._append_log(f"MANAGER BACKUP RESTORED: {result['backup']}")
                     self._append_category_log(self.backup_log_text, f"MANAGER BACKUP RESTORED: {result['backup']}")
                     for root in result.get("restored_roots", []):
-                        self._append_log(f"RESTORED ROOT: {root}")
+                        self._append_category_log(self.backup_log_text, f"RESTORED ROOT: {root}")
                     if result.get("safety_backup"):
-                        self._append_log(f"PRE-RESTORE SAFETY BACKUP: {result['safety_backup']}")
+                        self._append_category_log(self.backup_log_text, f"PRE-RESTORE SAFETY BACKUP: {result['safety_backup']}")
                     details = self._t("backup_restore_success_message").format(
                         roots="\n".join(result.get("restored_roots", [])),
                         safety=result.get("safety_backup") or self._t("backup_none"), logs=log_dir,
                     )
                     messagebox.showinfo(self._t("backup_restore_success_title"), details)
-                elif kind == "manager_backup_error":
+                elif kind in {"manager_backup_error", "manager_restore_error"}:
                     self.backup_status_var.set(self._t("backup_failed_status"))
-                    self._append_category_log(self.backup_log_text, "BACKUP ERROR: " + message[1], logging.ERROR)
-                    self._append_log("ERROR: " + message[1], logging.ERROR)
-                    handled, _closed = close_manager_from_guard_error(
-                        self, self._t, message[1], status_var=self.backup_status_var,
-                    )
+                    label = "BACKUP ERROR: " if kind == "manager_backup_error" else "RESTORE ERROR: "
+                    self._append_category_log(self.backup_log_text, label + str(message[1]), logging.ERROR)
+                    handled, _closed = close_manager_from_guard_error(self, self._t, message[1], status_var=self.backup_status_var)
                     if not handled:
                         messagebox.showerror(self._t("backup_error_title"), message[1])
-                elif kind == "manager_restore_error":
-                    self.backup_status_var.set(self._t("backup_failed_status"))
-                    self._append_category_log(self.backup_log_text, "RESTORE ERROR: " + message[1], logging.ERROR)
-                    self._append_log("ERROR: " + message[1], logging.ERROR)
-                    handled, _closed = close_manager_from_guard_error(
-                        self, self._t, message[1], status_var=self.backup_status_var,
-                    )
-                    if not handled:
-                        messagebox.showerror(self._t("backup_error_title"), message[1])
-                elif kind in {"worker_done", "bundle_import_worker_done", "manager_backup_worker_done"}:
-                    busy_kind = getattr(self, "_active_busy_kind", "data")
-                    final_status = self.backup_status_var.get() if busy_kind in {
-                        "backup_create", "backup_restore", "backup_inspect"
-                    } else self.status_var.get()
-                    self._set_busy(False, final_status)
+                elif kind == "manager_backup_worker_done":
+                    self._set_busy(False, self.backup_status_var.get())
         except queue.Empty:
             pass
         self.after(120, self._drain_messages)
-
-    def _clear_log(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-
-    def _open_logs(self) -> None:
-        if not self.last_log_dir or not self.last_log_dir.exists():
-            messagebox.showinfo(self._t("logs_title"), self._t("no_logs_yet"))
-            return
-        try:
-            if os.name == "nt":
-                os.startfile(self.last_log_dir)  # type: ignore[attr-defined]
-            else:
-                import subprocess
-                subprocess.Popen(["xdg-open", str(self.last_log_dir)])
-        except Exception as exc:
-            messagebox.showerror(self._t("error_title"), str(exc))
 
     def _on_close(self) -> None:
         if self.cleanup_worker_running:
@@ -3727,7 +3123,7 @@ class VortexTransferApp(tk.Tk):
 
 
 def main() -> int:
-    configure_localization(_load_language_files(_language_directory()), "en")
+    configure_localization(_load_language_files(_project_root() / "languages"), "en")
     # Always re-check the dependency in this exact process. The status flag is
     # deliberately not trusted: it may have been inherited from a stale shell
     # environment or set by a launcher running a different Python executable.
@@ -3764,6 +3160,8 @@ def main() -> int:
             root.destroy()
         except Exception:
             print(dependency_unavailable_message(diagnostic))
+    from .worker_runtime import keep_ui_responsive
+    keep_ui_responsive()
     app = VortexTransferApp()
     app.mainloop()
     return 0

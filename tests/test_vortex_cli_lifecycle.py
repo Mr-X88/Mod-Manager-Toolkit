@@ -9,25 +9,21 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mo2_vortex_bridge import vortex_direct
+from mo2_vortex_bridge.vortex_cli import _run_vortex_merge_cli
 from mo2_vortex_bridge.vortex_direct import (
-    _run_vortex_merge_cli, close_running_mod_managers, find_running_mod_manager_processes,
+    close_running_mod_managers, find_running_mod_manager_processes,
 )
 from mo2_vortex_bridge.worker_runtime import OperationCancelled
 
 
 class VortexCliLifecycleTests(unittest.TestCase):
     def test_running_manager_processes_include_process_ids(self):
-        def runner(_command, **_kwargs):
-            return SimpleNamespace(
-                stdout='"Vortex.exe","23308","Console","1","10,000 K"\n'
-                       '"ModOrganizer.exe","1776","Console","1","20,000 K"\n',
-                stderr="", returncode=0,
+        listing = [("System", 4), ("VORTEX.exe", 23308), ("ModOrganizer.exe", 1776), ("NotVortex.exe", 5)]
+        with patch.object(vortex_direct.windows_native, "list_processes", return_value=listing):
+            self.assertEqual(
+                find_running_mod_manager_processes(platform_name="nt"),
+                [("Vortex", 23308), ("MO2", 1776)],
             )
-
-        self.assertEqual(
-            find_running_mod_manager_processes(runner=runner, platform_name="nt"),
-            [("Vortex", 23308), ("MO2", 1776)],
-        )
 
     def test_close_running_managers_sends_graceful_close_and_waits_for_exit(self):
         initial = [("Vortex", 23308), ("MO2", 1776)]

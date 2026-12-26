@@ -334,8 +334,8 @@ def read_collection_manifest_preview(path: str | Path) -> tuple[dict[str, Any], 
         if not seven_zip:
             raise RuntimeError("7-Zip is required to preview a native Vortex .7z Collection.")
         listing = subprocess.run(
-            [seven_zip, "l", "-slt", str(source)], capture_output=True,
-            text=True, errors="replace", timeout=30, check=False,
+            [seven_zip, "l", "-slt", "-sccUTF-8", str(source)], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         if listing.returncode != 0:
             raise RuntimeError("7-Zip could not list the selected Collection archive.")
@@ -592,6 +592,7 @@ def build_transfer_result_notices(
             severity = "warning"
         notices.append(_notice(severity, text[:180], text, code=code))
 
+    add_message("info", result.get("profileOrderEnforcementNotice"), code="profileOrderEnforcementNotice")
     for key in ("transferWarningMessages", "warnings"):
         raw = result.get(key)
         values = raw if isinstance(raw, (list, tuple, set)) else ([raw] if isinstance(raw, str) else [])

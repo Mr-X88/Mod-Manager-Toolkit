@@ -7,6 +7,8 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
+from .localization import translate_progress_text, translate_source_text
+
 # The Canvas uses the surrounding ttk frame colour rather than drawing a dark
 # panel.  The bar track itself is intentionally light and stays still whenever
 # the caller cannot provide a real completed/total count.
@@ -65,7 +67,7 @@ class ProgressDisplay(ttk.Frame):
         self._height = max(58, int(height))
         self._width = max(200, int(width))
         self._textvariable = textvariable
-        self._status = str(textvariable.get()) if textvariable is not None else ""
+        self._status = translate_progress_text(textvariable.get()) if textvariable is not None else ""
         self._mode = "idle"
         self._current = 0
         self._total = 0
@@ -91,7 +93,7 @@ class ProgressDisplay(ttk.Frame):
 
     def set_status(self, status: str) -> None:
         """Update the status caption without changing the progress mode."""
-        self._status = str(status or "")
+        self._status = translate_progress_text(status or "")
         self._draw()
 
     def set_progress(
@@ -111,9 +113,9 @@ class ProgressDisplay(ttk.Frame):
             self._total = 0
             self._current = 0
         if status is not None:
-            self._status = str(status)
+            self._status = translate_progress_text(status)
         elif self._textvariable is not None:
-            self._status = str(self._textvariable.get())
+            self._status = translate_progress_text(self._textvariable.get())
         self._counter_text = None if counter_text is None else str(counter_text)
         self._mode = "determinate" if self._total > 0 else "indeterminate"
         self._draw()
@@ -121,16 +123,16 @@ class ProgressDisplay(ttk.Frame):
     def set_indeterminate(self, status: str | None = None) -> None:
         """Show activity text without inventing or animating progress."""
         if status is not None:
-            self._status = str(status)
+            self._status = translate_progress_text(status)
         elif self._textvariable is not None:
-            self._status = str(self._textvariable.get())
+            self._status = translate_progress_text(self._textvariable.get())
         self._counter_text = None
         self._mode = "indeterminate"
         self._draw()
 
     def set_idle(self, status: str | None = None) -> None:
         """Return to a blank, stationary progress display."""
-        self._status = str(status or "")
+        self._status = translate_progress_text(status or "")
         self._counter_text = None
         self._mode = "idle"
         self._current = 0
@@ -139,7 +141,7 @@ class ProgressDisplay(ttk.Frame):
 
     def _on_textvariable_changed(self, *_args: Any) -> None:
         try:
-            self._status = str(self._textvariable.get()) if self._textvariable is not None else ""
+            self._status = translate_progress_text(self._textvariable.get()) if self._textvariable is not None else ""
             self._draw()
         except tk.TclError:
             return
@@ -164,7 +166,7 @@ class ProgressDisplay(ttk.Frame):
             count_text = (
                 self._counter_text
                 if self._counter_text is not None
-                else (f"{self._current}/{self._total} complete" if self._mode == "determinate" else "")
+                else (f"{self._current}/{self._total} {translate_source_text('complete')}" if self._mode == "determinate" else "")
             )
             status_width = max(80, width - 16 - (len(count_text) * 7 if count_text else 0))
             display_status = self._status if self._mode != "idle" else ""

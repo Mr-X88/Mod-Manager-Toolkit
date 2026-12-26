@@ -1,9 +1,9 @@
 """Shared, transfer-scoped Mod Matching inventory for both manager directions.
 
 The index normalizes source and target metadata once and is then reused by
-regular profile matching and preserved Vortex-rule matching. The Vortex rule
-reference.id is ignored unless the user explicitly selects the Vortex Mod ID
-filter in the saved Mod Matching rows.
+regular profile matching and preserved Vortex-rule matching. Machine-local
+Vortex mod keys are not matching fields; destinations are resolved only from
+portable metadata and the target inventory.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
@@ -15,20 +15,23 @@ from copy import deepcopy
 import json
 import logging
 import re
+import base64
 
 from .versioning import version_key, versions_compatible
 from .game_identity import identity_from_mo2
 from .logging_setup import mod_issue_group_extra
 
-MATCH_FILTERS = {"name", "version", "archive_filename", "nexus_mod_id", "file_id", "vortex_mod_id"}
-MATCH_FIELD_ORDER = ("name", "version", "archive_filename", "nexus_mod_id", "file_id", "vortex_mod_id")
+DEFAULT_MATCHING_ROWS = [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
+MATCH_FILTERS = {"name", "version", "archive_filename", "archive_file_size", "archive_hash", "nexus_mod_id", "file_id"}
+MATCH_FIELD_ORDER = ("file_id", "nexus_mod_id", "archive_filename", "archive_file_size", "archive_hash", "name", "version")
 MATCH_FIELD_LABELS = {
     "name": "Name",
     "version": "Version",
     "archive_filename": "Archive Filename",
+    "archive_file_size": "Archive file size",
+    "archive_hash": "Archive file Hash",
     "nexus_mod_id": "Nexus Mod ID",
-    "file_id": "File ID",
-    "vortex_mod_id": "Vortex Mod ID",
+    "file_id": "Nexus File ID",
 }
 
 # MO2's regular-mod identity is its directory name.  When two releases of one
@@ -98,7 +101,7 @@ def strip_mod_name_version_suffix_fields(value: Any) -> Any:
 def normalize_matching_rows(value: Any) -> list[list[str]]:
     """Validate the UI/persisted matching rows and return a safe copy."""
     if not isinstance(value, list):
-        return [["name", "version"], ["archive_filename"]]
+        return [row[:] for row in DEFAULT_MATCHING_ROWS]
     rows: list[list[str]] = []
     for raw_row in value:
         if not isinstance(raw_row, list):
@@ -114,7 +117,7 @@ def normalize_matching_rows(value: Any) -> list[list[str]]:
                 row.append(key)
         if row:
             rows.append(row)
-    return rows or [["name", "version"], ["archive_filename"]]
+    return rows or [row[:] for row in DEFAULT_MATCHING_ROWS]
 
 
 def _normal_text(value: Any) -> str:
@@ -168,6 +171,41 @@ def _normalized_md5(value: Any) -> str | None:
     return text if re.fullmatch(r"[0-9a-f]{32}", text) else None
 
 
+def _normalized_archive_hash(value: Any) -> str | None:
+    """Validate Wabbajack's Base64-encoded 64-bit archive hash."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        decoded = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if len(decoded) != 8:
+        return None
+    return base64.b64encode(decoded).decode("ascii")
+
+
+def _normalized_archive_file_size(value: Any) -> int | None:
+    """Return an exact non-negative archive size in bytes, rejecting booleans/text units."""
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if number < 0:
+        return None
+    # Do not silently truncate fractional numeric values.
+    try:
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        if isinstance(value, str) and str(number) != value.strip() and not value.strip().isdigit():
+            return None
+    except (TypeError, ValueError):
+        return None
+    return number
+
+
 def _archive_identity(file_name: Any, declared_format: Any = None) -> tuple[str, str] | None:
     if not isinstance(file_name, str) or not file_name.strip():
         return None
@@ -204,16 +242,14 @@ class ModMatchingContext:
         self._name_index: dict[str, set[str]] = {}
         self._version_index: dict[tuple[Any, ...], set[str]] = {}
         self._archive_index: dict[tuple[str, str], set[str]] = {}
+        self._archive_hash_index: dict[str, set[str]] = {}
+        self._archive_size_index: dict[int, set[str]] = {}
         self._nexus_index: dict[str, set[str]] = {}
         self._file_index: dict[str, set[str]] = {}
         # Nexus file IDs are only globally unique inside their game.  This
         # composite index supports an automatic identity pass independently
         # of the user's configurable matching rows.
         self._game_file_index: dict[tuple[str, str], set[str]] = {}
-        self._vortex_mod_id_index: dict[str, set[str]] = {}
-        # The Vortex rule reference ID is opt-in. It is not read at all unless
-        # the user explicitly selected the Vortex Mod ID filter in Mod Matching.
-        self._vortex_mod_id_selected = any("vortex_mod_id" in row for row in self.rows)
         self.last_match_row: int | None = None
         self.last_match_filters: list[str] | None = None
         self.last_ambiguous: bool = False
@@ -229,6 +265,7 @@ class ModMatchingContext:
         # callers must not treat it as a successful mapping unless a separate,
         # strict duplicate-identity check explicitly consolidates the group.
         self.last_ambiguous_candidates: list[tuple[str, Any]] = []
+        self._deferred_ambiguity: tuple[logging.Logger, str, list[str], Any] | None = None
         self.last_source_matching_fields: dict[str, Any] = {}
         # Per-call identity-use trace.  Availability of an ID is not the same
         # as actually consulting it during candidate resolution.
@@ -261,13 +298,13 @@ class ModMatchingContext:
         if target_version_key is not None:
             self._index_remove(self._version_index, target_version_key, target_key)
         self._index_remove(self._archive_index, entry.get("archive"), target_key)
+        self._index_remove(self._archive_hash_index, entry.get("archive_hash"), target_key)
+        self._index_remove(self._archive_size_index, entry.get("archive_file_size"), target_key)
         self._index_remove(self._nexus_index, entry.get("nexus_mod_id"), target_key)
         self._index_remove(self._file_index, entry.get("file_id"), target_key)
         game_file_key = (entry.get("game_id"), entry.get("file_id"))
         if all(game_file_key):
             self._index_remove(self._game_file_index, game_file_key, target_key)
-        if self._vortex_mod_id_selected:
-            self._index_remove(self._vortex_mod_id_index, entry.get("vortex_mod_id"), target_key)
 
     def remove_target(self, target_key: Any) -> bool:
         """Remove a target from the live matching indexes without rebuilding the catalog."""
@@ -287,13 +324,13 @@ class ModMatchingContext:
         if target_version_key is not None:
             self._index_add(self._version_index, target_version_key, target_key)
         self._index_add(self._archive_index, entry.get("archive"), target_key)
+        self._index_add(self._archive_hash_index, entry.get("archive_hash"), target_key)
+        self._index_add(self._archive_size_index, entry.get("archive_file_size"), target_key)
         self._index_add(self._nexus_index, entry.get("nexus_mod_id"), target_key)
         self._index_add(self._file_index, entry.get("file_id"), target_key)
         game_file_key = (entry.get("game_id"), entry.get("file_id"))
         if all(game_file_key):
             self._index_add(self._game_file_index, game_file_key, target_key)
-        if self._vortex_mod_id_selected:
-            self._index_add(self._vortex_mod_id_index, entry.get("vortex_mod_id"), target_key)
 
     def add_target(
         self,
@@ -302,12 +339,11 @@ class ModMatchingContext:
         *,
         name_aliases: Any,
         version: Any = None,
-        archive_file_name: Any = None,
-        archive_format: Any = None,
+        archive_file_metadata: dict[str, Any],
+        archive_hash: Any = None,
         nexus_mod_id: Any = None,
         file_id: Any = None,
         file_md5: Any = None,
-        vortex_mod_id: Any = None,
         field_sources: dict[str, Any] | None = None,
         game_id: Any = None,
         file_is_primary: bool | None = None,
@@ -321,7 +357,24 @@ class ModMatchingContext:
         name_values = [strip_mod_name_version_suffix(value) for value in names
                        if strip_mod_name_version_suffix(value)]
         normalized_names = {_normal_text(value) for value in name_values if _normal_text(value)}
-        archive_identity = _archive_identity(archive_file_name, archive_format)
+
+        # File name and exact byte size are always captured from this one
+        # archive record, then exposed as separate matching identifiers.
+        if not isinstance(archive_file_metadata, dict):
+            raise TypeError("archive_file_metadata must be a paired archive record")
+        archive_file_name = archive_file_metadata.get("fileName")
+        archive_format = archive_file_metadata.get("format")
+        archive_file_size = archive_file_metadata.get("sizeBytes")
+        normalized_archive_name = (Path(str(archive_file_name).replace("\\", "/")).name
+                                   if archive_file_name else "")
+        normalized_archive_size = _normalized_archive_file_size(archive_file_size)
+        archive_identity = _archive_identity(normalized_archive_name, archive_format)
+        paired_archive_metadata = {
+            "fileName": normalized_archive_name or None,
+            "format": (archive_identity[1] if archive_identity else
+                       str(archive_format or "").strip().lstrip(".").casefold() or None),
+            "sizeBytes": normalized_archive_size,
+        }
         entry = {
             "key": target_key,
             "payload": payload,
@@ -329,19 +382,18 @@ class ModMatchingContext:
             "name_values": name_values,
             "version": str(version or "").strip(),
             "archive": archive_identity,
-            "archive_file_name": (Path(str(archive_file_name).replace("\\", "/")).name
-                                  if archive_file_name else ""),
+            "archive_file_metadata": paired_archive_metadata,
+            "archive_file_name": normalized_archive_name,
             "archive_format": (archive_identity[1] if archive_identity else
                                str(archive_format or "").strip().lstrip(".").casefold() or None),
+            "archive_hash": _normalized_archive_hash(archive_hash),
+            "archive_file_size": normalized_archive_size,
             "nexus_mod_id": _positive_id(nexus_mod_id),
             "file_id": _positive_id(file_id),
             "file_md5": _normalized_md5(file_md5),
             "file_is_primary": file_is_primary if isinstance(file_is_primary, bool) else None,
             "primary_file_source": str(primary_file_source or "").strip() or None,
             "game_id": _normalized_game_id(game_id) or self.game_id,
-            # Keep the raw value for diagnostics even when the optional filter is
-            # not selected. The value is indexed/used only when explicitly chosen.
-            "vortex_mod_id": str(vortex_mod_id or "").strip() or None,
             "field_sources": dict(field_sources or {}),
         }
         previous = self._targets.get(target_key)
@@ -356,6 +408,8 @@ class ModMatchingContext:
     def add_vortex_targets(
         self, mods: dict[str, Any], downloads: dict[str, Any] | None = None,
         *, include_unlinked_downloads: bool = False,
+        archive_hashes: dict[str, str] | None = None,
+        archive_sizes: dict[str, int] | None = None,
     ) -> None:
         """Index Vortex mods and, when explicitly requested, unlinked downloads.
 
@@ -367,11 +421,13 @@ class ModMatchingContext:
         in unrelated matching contexts.
 
         Field precedence mirrors ``vortex_state_to_export`` and reads nested
-        ``modInfo.meta`` fallbacks retained in Vortex manifests so both
-        directions expose the same six-field schema.
+        ``modInfo.meta`` fallbacks retained in Vortex manifests. Only portable
+        metadata fields are indexed; local Vortex keys are never matching fields.
         """
         mods = mods if isinstance(mods, dict) else {}
         downloads = downloads if isinstance(downloads, dict) else {}
+        archive_hashes = archive_hashes if isinstance(archive_hashes, dict) else {}
+        archive_sizes = archive_sizes if isinstance(archive_sizes, dict) else {}
         for key, value in mods.items():
             if not isinstance(value, dict):
                 continue
@@ -458,14 +514,30 @@ class ModMatchingContext:
             # localPath identifies the archive Vortex actually registered.
             archive_name = None
             archive_source = None
+            archive_size_source_containers: list[tuple[str, dict[str, Any]]] = []
             if download.get("localPath") not in (None, ""):
                 archive_name = download.get("localPath")
                 archive_source = "Vortex download.localPath"
+                # These are all parts of the same linked Vortex download row.
+                archive_size_source_containers = [
+                    ("download", download), ("download.modInfo.meta", download_meta),
+                    ("download.attributes", download_attrs),
+                ]
             elif download_meta.get("fileName") not in (None, ""):
                 archive_name = download_meta.get("fileName")
                 archive_source = "Vortex download.modInfo.meta.fileName"
+                archive_size_source_containers = [
+                    ("download.modInfo.meta", download_meta), ("download", download),
+                    ("download.attributes", download_attrs),
+                ]
             else:
                 archive_name, archive_source = first_field(("archiveName", "modFilename", "fileName", "filename"))
+                if archive_source:
+                    source_path = archive_source.removeprefix("Vortex ")
+                    archive_size_source_containers = [
+                        (path, item) for path, item in objects
+                        if source_path.startswith(path + ".")
+                    ]
             if archive_name not in (None, ""):
                 archive_name = Path(str(archive_name).replace("\\", "/")).name
 
@@ -487,26 +559,29 @@ class ModMatchingContext:
 
             file_format = (Path(str(archive_name or "")).suffix.lstrip(".")
                            or attrs.get("fileFormat") or download_attrs.get("fileFormat") or None)
-            self.add_target(
-                key, value,
-                name_aliases=name_aliases,
-                version=version,
-                archive_file_name=archive_name,
-                archive_format=file_format,
-                nexus_mod_id=nexus_id,
-                file_id=file_id,
-                vortex_mod_id=key,
-                game_id=(value.get("gameId") or identifiers.get("gameId") or identifier_other.get("gameId")
-                         or download_details.get("gameId")),
-                field_sources={
-                    "name": primary_name_source or "Vortex persistent.mods dictionary key (fallback)",
-                    "version": version_source,
-                    "archive_filename": archive_source,
-                    "nexus_mod_id": nexus_source,
-                    "file_id": file_source,
-                    "vortex_mod_id": "Vortex persistent.mods dictionary key",
-                },
+            archive_hash = (archive_hashes.get(str(key))
+                            or first_field(("archiveHash",))[0]
+                            or download_meta.get("archiveHash"))
+            archive_hash_source = (
+                "calculated Wabbajack xxHash64 from local Vortex download"
+                if archive_hashes.get(str(key)) else
+                ("Vortex download.modInfo.meta.archiveHash" if download_meta.get("archiveHash") else
+                 "Vortex archiveHash metadata" if archive_hash else None)
             )
+            archive_file_size = archive_sizes.get(str(key))
+            archive_size_source = "physical Vortex archive file stat" if str(key) in archive_sizes else None
+            if archive_file_size is None:
+                for size_container_path, size_container in archive_size_source_containers:
+                    size_field = next((field for field in (
+                        "archiveSizeBytes", "fileSizeBytes", "sizeBytes", "fileSize", "size",
+                    ) if size_container.get(field) not in (None, "")), None)
+                    candidate_size = size_container.get(size_field) if size_field else None
+                    normalized_size = _normalized_archive_file_size(candidate_size)
+                    if normalized_size is not None:
+                        archive_file_size = normalized_size
+                        archive_size_source = f"Vortex {size_container_path}.{size_field}"
+                        break
+            self.add_target(key, value, name_aliases=name_aliases, version=version, archive_hash=archive_hash, archive_file_metadata={'fileName': archive_name, 'format': file_format, 'sizeBytes': archive_file_size}, nexus_mod_id=nexus_id, file_id=file_id, game_id=value.get('gameId') or identifiers.get('gameId') or identifier_other.get('gameId') or download_details.get('gameId'), field_sources={'name': primary_name_source or 'Vortex persistent.mods dictionary key (fallback)', 'version': version_source, 'archive_filename': archive_source, 'archive_hash': archive_hash_source, 'archive_file_size': archive_size_source, 'nexus_mod_id': nexus_source, 'file_id': file_source})
 
         # Unlinked Vortex downloads are valid Mod Matching targets too. They
         # are represented as download-only candidates in this same catalog;
@@ -590,30 +665,32 @@ class ModMatchingContext:
                 "installationPath": None,
                 "state": "downloaded",
             }
-            self.add_target(
-                f"mvtb-download:{archive_id}", payload,
-                # Keep the real download metadata indexed so multi-field AND
-                # rows can evaluate every field the user selected. The matcher
-                # below additionally requires Archive Filename to be present
-                # in the specific matching row for every download-only target.
-                name_aliases=name_aliases,
-                version=version,
-                archive_file_name=archive_name,
-                archive_format=file_format,
-                nexus_mod_id=nexus_mod_id,
-                file_id=file_id,
-                file_md5=download.get("fileMD5") or meta.get("fileMD5"),
-                vortex_mod_id=None,
-                game_id=candidate_game_id,
-                field_sources={
-                    "name": "Vortex persistent.downloads.files.*.modInfo.meta.modName/logicalFileName",
-                    "version": "Vortex persistent.downloads.files.*.modInfo.meta.fileVersion",
-                    "archive_filename": "Vortex persistent.downloads.files.*.localPath",
-                    "nexus_mod_id": "Vortex persistent.downloads.files.*.modInfo.meta.details.modId",
-                    "file_id": "Vortex persistent.downloads.files.*.modInfo.meta.details.fileId",
-                    "vortex_mod_id": None,
-                },
+            archive_hash = (archive_hashes.get(f"mvtb-download:{archive_id}")
+                            or download.get("archiveHash") or meta.get("archiveHash")
+                            or download_attrs.get("archiveHash"))
+            archive_hash_source = (
+                "calculated Wabbajack xxHash64 from local Vortex download"
+                if archive_hashes.get(f"mvtb-download:{archive_id}") else
+                "Vortex download archiveHash metadata" if archive_hash else None
             )
+            download_target_key = f"mvtb-download:{archive_id}"
+            archive_file_size = archive_sizes.get(download_target_key)
+            archive_size_source = "physical Vortex archive file stat" if download_target_key in archive_sizes else None
+            if archive_file_size is None:
+                for size_container_path, size_container in (
+                    ("download", download), ("download.modInfo.meta", meta),
+                    ("download.attributes", download_attrs),
+                ):
+                    size_field = next((field for field in (
+                        "archiveSizeBytes", "fileSizeBytes", "sizeBytes", "fileSize", "size",
+                    ) if size_container.get(field) not in (None, "")), None)
+                    candidate_size = size_container.get(size_field) if size_field else None
+                    normalized_size = _normalized_archive_file_size(candidate_size)
+                    if normalized_size is not None:
+                        archive_file_size = normalized_size
+                        archive_size_source = f"Vortex {size_container_path}.{size_field}"
+                        break
+            self.add_target(f'mvtb-download:{archive_id}', payload, name_aliases=name_aliases, version=version, archive_hash=archive_hash, archive_file_metadata={'fileName': archive_name, 'format': file_format, 'sizeBytes': archive_file_size}, nexus_mod_id=nexus_mod_id, file_id=file_id, file_md5=download.get('fileMD5') or meta.get('fileMD5'), game_id=candidate_game_id, field_sources={'name': 'Vortex persistent.downloads.files.*.modInfo.meta.modName/logicalFileName', 'version': 'Vortex persistent.downloads.files.*.modInfo.meta.fileVersion', 'archive_filename': 'Vortex persistent.downloads.files.*.localPath', 'archive_hash': archive_hash_source, 'archive_file_size': archive_size_source, 'nexus_mod_id': 'Vortex persistent.downloads.files.*.modInfo.meta.details.modId', 'file_id': 'Vortex persistent.downloads.files.*.modInfo.meta.details.fileId'})
 
     def _download_only_duplicates_installed_target(
         self, download_key: str, installed_key: str,
@@ -671,27 +748,6 @@ class ModMatchingContext:
         # available on both rows, is still treated as a hard conflict.
         return True
 
-    @staticmethod
-    def _source_vortex_mod_id(record: dict[str, Any]) -> str | None:
-        """Return the Vortex key stored on a source descriptor, when available."""
-        extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
-        vortex = extensions.get("vortex") if isinstance(extensions.get("vortex"), dict) else {}
-        provenance = vortex.get("provenance") if isinstance(vortex.get("provenance"), dict) else {}
-        identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
-        other = identifiers.get("other") if isinstance(identifiers.get("other"), dict) else {}
-        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        trace = record.get("mvtbMatchingTrace") if isinstance(record.get("mvtbMatchingTrace"), dict) else {}
-        trace_fields = trace.get("sourceFields") if isinstance(trace.get("sourceFields"), dict) else {}
-        trace_vortex = trace_fields.get("vortex_mod_id") if isinstance(trace_fields.get("vortex_mod_id"), dict) else {}
-        bridge = extensions.get("transferBridge") if isinstance(extensions.get("transferBridge"), dict) else {}
-        matching_identity = bridge.get("matchingIdentity") if isinstance(bridge.get("matchingIdentity"), dict) else {}
-        value = (matching_identity.get("vortex_mod_id")
-                 or identifiers.get("vortexModKey") or vortex.get("vortexModKey")
-                 or provenance.get("vortexModKey") or other.get("vortexModKey")
-                 or metadata.get("vortexModKey") or trace_vortex.get("value"))
-        text = str(value or "").strip()
-        return text or None
-
     def add_vortex_manifest_targets(self, mods: dict[str, Any]) -> None:
         """Index normalized Vortex export records with their original field paths."""
         if not isinstance(mods, dict):
@@ -733,14 +789,33 @@ class ModMatchingContext:
                 "manifest.extensions.vortex.modAttributes.version" if attrs.get("version") not in (None, "") else
                 "manifest.extensions.vortex.downloadMetadata.modInfo.meta.fileVersion" if download_meta.get("fileVersion") not in (None, "") else None
             )
-            archive_name = (archive.get("fileName") or attrs.get("fileName")
-                            or download.get("fileName") or download_meta.get("fileName"))
-            archive_source = (
-                "manifest.archive.fileName" if archive.get("fileName") not in (None, "") else
-                "manifest.extensions.vortex.modAttributes.fileName" if attrs.get("fileName") not in (None, "") else
-                "manifest.extensions.vortex.downloadMetadata.fileName" if download.get("fileName") not in (None, "") else
-                "manifest.extensions.vortex.downloadMetadata.modInfo.meta.fileName" if download_meta.get("fileName") not in (None, "") else None
-            )
+            if archive.get("fileName") not in (None, ""):
+                archive_name = archive.get("fileName")
+                archive_source = "manifest.archive.fileName"
+                archive_file_size = _normalized_archive_file_size(archive.get("sizeBytes"))
+                archive_size_source = "manifest.archive.sizeBytes" if archive_file_size is not None else None
+            elif attrs.get("fileName") not in (None, ""):
+                archive_name = attrs.get("fileName")
+                archive_source = "manifest.extensions.vortex.modAttributes.fileName"
+                archive_file_size = _normalized_archive_file_size(
+                    attrs.get("archiveSizeBytes", attrs.get("fileSizeBytes", attrs.get("sizeBytes")))
+                )
+                archive_size_source = "manifest.extensions.vortex.modAttributes size" if archive_file_size is not None else None
+            elif download.get("fileName") not in (None, ""):
+                archive_name = download.get("fileName")
+                archive_source = "manifest.extensions.vortex.downloadMetadata.fileName"
+                archive_file_size = _normalized_archive_file_size(
+                    download.get("archiveSizeBytes", download.get("fileSizeBytes", download.get("sizeBytes", download.get("size"))))
+                )
+                archive_size_source = "manifest.extensions.vortex.downloadMetadata size" if archive_file_size is not None else None
+            else:
+                archive_name = download_meta.get("fileName")
+                archive_source = ("manifest.extensions.vortex.downloadMetadata.modInfo.meta.fileName"
+                                  if archive_name not in (None, "") else None)
+                archive_file_size = _normalized_archive_file_size(
+                    download_meta.get("archiveSizeBytes", download_meta.get("fileSizeBytes", download_meta.get("sizeBytes", download_meta.get("fileSize"))))
+                )
+                archive_size_source = "manifest.extensions.vortex.downloadMetadata.modInfo.meta size" if archive_file_size is not None else None
             archive_format = archive.get("format") or attrs.get("fileFormat")
             nexus_id = identifiers.get("nexusModId") or attrs.get("modId") or details.get("modId")
             nexus_source = (
@@ -774,31 +849,21 @@ class ModMatchingContext:
                 "Nexus GraphQL modFiles.primary via nexusModPageRequirements.primaryFileIds"
                 if primary_lookup_done else None
             )
-            vortex_key = self._source_vortex_mod_id(record) or str(key)
-            self.add_target(
-                key, record,
-                name_aliases=name_aliases,
-                version=version,
-                archive_file_name=archive_name,
-                archive_format=archive_format,
-                nexus_mod_id=nexus_id,
-                file_id=file_id,
-                file_md5=file_md5,
-                vortex_mod_id=vortex_key,
-                game_id=(record.get("gameId") or identifiers.get("gameId") or identifier_other.get("gameId")
-                         or details.get("gameId")),
-                field_sources={
-                    "name": name_source,
-                    "version": version_source,
-                    "archive_filename": archive_source,
-                    "nexus_mod_id": nexus_source,
-                    "file_id": file_source,
-                    "file_md5": file_md5_source,
-                    "vortex_mod_id": "manifest.extensions.vortex provenance/identifiers.other.vortexModKey or manifest record key",
-                },
-                file_is_primary=file_is_primary,
-                primary_file_source=primary_file_source,
+            hash_source_candidates = (
+                (archive.get("hash"), "manifest.archive.hash"),
+                (vortex.get("archiveHash"), "manifest.extensions.vortex.archiveHash"),
+                (attrs.get("archiveHash"), "manifest.extensions.vortex.modAttributes.archiveHash"),
+                (download.get("archiveHash"), "manifest.extensions.vortex.downloadMetadata.archiveHash"),
             )
+            target_archive_hash = None
+            target_archive_hash_source = None
+            for candidate_hash, candidate_source in hash_source_candidates:
+                normalized_hash = _normalized_archive_hash(candidate_hash)
+                if normalized_hash is not None:
+                    target_archive_hash = normalized_hash
+                    target_archive_hash_source = candidate_source
+                    break
+            self.add_target(key, record, name_aliases=name_aliases, version=version, archive_hash=target_archive_hash, archive_file_metadata={'fileName': archive_name, 'format': archive_format, 'sizeBytes': archive_file_size}, nexus_mod_id=nexus_id, file_id=file_id, file_md5=file_md5, game_id=record.get('gameId') or identifiers.get('gameId') or identifier_other.get('gameId') or details.get('gameId'), field_sources={'name': name_source, 'version': version_source, 'archive_filename': archive_source, 'archive_file_size': archive_size_source, 'archive_hash': target_archive_hash_source, 'nexus_mod_id': nexus_source, 'file_id': file_source, 'file_md5': file_md5_source}, file_is_primary=file_is_primary, primary_file_source=primary_file_source)
 
     @staticmethod
     def _rule_reference_named_containers(rule: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -829,11 +894,6 @@ class ModMatchingContext:
                 result.append((path, candidate))
         return result
 
-    @staticmethod
-    def _rule_reference_containers(rule: Any) -> list[dict[str, Any]]:
-        """Compatibility view of reference metadata containers."""
-        return [value for _path, value in ModMatchingContext._rule_reference_named_containers(rule)]
-
     def _plain_rule_version_with_source(
         self, containers: list[tuple[str, dict[str, Any]]],
     ) -> tuple[str | None, str | None]:
@@ -853,9 +913,8 @@ class ModMatchingContext:
     def rule_descriptor(self, rule: Any) -> tuple[dict[str, Any] | None, str]:
         """Extract all six matcher fields and record the exact source paths.
 
-        The Vortex relationship pointer is visible in diagnostics only when it
-        is available from an enriched source descriptor. It is used as a
-        matching field only when the optional vortex_mod_id row is selected.
+        Only portable metadata is extracted for matching. Native relationship
+        pointers are preserved separately and never used as match fields.
         """
         named_containers = self._rule_reference_named_containers(rule)
         containers = [value for _path, value in named_containers]
@@ -891,27 +950,64 @@ class ModMatchingContext:
 
         name, name_source = first_text(("customFileName", "modName", "displayName", "name", "title"))
         name = strip_mod_name_version_suffix(name) if name else name
-        raw_archive, archive_source = first_text(("fileName", "archiveFileName", "localPath"))
-        if not raw_archive:
-            for container_path, container in named_containers:
-                archive_value = container.get("archive")
-                if isinstance(archive_value, dict):
-                    candidate = archive_value.get("fileName")
-                    if isinstance(candidate, str) and candidate.strip():
-                        raw_archive = candidate.strip()
-                        archive_source = f"{container_path}.archive.fileName"
-                        break
-        if not raw_archive:
-            logical, logical_source = first_text(("logicalFileName",))
-            if logical and Path(logical.replace("\\", "/")).suffix:
-                raw_archive, archive_source = logical, logical_source
-        if not raw_archive:
-            expression, expression_source = first_text(("fileExpression",))
-            if expression:
-                expression_name = Path(expression.replace("\\", "/")).name
-                has_pattern_syntax = any(char in expression_name for char in "*?[]{}|^$()+")
-                if not has_pattern_syntax and Path(expression_name).suffix:
-                    raw_archive, archive_source = expression_name, expression_source
+
+        # Archive filename and byte size are two separate matching IDs, but
+        # they must describe the same physical archive. Resolve the filename
+        # and size together from one descriptor container instead of taking
+        # the first filename from one container and an unrelated size from a
+        # later fallback container.
+        raw_archive = None
+        archive_source = None
+        archive_file_size = None
+        archive_size_source = None
+        for container_path, container in named_containers:
+            archive_value = container.get("archive") if isinstance(container.get("archive"), dict) else {}
+            candidate_name = None
+            candidate_name_source = None
+            for field in ("fileName", "archiveFileName", "localPath"):
+                value = container.get(field)
+                if isinstance(value, str) and value.strip():
+                    candidate_name = value.strip()
+                    candidate_name_source = f"{container_path}.{field}"
+                    break
+            if candidate_name is None:
+                value = archive_value.get("fileName")
+                if isinstance(value, str) and value.strip():
+                    candidate_name = value.strip()
+                    candidate_name_source = f"{container_path}.archive.fileName"
+            if candidate_name is None:
+                logical = container.get("logicalFileName")
+                if isinstance(logical, str) and logical.strip() and Path(logical.replace("\\", "/")).suffix:
+                    candidate_name = logical.strip()
+                    candidate_name_source = f"{container_path}.logicalFileName"
+            if candidate_name is None:
+                expression = container.get("fileExpression")
+                if isinstance(expression, str) and expression.strip():
+                    expression_name = Path(expression.replace("\\", "/")).name
+                    has_pattern_syntax = any(char in expression_name for char in "*?[]{}|^$()+")
+                    if not has_pattern_syntax and Path(expression_name).suffix:
+                        candidate_name = expression_name
+                        candidate_name_source = f"{container_path}.fileExpression"
+            if candidate_name is None:
+                continue
+
+            raw_archive = candidate_name
+            archive_source = candidate_name_source
+            candidate_size = container.get(
+                "archiveFileSizeBytes",
+                container.get("archiveSizeBytes", archive_value.get("sizeBytes")),
+            )
+            archive_file_size = _normalized_archive_file_size(candidate_size)
+            if archive_file_size is not None:
+                if archive_value.get("sizeBytes") is not None:
+                    archive_size_source = f"{container_path}.archive.sizeBytes"
+                elif container.get("archiveFileSizeBytes") is not None:
+                    archive_size_source = f"{container_path}.archiveFileSizeBytes"
+                else:
+                    archive_size_source = f"{container_path}.archiveSizeBytes"
+            # The first valid filename wins. Do not borrow size from a later
+            # container if this exact archive record has no size value.
+            break
 
         archive_name = Path(raw_archive.replace("\\", "/")).name if raw_archive else ""
         version, version_source = self._plain_rule_version_with_source(named_containers)
@@ -921,8 +1017,32 @@ class ModMatchingContext:
                 "fileName": archive_name,
                 "format": Path(archive_name).suffix.lstrip(".").casefold(),
             }
+            if archive_file_size is not None:
+                archive_record["sizeBytes"] = archive_file_size
+        archive_hash = None
+        for container_path, container in named_containers:
+            archive_value = container.get("archive") if isinstance(container.get("archive"), dict) else {}
+            nested_identifiers = container.get("identifiers") if isinstance(container.get("identifiers"), dict) else {}
+            hash_candidates = (
+                (archive_value.get("hash"), f"{container_path}.archive.hash"),
+                (container.get("archiveHash"), f"{container_path}.archiveHash"),
+            )
+            for candidate_hash, candidate_source in hash_candidates:
+                if candidate_hash in (None, ""):
+                    continue
+                archive_hash = _normalized_archive_hash(candidate_hash)
+                if archive_hash:
+                    archive_record["hash"] = archive_hash
+                    archive_record["hashAlgorithm"] = "xxHash64"
+                    archive_record["hashEncoding"] = "base64"
+                    archive_hash_source = candidate_source
+                    break
+            if archive_hash:
+                break
+        else:
+            archive_hash_source = None
         identifiers: dict[str, Any] = {}
-        identifier_sources: dict[str, str | None] = {"nexus_mod_id": None, "file_id": None, "vortex_mod_id": None}
+        identifier_sources: dict[str, str | None] = {"nexus_mod_id": None, "file_id": None}
 
         def first_identifier(direct_fields: tuple[str, ...], nested_fields: tuple[str, ...]) -> tuple[str | None, str | None]:
             for container_path, container in named_containers:
@@ -935,11 +1055,6 @@ class ModMatchingContext:
                     value = _positive_id(nested.get(field))
                     if value:
                         return value, f"{container_path}.identifiers.{field}"
-                other = nested.get("other") if isinstance(nested.get("other"), dict) else {}
-                if "vortexModKey" in nested_fields:
-                    value = str(other.get("vortexModKey") or nested.get("vortexModKey") or "").strip()
-                    if value:
-                        return value, f"{container_path}.identifiers.other.vortexModKey"
                 metadata = container.get("metadata") if isinstance(container.get("metadata"), dict) else {}
                 for field in nested_fields:
                     value = _positive_id(metadata.get(field))
@@ -952,9 +1067,6 @@ class ModMatchingContext:
         )
         file_id, identifier_sources["file_id"] = first_identifier(
             ("nexusFileId", "fileId"), ("nexusFileId", "fileId"),
-        )
-        vortex_id, identifier_sources["vortex_mod_id"] = first_identifier(
-            ("vortexModKey",), ("vortexModKey",),
         )
         game_id = None
         game_id_source = None
@@ -990,21 +1102,6 @@ class ModMatchingContext:
         if game_id:
             identifiers.setdefault("other", {})["gameId"] = game_id
 
-        # reference.id remains an opt-in matcher field. If selected and no
-        # enriched target key is available, the native pointer may supply it.
-        if self._vortex_mod_id_selected and not vortex_id:
-            payload = rule.get("rule") if isinstance(rule.get("rule"), dict) else rule
-            reference = payload.get("reference") if isinstance(payload, dict) else None
-            if isinstance(reference, (str, int)):
-                raw_vortex_id = reference
-            else:
-                raw_vortex_id = reference.get("id") if isinstance(reference, dict) else None
-            vortex_id = str(raw_vortex_id or "").strip() or None
-            if vortex_id:
-                identifier_sources["vortex_mod_id"] = "rule.reference.id (read because vortex_mod_id filter is selected)"
-        if self._vortex_mod_id_selected and vortex_id:
-            identifiers.setdefault("other", {})["vortexModKey"] = vortex_id
-
         # logicalFileName / fileExpression are source-provided descriptive fields.
         # They are used as names only when explicit name fields are absent.
         if not name:
@@ -1012,12 +1109,18 @@ class ModMatchingContext:
             if name and any(char in name for char in "*?[]{}|^$()+"):
                 name, name_source = None, None
 
-        source_fields = {
+        source_fields_unordered = {
             "name": {"value": name, **trace_source("name", name_source)},
             "version": {"value": version, **trace_source("version", version_source)},
             "archive_filename": {
                 "value": archive_name or None, "format": archive_record.get("format"),
                 **trace_source("archive_filename", archive_source),
+            },
+            "archive_file_size": {
+                "value": archive_file_size, **trace_source("archive_file_size", archive_size_source),
+            },
+            "archive_hash": {
+                "value": archive_hash, **trace_source("archive_hash", archive_hash_source),
             },
             "nexus_mod_id": {
                 "value": nexus_id, **trace_source("nexus_mod_id", identifier_sources["nexus_mod_id"]),
@@ -1025,13 +1128,8 @@ class ModMatchingContext:
             "file_id": {
                 "value": file_id, **trace_source("file_id", identifier_sources["file_id"]),
             },
-            "vortex_mod_id": {
-                "value": vortex_id,
-                **trace_source("vortex_mod_id", identifier_sources["vortex_mod_id"]),
-                "selected": self._vortex_mod_id_selected,
-                "usedForMatching": bool(self._vortex_mod_id_selected and vortex_id),
-            },
         }
+        source_fields = {field: source_fields_unordered[field] for field in MATCH_FIELD_ORDER}
         self.last_rule_descriptor_diagnostics = {
             "state": "rule_fields_extracted",
             "sourceFields": source_fields,
@@ -1055,8 +1153,10 @@ class ModMatchingContext:
 
     def _candidate_keys_for_filter(
         self, filter_key: str, source_name: str, source_version: str,
-        source_archive: tuple[str, str] | None, source_mod_id: str | None, source_file_id: str | None,
-        source_vortex_mod_id: str | None, source_game_id: str | None = None,
+        source_archive: tuple[str, str] | None, source_archive_hash: str | None,
+        source_archive_file_size: int | None,
+        source_mod_id: str | None, source_file_id: str | None,
+        source_game_id: str | None = None,
     ) -> set[str]:
         if filter_key == "name":
             return set(self._name_index.get(source_name, set())) if source_name else set()
@@ -1076,23 +1176,36 @@ class ModMatchingContext:
             # Archive-name matching is exact and independent. A version is an
             # additional criterion only when the user also selected Version.
             return set(self._archive_index.get(source_archive, set()))
+        if filter_key == "archive_file_size":
+            normalized_size = _normalized_archive_file_size(source_archive_file_size)
+            return set(self._archive_size_index.get(normalized_size, set())) if normalized_size is not None else set()
+        if filter_key == "archive_hash":
+            normalized_hash = _normalized_archive_hash(source_archive_hash)
+            return set(self._archive_hash_index.get(normalized_hash, set())) if normalized_hash else set()
         if filter_key == "nexus_mod_id":
             return set(self._nexus_index.get(source_mod_id, set())) if source_mod_id else set()
         if filter_key == "file_id":
             if not source_file_id:
                 return set()
+            candidates = set(self._file_index.get(source_file_id, set()))
             if source_game_id:
-                return set(self._game_file_index.get((source_game_id, source_file_id), set()))
-            return set(self._file_index.get(source_file_id, set()))
-        if filter_key == "vortex_mod_id":
-            return set(self._vortex_mod_id_index.get(source_vortex_mod_id, set())) if source_vortex_mod_id else set()
+                # Prefer game-scoped knowledge, but do not discard a valid
+                # target whose game ID is absent from its local mod record.
+                # The configured Nexus File ID + Nexus Mod ID row provides
+                # the second independent identity check for this case.
+                candidates = {
+                    key for key in candidates
+                    if not self._targets.get(key, {}).get("game_id")
+                    or self._targets.get(key, {}).get("game_id") == source_game_id
+                }
+            return candidates
         return set()
 
     def _candidate_diagnostic(
         self, target_key: str, *, active_profile_keys: set[str] | None,
         mapped_target_keys: set[str] | None,
     ) -> dict[str, Any]:
-        """Describe all six target fields for diagnostics only."""
+        """Describe the portable target fields for diagnostics only."""
         entry = self._targets.get(target_key, {})
         payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
         extensions = payload.get("extensions") if isinstance(payload.get("extensions"), dict) else {}
@@ -1116,11 +1229,28 @@ class ModMatchingContext:
                 "source": field_sources.get("version"),
             },
             "archive_filename": {
-                "value": entry.get("archive_file_name") or None,
+                "value": ((entry.get("archive_file_metadata") or {}).get("fileName")
+                          if isinstance(entry.get("archive_file_metadata"), dict)
+                          else entry.get("archive_file_name")) or None,
                 "format": entry.get("archive_format"),
                 "usable": entry.get("archive") is not None,
                 "selectedForMatching": "archive_filename" in selected_fields,
                 "source": field_sources.get("archive_filename"),
+            },
+            "archive_file_size": {
+                "value": ((entry.get("archive_file_metadata") or {}).get("sizeBytes")
+                          if isinstance(entry.get("archive_file_metadata"), dict)
+                          else entry.get("archive_file_size")),
+                "unit": "bytes",
+                "usable": entry.get("archive_file_size") is not None,
+                "selectedForMatching": "archive_file_size" in selected_fields,
+                "source": field_sources.get("archive_file_size"),
+            },
+            "archive_hash": {
+                "value": entry.get("archive_hash"),
+                "usable": bool(entry.get("archive_hash")),
+                "selectedForMatching": "archive_hash" in selected_fields,
+                "source": field_sources.get("archive_hash"),
             },
             "nexus_mod_id": {
                 "value": entry.get("nexus_mod_id"),
@@ -1134,13 +1264,8 @@ class ModMatchingContext:
                 "automaticallyUsedForIdentity": "file_id" in self._last_automatic_identity_fields,
                 "source": field_sources.get("file_id"),
             },
-            "vortex_mod_id": {
-                "value": entry.get("vortex_mod_id"),
-                "selectedForMatching": "vortex_mod_id" in selected_fields,
-                "automaticallyUsedForIdentity": "vortex_mod_id" in self._last_automatic_identity_fields,
-                "source": field_sources.get("vortex_mod_id"),
-            },
         }
+        matching_fields = {field: matching_fields[field] for field in MATCH_FIELD_ORDER}
         return {
             "key": target_key,
             "name": (entry.get("name_values") or [None])[0],
@@ -1151,10 +1276,11 @@ class ModMatchingContext:
                                 or attrs.get("fileName")),
             "nexusModId": entry.get("nexus_mod_id") or identifiers.get("nexusModId") or attrs.get("modId"),
             "nexusFileId": entry.get("file_id") or identifiers.get("nexusFileId") or attrs.get("fileId"),
+            "archiveHash": entry.get("archive_hash"),
+            "archiveFileSizeBytes": entry.get("archive_file_size"),
             "gameId": entry.get("game_id"),
             "primary": entry.get("file_is_primary"),
             "primaryFileSource": entry.get("primary_file_source"),
-            "vortexModId": entry.get("vortex_mod_id"),
             "matchingFields": matching_fields,
             "fieldSources": deepcopy(field_sources),
             "activeProfileMember": (target_key in active_profile_keys
@@ -1173,19 +1299,19 @@ class ModMatchingContext:
         """
         archive = source_record.get("archive") if isinstance(source_record.get("archive"), dict) else {}
         identifiers = source_record.get("identifiers") if isinstance(source_record.get("identifiers"), dict) else {}
-        other = identifiers.get("other") if isinstance(identifiers.get("other"), dict) else {}
         extensions = source_record.get("extensions") if isinstance(source_record.get("extensions"), dict) else {}
         bridge = extensions.get("transferBridge") if isinstance(extensions.get("transferBridge"), dict) else {}
         identity = bridge.get("matchingIdentity") if isinstance(bridge.get("matchingIdentity"), dict) else {}
-        direct_vortex = self._source_vortex_mod_id(source_record)
+        source_archive_hash = _normalized_archive_hash(archive.get("hash"))
         values = {
             "name": source_record.get("name"),
             "version": source_record.get("version"),
             "archive_filename": archive.get("fileName"),
             "archive_format": archive.get("format"),
+            "archive_hash": source_archive_hash,
+            "archive_file_size": archive.get("sizeBytes"),
             "nexus_mod_id": identifiers.get("nexusModId"),
             "file_id": identifiers.get("nexusFileId"),
-            "vortex_mod_id": (identifiers.get("vortexModKey") or other.get("vortexModKey") or direct_vortex),
         }
         for field in tuple(values):
             if identity.get(field) not in (None, ""):
@@ -1200,17 +1326,26 @@ class ModMatchingContext:
             "version": "version",
             "archive_filename": "archive",
             "archive_format": "archive",
+            "archive_hash": "archive",
+            "archive_file_size": "archive",
             "nexus_mod_id": "identifiers",
             "file_id": "identifiers",
-            "vortex_mod_id": "identifiers",
         }
         for field, selection_key in field_groups.items():
             if selection_key in matching_selection and not bool(matching_selection.get(selection_key)):
                 values[field] = None
-        return values
+        # An already stored physical archive hash is included when Archive
+        # metadata is enabled. Calculate Archive file Hash only controls a new
+        # hash pass when no suitable hash is already available. File size has
+        # its own inclusion/calculation checkbox.
+        if "calculate_archive_file_size" in matching_selection and not bool(
+            matching_selection.get("calculate_archive_file_size")
+        ):
+            values["archive_file_size"] = None
+        return {key: value for key, value in values.items() if value not in (None, "")}
 
     def _source_matching_field_diagnostics(self, source_record: dict[str, Any]) -> dict[str, Any]:
-        """Expose the exact six values consumed by find_candidates()."""
+        """Expose the exact configured values consumed by find_candidates()."""
         source_fields_meta = source_record.get("mvtbMatchingTrace") if isinstance(source_record.get("mvtbMatchingTrace"), dict) else {}
         source_fields_meta = source_fields_meta.get("sourceFields") if isinstance(source_fields_meta.get("sourceFields"), dict) else {}
         values = self._source_matching_values(source_record)
@@ -1219,19 +1354,26 @@ class ModMatchingContext:
             "name": "record.name",
             "version": "record.version",
             "archive_filename": "record.archive.fileName",
+            "archive_hash": "record.archive.hash",
+            "archive_file_size": "record.archive.sizeBytes (exact bytes)",
             "nexus_mod_id": "record.identifiers.nexusModId",
             "file_id": "record.identifiers.nexusFileId",
-            "vortex_mod_id": "record.identifiers.other.vortexModKey / preserved Vortex provenance",
         }
         selected = {field for row in self.rows for field in row}
         result: dict[str, Any] = {}
         for field in MATCH_FIELD_ORDER:
             metadata = source_fields_meta.get(field) if isinstance(source_fields_meta.get(field), dict) else {}
-            actual_value = values[field]
+            actual_value = values.get(field)
             metadata_value = metadata.get("value")
             if field == "archive_filename":
                 fmt = values.get("archive_format") or (Path(str(actual_value)).suffix.lstrip(".") if actual_value else None)
                 usable = _archive_identity(actual_value, fmt) is not None
+            elif field == "archive_hash":
+                fmt = "xxHash64 / Base64"
+                usable = _normalized_archive_hash(actual_value) is not None
+            elif field == "archive_file_size":
+                fmt = "bytes"
+                usable = _normalized_archive_file_size(actual_value) is not None
             else:
                 fmt = None
                 usable = actual_value not in (None, "")
@@ -1260,7 +1402,7 @@ class ModMatchingContext:
         return result
 
     def target_catalog_field_coverage(self) -> dict[str, Any]:
-        """Summarize whether the same six fields are populated on destination records."""
+        """Summarize whether portable fields are populated on destination records."""
         total = len(self._targets)
         fields: dict[str, Any] = {}
         for field in MATCH_FIELD_ORDER:
@@ -1273,12 +1415,14 @@ class ModMatchingContext:
                     has_value = bool(entry.get("version"))
                 elif field == "archive_filename":
                     has_value = bool(entry.get("archive_file_name"))
+                elif field == "archive_hash":
+                    has_value = bool(entry.get("archive_hash"))
+                elif field == "archive_file_size":
+                    has_value = entry.get("archive_file_size") is not None
                 elif field == "nexus_mod_id":
                     has_value = bool(entry.get("nexus_mod_id"))
                 elif field == "file_id":
                     has_value = bool(entry.get("file_id"))
-                else:
-                    has_value = bool(entry.get("vortex_mod_id"))
                 if has_value:
                     available += 1
                     source = str((entry.get("field_sources") or {}).get(field) or "source_not_tagged")
@@ -1289,19 +1433,21 @@ class ModMatchingContext:
                 "missing": max(0, total - available),
                 "sourceBreakdown": sources,
                 "selectedForMatching": any(field in row for row in self.rows),
-                "automaticallyUsedForIdentity": field == "file_id",
+                "automaticallyUsedForIdentity": False,
             }
-        game_file_identity = sum(
-            1 for entry in self._targets.values()
-            if entry.get("game_id") and entry.get("file_id")
-        )
         return {
             "targetCount": total,
             "fields": fields,
             "gameFileIdentity": {
-                "available": game_file_identity,
-                "missing": max(0, total - game_file_identity),
-                "key": "gameId+fileId",
+                "available": sum(
+                    1 for entry in self._targets.values()
+                    if entry.get("game_id") and entry.get("nexus_mod_id") and entry.get("file_id")
+                ),
+                "missing": max(0, total - sum(
+                    1 for entry in self._targets.values()
+                    if entry.get("game_id") and entry.get("nexus_mod_id") and entry.get("file_id")
+                )),
+                "key": "gameId+nexusModId+nexusFileId",
             },
         }
 
@@ -1417,7 +1563,7 @@ class ModMatchingContext:
         relationship_pointer: Any = None, descriptor_state: str | None = None,
         evaluated: bool = True,
     ) -> None:
-        """Log all six fields and per-filter target values for one rule reference."""
+        """Log portable fields and per-filter target values for one rule reference."""
         active_logger = logger or self.logger
         if active_logger is None:
             return
@@ -1451,17 +1597,38 @@ class ModMatchingContext:
             "ownerSource": owner,
             "ownerDestination": owner_target,
             "ruleType": rule_type,
-            # This identifies the original relationship only; it is never an
-            # implicit matching field. See sourceFields.vortex_mod_id.selected.
+            # Native relationship references are kept separate from the
+            # portable metadata fields used for candidate matching.
             "relationshipPointer": relationship_pointer,
             "descriptorState": descriptor_state,
-            "vortexModIdFilterSelected": self._vortex_mod_id_selected,
+            "localVortexModKeyUsedForMatching": False,
             "matcher": snapshot,
         }
         active_logger.debug(
-            "DEPENDENCY-RULE SIX-FIELD MATCH TRACE: %s",
+            "DEPENDENCY-RULE PORTABLE-FIVE-FIELD MATCH TRACE: %s",
             json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
         )
+
+    def settle_ambiguity(self, resolved: bool, target: str | None = None) -> None:
+        """Finish a search with ``defer_ambiguity_warning`` after the FOMOD comparison.
+
+        The warning is written only when several targets are still possible.
+        """
+        pending, self._deferred_ambiguity = self._deferred_ambiguity, None
+        if pending is None:
+            return
+        active_logger, source_name, candidates, warn = pending
+        if not resolved:
+            warn()
+        elif target:
+            active_logger.info(
+                "FOMOD choice decided between several matching mods: source=%r target=%s candidates=%s",
+                source_name, target, candidates,
+            )
+        else:
+            active_logger.info(
+                "Several mods match, but none has this FOMOD choice: source=%r candidates=%s", source_name, candidates,
+            )
 
     def find_candidates_across_rows(
         self,
@@ -1469,24 +1636,23 @@ class ModMatchingContext:
         *,
         logger: logging.Logger | None = None,
         target_label: str = "manager",
-        allow_automatic_identity: bool = False,
+        active_profile_keys: set[str] | None = None,
+        mapped_target_keys: set[str] | None = None,
+        native_reference: dict[str, Any] | None = None,
+        defer_ambiguity_warning: bool = False,
     ) -> list[tuple[str, Any]]:
-        """Evaluate every configured OR row and return the union of matches.
+        """Evaluate every configured portable Mod Matching OR row.
 
-        This strict variant is used by both transfer directions when choosing
-        an existing destination mod. Filters inside one row are AND; every configured row
-        is evaluated as an OR alternative. A target found by any row is retained
-        in the union. By default no Nexus/file-ID shortcut or saved Vortex-key
-        identity pass is applied; MO2 -> Vortex may explicitly enable the
-        validated identity-first path with ``allow_automatic_identity``. When
-        multiple targets share a game-scoped File ID, an available Nexus Mod ID
-        is used to exclude known cross-mod collisions without stripping or
-        rewriting any source name.
+        Filters within a row are AND; all configured rows are OR. Local Vortex
+        mod keys, relationship pointer IDs, and implicit Game ID + File ID
+        shortcuts never create or disambiguate a match. A native archive MD5
+        may still disambiguate an already matched candidate group when the
+        caller supplies that separate archive evidence.
 
-        More than one distinct target across all rows is an ambiguity, even if an
-        earlier row alone would have produced one result. That prevents a
-        weaker fallback row (for example Archive Filename) from being ignored.
+        With ``defer_ambiguity_warning`` the caller must call
+        ``settle_ambiguity`` once the FOMOD choices were compared.
         """
+        self._deferred_ambiguity = None
         self.last_candidate_result = []
         self.last_ambiguous_candidates = []
         self._last_automatic_identity_fields = set()
@@ -1498,10 +1664,10 @@ class ModMatchingContext:
         self.last_row_diagnostics = []
         self.last_row_filter_candidate_keys = []
         self.last_candidate_diagnostics = []
-        duplicate_download_to_installed: dict[str, str] = {}
+        self.last_outcome = "no_configured_matching_row"
         if not isinstance(source_record, dict):
-            self.last_outcome = "source_descriptor_unresolved"
             self.last_source_matching_fields = {}
+            self.last_outcome = "source_descriptor_unresolved"
             return []
 
         active_logger = logger or self.logger
@@ -1513,533 +1679,100 @@ class ModMatchingContext:
         source_archive = _archive_identity(
             matching_values.get("archive_filename"), matching_values.get("archive_format")
         )
+        source_archive_hash = _normalized_archive_hash(matching_values.get("archive_hash"))
+        source_archive_file_size = _normalized_archive_file_size(matching_values.get("archive_file_size"))
         source_mod_id = _positive_id(matching_values.get("nexus_mod_id"))
         source_file_id = _positive_id(matching_values.get("file_id"))
         source_game_id = _record_game_id(source_record) or self.game_id
         self._last_source_game_id = source_game_id
         self._last_source_file_id = source_file_id
-        source_vortex_mod_id = (str(matching_values.get("vortex_mod_id") or "").strip() or None)
-
-        def mark_identity_field(field: str) -> None:
-            """Record that an available identity field was really queried."""
-            if field not in MATCH_FIELD_ORDER:
-                return
-            diagnostic = self.last_source_matching_fields.get(field)
-            if isinstance(diagnostic, dict):
-                diagnostic["usedForMatching"] = bool(diagnostic.get("selectedForMatching") or diagnostic.get("available"))
-                diagnostic["automaticallyUsedForIdentity"] = bool(diagnostic.get("available"))
-            if diagnostic and diagnostic.get("available"):
-                self._last_automatic_identity_fields.add(field)
-
-        def mark_configured_field(field: str) -> None:
-            """Mark a configured field only when its matching row is evaluated."""
-            diagnostic = self.last_source_matching_fields.get(field)
-            if isinstance(diagnostic, dict) and diagnostic.get("available"):
-                diagnostic["usedForMatching"] = True
-
-        automatic_attempts: list[dict[str, Any]] = []
-        if allow_automatic_identity:
-            # First consult the preserved native Vortex key, when available.
-            # It is accepted only if all overlapping identity fields agree.
-            # If a game+file identity exists, it must independently identify
-            # exactly this same target; duplicated file identities remain
-            # ambiguous and are never resolved by choosing the preserved key.
-            key_candidates = (
-                set(self._vortex_mod_id_index.get(source_vortex_mod_id, set()))
-                if source_vortex_mod_id else set()
-            )
-            # Vortex persistent.mods keys are the canonical native mod keys.
-            if source_vortex_mod_id and source_vortex_mod_id in self._targets:
-                key_candidates.add(source_vortex_mod_id)
-            if source_vortex_mod_id:
-                mark_identity_field("vortex_mod_id")
-                if key_candidates and source_mod_id:
-                    mark_identity_field("nexus_mod_id")
-                if key_candidates and source_file_id:
-                    # The File ID is also checked as an overlapping identity
-                    # field when the preserved Vortex key is present, even if
-                    # no complete gameId+fileId lookup can be performed.
-                    mark_identity_field("file_id")
-                if not key_candidates:
-                    automatic_attempts.append({
-                        "method": "preservedVortexModKey",
-                        "attempted": True,
-                        "sourceVortexModKey": source_vortex_mod_id,
-                        "candidateKeys": [],
-                        "resolved": False,
-                        "reason": "preserved_vortex_mod_key_not_found",
-                    })
-            key_conflicts: dict[str, list[str]] = {}
-            for candidate_key in sorted(key_candidates, key=lambda item: self._target_order_index[item]):
-                target_entry = self._targets.get(candidate_key, {})
-                conflicts: list[str] = []
-                target_game_id = target_entry.get("game_id")
-                target_mod_id = target_entry.get("nexus_mod_id")
-                target_file_id = target_entry.get("file_id")
-                if source_game_id and target_game_id and source_game_id != target_game_id:
-                    conflicts.append("game_id")
-                if source_mod_id and target_mod_id and source_mod_id != target_mod_id:
-                    conflicts.append("nexus_mod_id")
-                if source_file_id and target_file_id and source_file_id != target_file_id:
-                    conflicts.append("nexus_file_id")
-                if conflicts:
-                    key_conflicts[candidate_key] = conflicts
-
-            game_file_candidates: set[str] = set()
-            raw_game_file_candidates: set[str] = set()
-            file_identity_nexus_mod_conflicts: dict[str, list[str]] = {}
-            file_identity_unknown_mod_id_candidates: set[str] = set()
-            file_identity_exact_mod_id_candidates: set[str] = set()
-            if source_game_id and source_file_id:
-                mark_identity_field("file_id")
-                raw_game_file_candidates = set(
-                    self._game_file_index.get((source_game_id, source_file_id), set())
-                )
-                if source_mod_id and raw_game_file_candidates:
-                    mark_identity_field("nexus_mod_id")
-                    for candidate_key in raw_game_file_candidates:
-                        target_mod_id = self._targets.get(candidate_key, {}).get("nexus_mod_id")
-                        if not target_mod_id:
-                            file_identity_unknown_mod_id_candidates.add(candidate_key)
-                        elif target_mod_id == source_mod_id:
-                            file_identity_exact_mod_id_candidates.add(candidate_key)
-                        else:
-                            file_identity_nexus_mod_conflicts[candidate_key] = ["nexus_mod_id"]
-
-                    # Nexus File IDs are scoped by the game and can collide in
-                    # imported/legacy catalogs. When the source Mod ID is also
-                    # known, use it to disambiguate candidates sharing the same
-                    # game+file pair. Known different Mod IDs are excluded;
-                    # candidates missing their Mod ID remain possible and keep
-                    # the result ambiguous when an exact-ID candidate exists.
-                    if file_identity_exact_mod_id_candidates:
-                        game_file_candidates = (
-                            set(file_identity_exact_mod_id_candidates)
-                            | set(file_identity_unknown_mod_id_candidates)
-                        )
-                    elif file_identity_unknown_mod_id_candidates:
-                        game_file_candidates = set(file_identity_unknown_mod_id_candidates)
-                    else:
-                        game_file_candidates = set()
-                else:
-                    game_file_candidates = set(raw_game_file_candidates)
-
-            # A preserved key can be stale after a Vortex-side storage-key
-            # change. If the key points at a different record but the exact
-            # game+file identity has one unique, internally consistent target,
-            # prefer that canonical file identity and retain the stale-key
-            # discrepancy in the diagnostics. A repeated numeric File ID is
-            # acceptable only when Nexus Mod ID disambiguation leaves one
-            # verified candidate; duplicates that remain eligible stay ambiguous.
-            if (key_candidates and len(game_file_candidates) == 1
-                    and next(iter(game_file_candidates)) not in key_candidates):
-                exact_file_key = next(iter(game_file_candidates))
-                stale_key_conflicts: dict[str, list[str]] = {}
-                for stale_key in key_candidates:
-                    stale_entry = self._targets.get(stale_key, {})
-                    conflict_fields: list[str] = []
-                    if source_game_id and stale_entry.get("game_id") and stale_entry.get("game_id") != source_game_id:
-                        conflict_fields.append("game_id")
-                    if source_mod_id and stale_entry.get("nexus_mod_id") and stale_entry.get("nexus_mod_id") != source_mod_id:
-                        conflict_fields.append("nexus_mod_id")
-                    if source_file_id and stale_entry.get("file_id") and stale_entry.get("file_id") != source_file_id:
-                        conflict_fields.append("nexus_file_id")
-                    stale_key_conflicts[stale_key] = conflict_fields or ["key_does_not_match_exact_game_file_target"]
-                automatic_attempts.append({
-                    "method": "preservedVortexModKey",
-                    "attempted": True,
-                    "sourceVortexModKey": source_vortex_mod_id,
-                    "candidateKeys": sorted(key_candidates, key=lambda item: self._target_order_index[item]),
-                    "resolved": False,
-                    "reason": "preserved_key_stale_exact_game_file_identity_available",
-                    "identityConflicts": stale_key_conflicts,
-                    "staleKeyCandidateDetails": [
-                        self._candidate_diagnostic(
-                            key, active_profile_keys=None, mapped_target_keys=None,
-                        ) for key in sorted(key_candidates, key=lambda item: self._target_order_index[item])[:20]
-                    ],
-                    "supersededBy": exact_file_key,
-                })
-                key_candidates = set()
-
-            if key_candidates:
-                identity_conflicts = deepcopy(key_conflicts)
-                # Exact Vortex key and Nexus file identity must converge on
-                # the same record whenever both are available in the target.
-                if len(game_file_candidates) > 1:
-                    automatic_attempts.append({
-                        "method": "preservedVortexModKey+gameId+fileId",
-                        "attempted": True,
-                        "sourceVortexModKey": source_vortex_mod_id,
-                        "sourceGameId": source_game_id,
-                        "sourceFileId": source_file_id,
-                        "candidateKeys": sorted(game_file_candidates, key=lambda item: self._target_order_index[item]),
-                        "preservedKeyCandidateKeys": sorted(key_candidates, key=lambda item: self._target_order_index[item]),
-                        "resolved": False,
-                        "reason": "duplicate_game_file_identity",
-                    })
-                    self.last_identity_resolution = "identity_not_unique"
-                    self.last_identity_disambiguation = {
-                        **deepcopy(automatic_attempts[-1]),
-                        "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    }
-                    self.last_match_row = 0
-                    self.last_match_filters = ["vortex_mod_id", "gameId", "file_id"]
-                    self.last_ambiguous = True
-                    self.last_outcome = "ambiguous_matching_result"
-                    self.last_ambiguous_candidates = [
-                        (key, self._targets[key]["payload"])
-                        for key in sorted(game_file_candidates, key=lambda item: self._target_order_index[item])
-                        if key in self._targets
-                    ]
-                    self.last_row_diagnostics = [{
-                        "row": 0,
-                        "filters": ["vortex_mod_id", "gameId", "file_id"],
-                        "automaticIdentityPass": True,
-                        "identityResolution": deepcopy(automatic_attempts[-1]),
-                        "identityConflicts": identity_conflicts,
-                        "candidateKeys": [item[0] for item in self.last_ambiguous_candidates],
-                        "intersectionCandidateCount": len(self.last_ambiguous_candidates),
-                        "sourceFields": deepcopy(self.last_source_matching_fields),
-                    }]
-                    self.last_candidate_result = []
-                    self.last_candidate_diagnostics = [
-                        self._candidate_diagnostic(key, active_profile_keys=None, mapped_target_keys=None)
-                        for key, _payload in self.last_ambiguous_candidates[:20]
-                    ]
-                    return []
-
-                if game_file_candidates:
-                    exact_file_key = next(iter(game_file_candidates))
-                    if exact_file_key not in key_candidates:
-                        identity_conflicts[exact_file_key] = ["preserved_vortex_key_disagrees_with_game_file_identity"]
-                    elif key_conflicts.get(exact_file_key):
-                        pass
-                    else:
-                        key_candidates = {exact_file_key}
-
-                if len(key_candidates) == 1 and not identity_conflicts:
-                    target_key = next(iter(key_candidates))
-                    identity_result = {
-                        "method": "preservedVortexModKey",
-                        "attempted": True,
-                        "sourceVortexModKey": source_vortex_mod_id,
-                        "sourceGameId": source_game_id,
-                        "sourceNexusModId": source_mod_id,
-                        "sourceFileId": source_file_id,
-                        "preservedKeyCandidateKeys": [target_key],
-                        "gameFileCandidateKeys": sorted(game_file_candidates, key=lambda item: self._target_order_index[item]),
-                        "resolved": True,
-                        "reason": "unique_verified_preserved_vortex_mod_key",
-                    }
-                    automatic_attempts.append(identity_result)
-                    self.last_identity_resolution = "preservedVortexModKey"
-                    self.last_identity_disambiguation = {
-                        **deepcopy(identity_result),
-                        "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    }
-                    self.last_match_row = 0
-                    self.last_match_filters = ["vortex_mod_id"]
-                    self.last_outcome = "matched"
-                    self.last_candidate_result = [(target_key, self._targets[target_key]["payload"])]
-                    self.last_row_diagnostics = [{
-                        "row": 0,
-                        "filters": ["vortex_mod_id"],
-                        "automaticIdentityPass": True,
-                        "identityResolution": deepcopy(identity_result),
-                        "filterCandidateCounts": {"vortex_mod_id": len(key_candidates)},
-                        "intersectionCandidateCount": 1,
-                        "candidateKeys": [target_key],
-                        "sourceFields": deepcopy(self.last_source_matching_fields),
-                        "candidates": [self._candidate_diagnostic(
-                            target_key, active_profile_keys=None, mapped_target_keys=None,
-                        )],
-                    }]
-                    self.last_candidate_diagnostics = list(self.last_row_diagnostics[0]["candidates"])
-                    if active_logger:
-                        active_logger.info(
-                            "Mod Matching FOUND by verified preserved Vortex key for %s: source=%r target=%r",
-                            target_label, source_name, target_key,
-                        )
-                    return list(self.last_candidate_result)
-
-                if identity_conflicts:
-                    identity_result = {
-                        "method": "preservedVortexModKey",
-                        "attempted": True,
-                        "sourceVortexModKey": source_vortex_mod_id,
-                        "sourceGameId": source_game_id,
-                        "sourceNexusModId": source_mod_id,
-                        "sourceFileId": source_file_id,
-                        "preservedKeyCandidateKeys": sorted(key_candidates, key=lambda item: self._target_order_index[item]),
-                        "gameFileCandidateKeys": sorted(game_file_candidates, key=lambda item: self._target_order_index[item]),
-                        "identityConflicts": identity_conflicts,
-                        "resolved": False,
-                        "reason": "preserved_vortex_key_identity_conflict",
-                    }
-                    automatic_attempts.append(identity_result)
-                    self.last_identity_resolution = "preservedVortexModKey"
-                    self.last_identity_disambiguation = {
-                        **deepcopy(identity_result),
-                        "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    }
-                    self.last_match_row = 0
-                    self.last_match_filters = ["vortex_mod_id"]
-                    self.last_outcome = "preserved_vortex_key_identity_conflict"
-                    self.last_row_diagnostics = [{
-                        "row": 0,
-                        "filters": ["vortex_mod_id"],
-                        "automaticIdentityPass": True,
-                        "identityResolution": deepcopy(identity_result),
-                        "identityConflicts": identity_conflicts,
-                        "candidateKeys": sorted(key_candidates, key=lambda item: self._target_order_index[item]),
-                        "intersectionCandidateCount": len(key_candidates),
-                        "sourceFields": deepcopy(self.last_source_matching_fields),
-                    }]
-                    self.last_candidate_diagnostics = [
-                        self._candidate_diagnostic(key, active_profile_keys=None, mapped_target_keys=None)
-                        for key in sorted(key_candidates, key=lambda item: self._target_order_index[item])[:20]
-                    ]
-                    self.last_row_diagnostics[0]["candidates"] = deepcopy(self.last_candidate_diagnostics)
-                    if active_logger:
-                        active_logger.warning(
-                            "Preserved Vortex key conflicts with destination identity for %s: source=%r conflicts=%s",
-                            target_label, source_name, identity_conflicts,
-                            extra=mod_issue_group_extra(
-                                "Vortex identity conflict", [source_name],
-                                issue="A preserved Vortex mod key conflicts with destination identity.",
-                                details=f"Target: {target_label}; conflicting identity records: {len(identity_conflicts)}.",
-                            ),
-                        )
-                    return []
-
-                # A key may resolve to multiple Vortex records if provenance is
-                # duplicated. Do not select one arbitrarily.
-                identity_result = {
-                    "method": "preservedVortexModKey",
-                    "attempted": True,
-                    "sourceVortexModKey": source_vortex_mod_id,
-                    "preservedKeyCandidateKeys": sorted(key_candidates, key=lambda item: self._target_order_index[item]),
-                    "resolved": False,
-                    "reason": "identity_not_unique",
-                }
-                automatic_attempts.append(identity_result)
-                self.last_identity_resolution = "preservedVortexModKey"
-                self.last_identity_disambiguation = {
-                    **deepcopy(identity_result),
-                    "automaticIdentityChecks": deepcopy(automatic_attempts),
-                }
-                self.last_match_row = 0
-                self.last_match_filters = ["vortex_mod_id"]
-                self.last_ambiguous = True
-                self.last_outcome = "ambiguous_matching_result"
-                self.last_ambiguous_candidates = [
-                    (key, self._targets[key]["payload"])
-                    for key in sorted(key_candidates, key=lambda item: self._target_order_index[item])
-                    if key in self._targets
-                ]
-                self.last_row_diagnostics = [{
-                    "row": 0, "filters": ["vortex_mod_id"],
-                    "automaticIdentityPass": True,
-                    "identityResolution": deepcopy(identity_result),
-                    "candidateKeys": [item[0] for item in self.last_ambiguous_candidates],
-                    "intersectionCandidateCount": len(self.last_ambiguous_candidates),
-                    "sourceFields": deepcopy(self.last_source_matching_fields),
-                }]
-                self.last_candidate_result = []
-                return []
-
-            if source_game_id and source_file_id:
-                # Include known Mod-ID collisions in the diagnostics even
-                # though those records are excluded from the eligible set.
-                file_conflicts = deepcopy(file_identity_nexus_mod_conflicts)
-                candidate_keys = sorted(game_file_candidates, key=lambda item: self._target_order_index[item])
-                conflicting_keys = sorted(file_identity_nexus_mod_conflicts, key=lambda item: self._target_order_index[item])
-                raw_candidate_keys = sorted(raw_game_file_candidates, key=lambda item: self._target_order_index[item])
-                identity_result = {
-                    "method": "gameId+fileId",
-                    "attempted": True,
-                    "sourceGameId": source_game_id,
-                    "sourceNexusModId": source_mod_id,
-                    "sourceFileId": source_file_id,
-                    "rawCandidateKeys": raw_candidate_keys,
-                    "candidateKeys": candidate_keys,
-                    "exactNexusModIdCandidateKeys": sorted(
-                        file_identity_exact_mod_id_candidates,
-                        key=lambda item: self._target_order_index[item],
-                    ),
-                    "unknownNexusModIdCandidateKeys": sorted(
-                        file_identity_unknown_mod_id_candidates,
-                        key=lambda item: self._target_order_index[item],
-                    ),
-                    "nexusModIdConflictingCandidateKeys": conflicting_keys,
-                    "identityConflicts": file_conflicts,
-                    "resolved": len(game_file_candidates) == 1,
-                    "reason": (
-                        "unique_game_file_identity_disambiguated_by_nexus_mod_id"
-                        if len(game_file_candidates) == 1 and file_identity_nexus_mod_conflicts else
-                        "unique_game_file_identity" if len(game_file_candidates) == 1 else
-                        "identity_not_unique" if len(game_file_candidates) > 1 else
-                        "nexus_mod_id_conflict" if raw_game_file_candidates and file_identity_nexus_mod_conflicts else
-                        "no_exact_game_file_identity"
-                    ),
-                }
-                automatic_attempts.append(identity_result)
-                if game_file_candidates or (raw_game_file_candidates and file_identity_nexus_mod_conflicts):
-                    self.last_identity_resolution = "gameId+fileId"
-                    self.last_identity_disambiguation = {
-                        **deepcopy(identity_result),
-                        "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    }
-                    self.last_match_row = 0
-                    self.last_match_filters = ["gameId", "file_id"]
-                    self.last_row_diagnostics = [{
-                        "row": 0,
-                        "filters": ["gameId", "file_id"],
-                        "automaticIdentityPass": True,
-                        "identityResolution": deepcopy(identity_result),
-                        "filterCandidateCounts": {"gameId+file_id": len(raw_game_file_candidates)},
-                        "intersectionCandidateCount": len(game_file_candidates),
-                        "candidateKeys": candidate_keys,
-                        "rawCandidateKeys": raw_candidate_keys,
-                        "identityConflicts": file_conflicts,
-                        "nexusModIdConflictingCandidateKeys": conflicting_keys,
-                        "sourceFields": deepcopy(self.last_source_matching_fields),
-                    }]
-                    if len(game_file_candidates) == 1:
-                        target_key = next(iter(game_file_candidates))
-                        self.last_outcome = "matched"
-                        self.last_candidate_result = [(target_key, self._targets[target_key]["payload"])]
-                        self.last_row_diagnostics[0]["candidates"] = [self._candidate_diagnostic(
-                            target_key, active_profile_keys=None, mapped_target_keys=None,
-                        )]
-                        self.last_candidate_diagnostics = list(self.last_row_diagnostics[0]["candidates"])
-                        if active_logger:
-                            active_logger.info(
-                                "Mod Matching FOUND by automatic gameId+fileId identity for %s: source=%r target=%r game_id=%r file_id=%r nexus_mod_id=%r",
-                                target_label, source_name, target_key, source_game_id, source_file_id, source_mod_id,
-                            )
-                        return list(self.last_candidate_result)
-                    if len(game_file_candidates) > 1:
-                        self.last_ambiguous = True
-                        self.last_outcome = "ambiguous_matching_result"
-                        self.last_ambiguous_candidates = [
-                            (key, self._targets[key]["payload"])
-                            for key in candidate_keys
-                        ]
-                        self.last_candidate_result = []
-                        self.last_candidate_diagnostics = [
-                            self._candidate_diagnostic(key, active_profile_keys=None, mapped_target_keys=None)
-                            for key, _payload in self.last_ambiguous_candidates[:20]
-                        ]
-                        # Keep known conflicting candidates visible beside the
-                        # eligible ambiguous candidates for forensic mapping.
-                        conflict_diagnostics = [
-                            self._candidate_diagnostic(key, active_profile_keys=None, mapped_target_keys=None)
-                            for key in conflicting_keys[:20]
-                        ]
-                        self.last_row_diagnostics[0]["candidates"] = deepcopy(
-                            self.last_candidate_diagnostics + conflict_diagnostics
-                        )
-                        self.last_candidate_diagnostics.extend(conflict_diagnostics)
-                        return []
-                    self.last_outcome = "nexus_mod_id_conflict"
-                    self.last_candidate_diagnostics = [
-                        self._candidate_diagnostic(key, active_profile_keys=None, mapped_target_keys=None)
-                        for key in conflicting_keys[:20]
-                    ]
-                    self.last_row_diagnostics[0]["candidates"] = deepcopy(self.last_candidate_diagnostics)
-                    return []
-            else:
-                automatic_attempts.append({
-                    "method": "gameId+fileId", "attempted": False,
-                    "sourceGameId": source_game_id, "sourceFileId": source_file_id,
-                    "resolved": False, "reason": "source_identity_incomplete",
-                })
+        active_keys = None if active_profile_keys is None else set(active_profile_keys)
+        mapped_keys = None if mapped_target_keys is None else set(mapped_target_keys)
 
         all_matched_keys: set[str] = set()
         row_matches: dict[str, list[int]] = {}
-        file_identity_conflicts_seen: dict[str, list[str]] = {}
-        self.last_outcome = "no_configured_matching_row"
+        pending_diagnostics: list[tuple[dict[str, Any], list[str], list[set[str]], list[str]]] = []
         for row_number, filters in enumerate(self.rows, start=1):
-            for filter_key in filters:
-                mark_configured_field(filter_key)
+            for field in filters:
+                diagnostic = self.last_source_matching_fields.get(field)
+                if isinstance(diagnostic, dict) and diagnostic.get("available"):
+                    diagnostic["usedForMatching"] = True
             candidate_sets = [
                 self._candidate_keys_for_filter(
-                    filter_key, source_name_key, source_version, source_archive,
-                    source_mod_id, source_file_id, source_vortex_mod_id, source_game_id,
+                    field, source_name_key, source_version, source_archive, source_archive_hash,
+                    source_archive_file_size, source_mod_id, source_file_id, source_game_id,
                 )
-                for filter_key in filters
+                for field in filters
             ]
             self.last_row_filter_candidate_keys.append({
-                filter_key: set(candidate_set)
-                for filter_key, candidate_set in zip(filters, candidate_sets)
+                field: set(candidates)
+                for field, candidates in zip(filters, candidate_sets)
             })
             intersection = set(candidate_sets[0]) if candidate_sets else set()
-            for candidate_set in candidate_sets[1:]:
-                intersection.intersection_update(candidate_set)
+            for candidates in candidate_sets[1:]:
+                intersection.intersection_update(candidates)
             raw_intersection = set(intersection)
-            # A download-only record represents an archive, not an installed
-            # Vortex mod. It may become a mod-transfer target only through a
-            # configured row that explicitly includes Archive Filename. Other
-            # fields in that row still participate normally in the AND match.
+
+            # A weaker OR row must not override a contradictory, complete
+            # Nexus identity. Fallback rows are intended for missing metadata,
+            # not for reusing a different file/page that happens to share a name.
+            identity_conflicts: set[str] = set()
+            if source_mod_id and source_file_id:
+                for candidate_key in raw_intersection:
+                    target = self._targets.get(candidate_key, {})
+                    payload = target.get("payload") if isinstance(target.get("payload"), dict) else {}
+                    # Download-only entries remain archive candidates. Their
+                    # exact archive filename is a deliberate fallback even if
+                    # stale Nexus metadata is attached to the download row.
+                    if payload.get("mvtbTargetType") == "download_only":
+                        continue
+                    target_mod_id = target.get("nexus_mod_id")
+                    target_file_id = target.get("file_id")
+                    target_game_id = target.get("game_id")
+                    if (target_mod_id and target_file_id and
+                            ((target_mod_id != source_mod_id) or (target_file_id != source_file_id)
+                             or (target_game_id and source_game_id and target_game_id != source_game_id))):
+                        identity_conflicts.add(candidate_key)
+                if identity_conflicts:
+                    intersection.difference_update(identity_conflicts)
+
+            # A download-only entry represents an archive, not an installed
+            # mod. It can only be an import target through a row that explicitly
+            # includes Archive Filename.
             download_only_excluded: set[str] = set()
             if "archive_filename" not in filters:
-                for candidate_key in tuple(intersection):
-                    candidate_payload = self._targets.get(candidate_key, {}).get("payload")
-                    if (isinstance(candidate_payload, dict)
-                            and candidate_payload.get("mvtbTargetType") == "download_only"):
-                        intersection.discard(candidate_key)
-                        download_only_excluded.add(candidate_key)
-            row_file_conflicts: dict[str, list[str]] = {}
-            if allow_automatic_identity and source_game_id and source_file_id:
-                for candidate_key in raw_intersection:
-                    target_identity = self._targets.get(candidate_key, {})
-                    target_game_id = target_identity.get("game_id")
-                    target_file_id = target_identity.get("file_id")
-                    if (target_game_id and target_file_id
-                            and (target_game_id != source_game_id or target_file_id != source_file_id)):
-                        target_mod_id = target_identity.get("nexus_mod_id")
-                        conflict_fields = ["gameId+fileId"]
-                        if source_mod_id and target_mod_id and source_mod_id != target_mod_id:
-                            conflict_fields.append("nexusModId")
-                        row_file_conflicts[candidate_key] = conflict_fields
-                # One complete, conflicting target is definitively not this
-                # source file.  With multiple candidates, keep the full set so
-                # the global OR-row ambiguity guard cannot pick a convenient
-                # but potentially wrong candidate.
-                if len(raw_intersection) == 1 and row_file_conflicts:
-                    intersection.difference_update(row_file_conflicts)
-                for candidate_key, fields in row_file_conflicts.items():
-                    file_identity_conflicts_seen[candidate_key] = fields
+                for key in tuple(intersection):
+                    payload = self._targets.get(key, {}).get("payload")
+                    if isinstance(payload, dict) and payload.get("mvtbTargetType") == "download_only":
+                        intersection.discard(key)
+                        download_only_excluded.add(key)
+
             ordered_keys = sorted(intersection, key=lambda item: self._target_order_index[item])
             for key in ordered_keys:
                 all_matched_keys.add(key)
                 row_matches.setdefault(key, []).append(row_number)
-            self.last_row_diagnostics.append({
+            row_diag = {
                 "row": row_number,
                 "filters": list(filters),
                 "filterCandidateCounts": {
-                    filter_key: len(candidate_set)
-                    for filter_key, candidate_set in zip(filters, candidate_sets)
+                    field: len(candidates) for field, candidates in zip(filters, candidate_sets)
                 },
                 "intersectionCandidateCount": len(raw_intersection),
+                "fileIdentityConflictCandidateCount": len(identity_conflicts),
+                "fileIdentityConflictingCandidateKeys": sorted(
+                    identity_conflicts, key=lambda item: self._target_order_index[item],
+                ),
                 "downloadOnlyExcludedCandidateCount": len(download_only_excluded),
                 "downloadOnlyExcludedCandidateKeys": sorted(
                     download_only_excluded, key=lambda item: self._target_order_index[item],
                 ),
-                "fileIdentityExcludedCandidateCount": (
-                    len(row_file_conflicts) if len(raw_intersection) == 1 else 0
-                ),
-                "fileIdentityConflictCandidateCount": len(row_file_conflicts),
-                "fileIdentityConflictingCandidateKeys": sorted(
-                    row_file_conflicts, key=lambda item: self._target_order_index[item],
-                ),
                 "candidateKeys": ordered_keys,
                 "sourceFields": deepcopy(self.last_source_matching_fields),
                 "evaluation": "all_configured_OR_rows",
-                "automaticIdentityChecks": deepcopy(automatic_attempts),
-            })
+                "automaticIdentityChecks": [],
+            }
+            self.last_row_diagnostics.append(row_diag)
+            pending_diagnostics.append((row_diag, list(filters), candidate_sets, ordered_keys))
 
         ordered_union = sorted(all_matched_keys, key=lambda item: self._target_order_index[item])
         installed_keys = [
@@ -2047,34 +1780,30 @@ class ModMatchingContext:
             if isinstance(self._targets.get(key, {}).get("payload"), dict)
             and self._targets[key]["payload"].get("mvtbTargetType") != "download_only"
         ]
-        for candidate_key in ordered_union:
-            payload = self._targets.get(candidate_key, {}).get("payload")
+        duplicate_download_to_installed: dict[str, str] = {}
+        for key in ordered_union:
+            payload = self._targets.get(key, {}).get("payload")
             if not isinstance(payload, dict) or payload.get("mvtbTargetType") != "download_only":
                 continue
-            equivalent_installed = next((
+            equivalent = next((
                 installed_key for installed_key in installed_keys
-                if self._download_only_duplicates_installed_target(candidate_key, installed_key)
+                if self._download_only_duplicates_installed_target(key, installed_key)
             ), None)
-            if equivalent_installed:
-                duplicate_download_to_installed[candidate_key] = equivalent_installed
-
+            if equivalent:
+                duplicate_download_to_installed[key] = equivalent
         if duplicate_download_to_installed:
-            # Remove only duplicate download-only representations. The
-            # installed Vortex mod remains the candidate selected by the
-            # user's configured rows; a standalone download remains eligible
-            # when no equivalent installed record is also matched.
             suppressed = set(duplicate_download_to_installed)
             ordered_union = [key for key in ordered_union if key not in suppressed]
-            for row_diagnostic in self.last_row_diagnostics:
-                row_candidates = [str(key) for key in row_diagnostic.get("candidateKeys", [])]
-                suppressed_here = [key for key in row_candidates if key in suppressed]
+            for row_diag in self.last_row_diagnostics:
+                row_keys = list(row_diag.get("candidateKeys", []))
+                suppressed_here = [key for key in row_keys if key in suppressed]
+                row_diag["downloadOnlyDuplicateExcludedKeys"] = suppressed_here
+                row_diag["downloadOnlyDuplicateExcludedCount"] = len(suppressed_here)
+                row_diag["downloadOnlyDuplicateInstalledKeys"] = {
+                    key: duplicate_download_to_installed[key] for key in suppressed_here
+                }
                 if suppressed_here:
-                    row_diagnostic["downloadOnlyDuplicateExcludedCount"] = len(suppressed_here)
-                    row_diagnostic["downloadOnlyDuplicateExcludedKeys"] = suppressed_here
-                    row_diagnostic["downloadOnlyDuplicateInstalledKeys"] = {
-                        key: duplicate_download_to_installed[key] for key in suppressed_here
-                    }
-                    row_diagnostic["candidateKeys"] = [key for key in row_candidates if key not in suppressed]
+                    row_diag["candidateKeys"] = [key for key in row_keys if key not in suppressed]
             for key in suppressed:
                 row_matches.pop(key, None)
             self.last_identity_resolution = "duplicate_unlinked_download_collapsed_to_installed_mod"
@@ -2083,87 +1812,156 @@ class ModMatchingContext:
                 "resolvedBy": "installed_mod_with_same_game_nexus_mod_and_file_identity",
                 "duplicateDownloadCandidates": dict(duplicate_download_to_installed),
             }
-            if active_logger:
-                active_logger.info(
-                    "Collapsed unlinked Vortex download rows that duplicate already-installed records by exact game+Nexus Mod ID+File ID; installed mod candidates retained: %s",
-                    duplicate_download_to_installed,
-                )
 
-        matched = [(key, self._targets[key]["payload"]) for key in ordered_union if key in self._targets]
-        if len(matched) > 1:
+        all_matches = [(key, self._targets[key]["payload"]) for key in ordered_union if key in self._targets]
+        if active_keys is None:
+            active_matches = list(all_matches)
+        else:
+            active_matches = [item for item in all_matches if item[0] in active_keys]
+        if mapped_keys is None:
+            mapped_matches = list(active_matches)
+        else:
+            mapped_matches = [item for item in active_matches if item[0] in mapped_keys]
+
+        md5_resolution = None
+        if len(active_matches) > 1 and isinstance(native_reference, dict):
+            expected_md5 = _normalized_md5(
+                native_reference.get("fileMD5") or native_reference.get("md5Hint")
+            )
+            if expected_md5:
+                md5_matches = [
+                    item for item in active_matches
+                    if self._targets.get(item[0], {}).get("file_md5") == expected_md5
+                ]
+                md5_resolution = {
+                    "attempted": True,
+                    "method": "native_archive_md5",
+                    "sourceFileMD5": expected_md5,
+                    "candidateKeys": [item[0] for item in active_matches],
+                    "matchingCandidateKeys": [item[0] for item in md5_matches],
+                    "resolved": len(md5_matches) == 1,
+                }
+                if len(md5_matches) == 1:
+                    active_matches = md5_matches
+                    mapped_matches = [item for item in active_matches
+                                      if mapped_keys is None or item[0] in mapped_keys]
+                    self.last_identity_resolution = "native_archive_md5"
+                self.last_identity_disambiguation = md5_resolution
+
+        active_key_set = {key for key, _payload in active_matches}
+        mapped_key_set = {key for key, _payload in mapped_matches}
+        for row_diag in self.last_row_diagnostics:
+            row_keys = [str(key) for key in row_diag.get("candidateKeys", [])]
+            row_diag["activeProfileCandidateCount"] = (
+                len([key for key in row_keys if key in active_keys]) if active_keys is not None else len(row_keys)
+            )
+            row_diag["mappedTargetCandidateCount"] = (
+                len([key for key in row_keys if key in mapped_keys]) if mapped_keys is not None else row_diag["activeProfileCandidateCount"]
+            )
+            row_diag["resolvedActiveProfileCandidateCount"] = len([key for key in row_keys if key in active_key_set])
+            row_diag["resolvedMappedTargetCandidateCount"] = len([key for key in row_keys if key in mapped_key_set])
+            row_diag["identityDisambiguation"] = deepcopy(md5_resolution)
+            row_diag["missingVersionUsesSelectedActiveEntry"] = bool(
+                active_keys is not None and not source_version and "version" in row_diag["filters"]
+                and "name" in row_diag["filters"] and source_name_key
+            )
+
+        def populate_diagnostics() -> None:
+            for row_diag, row_filters, candidate_sets, row_keys in pending_diagnostics:
+                details: dict[str, Any] = {}
+                truncated: dict[str, bool] = {}
+                for field, candidates in zip(row_filters, candidate_sets):
+                    ordered = sorted(candidates, key=lambda item: self._target_order_index[item])
+                    details[field] = [
+                        self._candidate_diagnostic(
+                            key, active_profile_keys=active_keys, mapped_target_keys=mapped_keys,
+                        ) for key in ordered[:20]
+                    ]
+                    truncated[field] = len(ordered) > 20
+                row_diag["filterCandidateDetails"] = details
+                row_diag["filterCandidateListTruncated"] = truncated
+                row_diag["candidates"] = [
+                    self._candidate_diagnostic(
+                        key, active_profile_keys=active_keys, mapped_target_keys=mapped_keys,
+                    ) for key in row_keys[:20]
+                ]
+                row_diag["candidateListTruncated"] = len(row_keys) > 20
+                if row_diag["candidates"]:
+                    self.last_candidate_diagnostics.extend(row_diag["candidates"])
+
+        if len(active_matches) > 1:
             self.last_ambiguous = True
             self.last_outcome = "ambiguous_matching_result_across_configured_rows"
-            if allow_automatic_identity:
-                self.last_identity_resolution = "configured_matching_rows_ambiguous_after_identity_checks"
-                self.last_identity_disambiguation = {
-                    "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    "candidateKeys": [key for key, _payload in matched],
-                    "resolved": False,
-                    "reason": "multiple_configured_row_targets",
-                }
-            self.last_ambiguous_candidates = list(matched)
-            self.last_candidate_result = []
-            if active_logger:
-                active_logger.warning(
-                    "Mod Matching AMBIGUOUS across all configured OR rows for %s: source=%r candidates=%s row_matches=%s rows=%s",
-                    target_label, source_name, ordered_union, row_matches, self.last_row_diagnostics,
-                    extra=mod_issue_group_extra(
-                        "Ambiguous mod matching", [source_name],
-                        issue="More than one destination mod matched the configured OR rows.",
-                        details=f"Target type: {target_label}; candidate count: {len(ordered_union)}.",
-                    ),
-                )
+            self.last_ambiguous_candidates = list(active_matches)
+            if active_matches:
+                keys = [key for key, _payload in active_matches]
+                matched_rows = sorted({row for key in keys for row in row_matches.get(key, [])})
+                if matched_rows:
+                    self.last_match_row = matched_rows[0]
+                    self.last_match_filters = list(self.rows[self.last_match_row - 1])
+            populate_diagnostics()
+            if active_logger and "rule" not in target_label.casefold():
+                candidate_keys = [item[0] for item in active_matches]
+                row_diagnostics = self.last_row_diagnostics
+
+                def warn() -> None:
+                    active_logger.warning(
+                        "Mod Matching AMBIGUOUS across all configured OR rows for %s: source=%r candidates=%s row_matches=%s rows=%s",
+                        target_label, source_name, candidate_keys, row_matches, row_diagnostics,
+                        extra=mod_issue_group_extra(
+                            "Ambiguous mod matching", [source_name],
+                            issue="More than one destination mod matched the configured OR rows.",
+                            details=f"Target type: {target_label}; candidate count: {len(candidate_keys)}.",
+                        ),
+                    )
+
+                if defer_ambiguity_warning:
+                    self._deferred_ambiguity = (active_logger, source_name, candidate_keys, warn)
+                else:
+                    warn()
             return []
-        if len(matched) == 1:
-            key = matched[0][0]
+
+        if len(active_matches) == 1 and not mapped_matches and mapped_keys is not None:
+            self.last_outcome = "target_not_transferred"
+            populate_diagnostics()
+            return []
+        if len(active_matches) == 1 and len(mapped_matches) == 1:
+            key = mapped_matches[0][0]
             matching_rows = row_matches.get(key, [])
-            selected_row = matching_rows[0] if matching_rows else None
-            self.last_match_row = selected_row
-            if selected_row is not None:
-                self.last_match_filters = list(self.rows[selected_row - 1])
+            self.last_match_row = matching_rows[0] if matching_rows else None
+            self.last_match_filters = (
+                list(self.rows[self.last_match_row - 1]) if self.last_match_row else None
+            )
+            if self.last_identity_resolution != "native_archive_md5" and self.last_identity_resolution != "duplicate_unlinked_download_collapsed_to_installed_mod":
+                self.last_identity_resolution = "configured_matching_rows"
             self.last_outcome = "matched"
-            if allow_automatic_identity:
-                self.last_identity_resolution = "configured_matching_rows_after_identity_checks"
-                self.last_identity_disambiguation = {
-                    "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    "resolvedBy": "configured_matching_rows",
-                    "resolved": True,
-                }
-            self.last_candidate_result = list(matched)
+            self.last_candidate_result = list(mapped_matches)
+            populate_diagnostics()
             if active_logger:
                 active_logger.info(
                     "Mod Matching FOUND across all configured OR rows for %s: source=%r target=%s matched_rows=%s",
                     target_label, source_name, key, matching_rows,
                 )
-            return matched
+            return mapped_matches
 
-        if file_identity_conflicts_seen:
-            self.last_outcome = "nexus_file_identity_conflict"
-            if allow_automatic_identity:
-                self.last_identity_resolution = "configured_matching_rows_blocked_by_file_identity_conflict"
-                self.last_identity_disambiguation = {
-                    "automaticIdentityChecks": deepcopy(automatic_attempts),
-                    "conflictingCandidateKeys": sorted(
-                        file_identity_conflicts_seen,
-                        key=lambda item: self._target_order_index[item],
-                    ),
-                    "identityConflicts": deepcopy(file_identity_conflicts_seen),
-                    "resolved": False,
-                    "reason": "configured_candidate_has_different_complete_game_file_identity",
-                }
-        elif allow_automatic_identity:
-            self.last_identity_resolution = "automatic_identity_then_configured_matching_rows"
-            self.last_identity_disambiguation = {
-                "automaticIdentityChecks": deepcopy(automatic_attempts),
-                "resolvedBy": None,
-                "resolved": False,
-                "reason": "no_matching_target",
-            }
-        if active_logger:
+        if ordered_union and active_keys is not None:
+            self.last_outcome = "target_not_in_active_profile"
+        else:
+            has_identity_conflict = any(
+                int(row.get("fileIdentityConflictCandidateCount", 0) or 0) > 0
+                for row in self.last_row_diagnostics
+            )
+            self.last_outcome = (
+                "nexus_file_identity_conflict" if has_identity_conflict
+                else "no_configured_matching_row"
+            )
+        populate_diagnostics()
+        if active_logger and "rule" not in target_label.casefold():
             active_logger.info(
-                "Mod Matching NOT FOUND across all configured OR rows for %s: source=%r rows=%s expected_name=%r expected_version=%r expected_archive=%r",
-                target_label, source_name, self.last_row_diagnostics, source_name or None,
-                source_version or None, matching_values.get("archive_filename") or None,
+                "Mod Matching NOT FOUND across all configured OR rows for %s: source=%r outcome=%s rows=%s expected_name=%r expected_version=%r expected_archive=%r expected_nexus_mod_id=%r expected_file_id=%r",
+                target_label, source_name, self.last_outcome, self.last_row_diagnostics,
+                source_name or None, source_version or None,
+                matching_values.get("archive_filename") or None, source_mod_id, source_file_id,
             )
         return []
 
@@ -2205,19 +2003,13 @@ class ModMatchingContext:
         source_archive = _archive_identity(
             matching_values.get("archive_filename"), matching_values.get("archive_format")
         )
+        source_archive_hash = _normalized_archive_hash(matching_values.get("archive_hash"))
+        source_archive_file_size = _normalized_archive_file_size(matching_values.get("archive_file_size"))
         source_mod_id = _positive_id(matching_values.get("nexus_mod_id"))
         source_file_id = _positive_id(matching_values.get("file_id"))
         source_game_id = _record_game_id(source_record) or self.game_id
         self._last_source_game_id = source_game_id
         self._last_source_file_id = source_file_id
-        # Preserve the source Vortex key as a provenance identity even when
-        # the user did not select Vortex Mod ID as a configured filter. It is
-        # only allowed to break a tie among candidates already matched by the
-        # configured rows; it never creates a candidate on its own.
-        source_vortex_mod_id = (str(matching_values.get("vortex_mod_id") or "").strip() or None)
-        if self._vortex_mod_id_selected:
-            source_vortex_mod_id = (str(matching_values.get("vortex_mod_id") or source_vortex_mod_id or "").strip() or None)
-
         # With no scope arguments, preserve the normal shared-matcher behavior.
         if active_profile_keys is None and mapped_target_keys is None:
             active_keys = None
@@ -2273,104 +2065,6 @@ class ModMatchingContext:
                 if row_ordered_keys:
                     self.last_candidate_diagnostics.extend(row_diag["candidates"])
 
-        if not configured_rules_only:
-            # Exact file identity is a global first-choice key, not an optional
-            # Mod Matching checkbox.  This is deliberately checked before names,
-            # versions or archive names so two files on one Nexus mod page (for
-            # example HIMBO Core and its Refits) cannot be mistaken for one another.
-            # A missing file ID or game ID does not exclude the mod: it simply falls
-            # through to the user's configured matching rows.
-            if source_game_id and source_file_id:
-                self._last_automatic_identity_fields.add("file_id")
-                file_field = self.last_source_matching_fields.get("file_id")
-                if isinstance(file_field, dict):
-                    file_field["usedForMatching"] = True
-                    file_field["automaticallyUsedForIdentity"] = True
-                identity_keys = set(self._game_file_index.get((source_game_id, source_file_id), set()))
-                if identity_keys:
-                    ordered_identity_keys = sorted(identity_keys, key=lambda item: self._target_order_index[item])
-                    active_identity_keys = (
-                        identity_keys if active_keys is None else identity_keys.intersection(active_keys)
-                    )
-                    mapped_identity_keys = (
-                        active_identity_keys if mapped_keys is None
-                        else active_identity_keys.intersection(mapped_keys)
-                    )
-                    identity_resolution = {
-                        "attempted": True,
-                        "method": "gameId+fileId",
-                        "sourceGameId": source_game_id,
-                        "sourceFileId": source_file_id,
-                        "candidateCountBefore": len(active_identity_keys),
-                        "allGameFileCandidateKeys": ordered_identity_keys,
-                        "matchingCandidateKeys": sorted(
-                            active_identity_keys, key=lambda item: self._target_order_index[item],
-                        ),
-                        "mappedCandidateKeys": sorted(
-                            mapped_identity_keys, key=lambda item: self._target_order_index[item],
-                        ),
-                        "resolved": len(active_identity_keys) == 1 and len(mapped_identity_keys) == 1,
-                        "reason": (
-                            "unique_game_file_identity" if len(active_identity_keys) == 1 and len(mapped_identity_keys) == 1 else
-                            "target_not_transferred" if len(active_identity_keys) == 1 and not mapped_identity_keys else
-                            "target_not_in_active_profile" if not active_identity_keys and active_keys is not None else
-                            "identity_not_unique"
-                        ),
-                    }
-                    self.last_identity_disambiguation = identity_resolution
-                    self.last_match_row = 0
-                    self.last_match_filters = ["gameId", "file_id"]
-                    self.last_row_diagnostics = [{
-                        "row": 0,
-                        "filters": ["gameId", "file_id"],
-                        "filterCandidateCounts": {"gameId+file_id": len(identity_keys)},
-                        "intersectionCandidateCount": len(identity_keys),
-                        "activeProfileCandidateCount": len(active_identity_keys),
-                        "mappedTargetCandidateCount": len(mapped_identity_keys),
-                        "resolvedActiveProfileCandidateCount": len(active_identity_keys),
-                        "resolvedMappedTargetCandidateCount": len(mapped_identity_keys),
-                        "identityDisambiguation": deepcopy(identity_resolution),
-                        "automaticIdentityPass": True,
-                        "sourceFields": deepcopy(self.last_source_matching_fields),
-                        "candidates": [
-                            self._candidate_diagnostic(
-                                key, active_profile_keys=active_keys, mapped_target_keys=mapped_keys,
-                            ) for key in ordered_identity_keys[:20]
-                        ],
-                        "candidateListTruncated": len(ordered_identity_keys) > 20,
-                    }]
-                    self.last_candidate_diagnostics = list(self.last_row_diagnostics[0]["candidates"])
-
-                    if len(active_identity_keys) == 1 and len(mapped_identity_keys) == 1:
-                        target_key = next(iter(mapped_identity_keys))
-                        result = [(target_key, self._targets[target_key]["payload"])]
-                        self.last_identity_resolution = "gameId+fileId"
-                        self.last_outcome = "matched"
-                        self.last_candidate_result = result
-                        if active_logger:
-                            active_logger.info(
-                                "Mod Matching FOUND by automatic exact file identity for %s: source=%r target=%r game_id=%r file_id=%r",
-                                target_label, source_name, target_key, source_game_id, source_file_id,
-                            )
-                        return result
-
-                    # A known exact identity which is inactive, unmapped, or
-                    # duplicated must not be replaced by a weaker name/version
-                    # guess.  Keep it unresolved with an explicit reason.
-                    if len(active_identity_keys) > 1:
-                        self.last_ambiguous = True
-                        self.last_outcome = "ambiguous_matching_result"
-                    else:
-                        self.last_outcome = identity_resolution["reason"]
-                    if active_logger:
-                        active_logger.info(
-                            "Mod Matching exact file identity not usable for %s: source=%r game_id=%r file_id=%r reason=%s candidates=%s",
-                            target_label, source_name, source_game_id, source_file_id,
-                            identity_resolution["reason"], ordered_identity_keys,
-                        )
-                    return []
-
-
         for row_number, filters in enumerate(self.rows, 1):
             searched_rows.append(" AND ".join(filters))
             for filter_key in filters:
@@ -2391,8 +2085,8 @@ class ModMatchingContext:
                     candidate_sets.append(set(self._name_index.get(source_name_key, set())))
                 else:
                     candidate_sets.append(self._candidate_keys_for_filter(
-                        filter_key, source_name_key, source_version, source_archive, source_mod_id, source_file_id,
-                        source_vortex_mod_id, source_game_id,
+                        filter_key, source_name_key, source_version, source_archive, source_archive_hash,
+                        source_archive_file_size, source_mod_id, source_file_id, source_game_id,
                     ))
             self.last_row_filter_candidate_keys.append({
                 filter_key: set(candidate_set)
@@ -2412,24 +2106,27 @@ class ModMatchingContext:
             raw_intersection_candidates = set(candidates)
             file_identity_conflicts: set[str] = set()
             file_identity_excluded: set[str] = set()
-            if not configured_rules_only and source_game_id and source_file_id:
+            if source_game_id and source_file_id and source_mod_id:
                 for candidate_key in raw_intersection_candidates:
                     target_identity = self._targets.get(candidate_key, {})
+                    target_payload = target_identity.get("payload") if isinstance(target_identity.get("payload"), dict) else {}
+                    if target_payload.get("mvtbTargetType") == "download_only":
+                        continue
                     target_game_id = target_identity.get("game_id")
                     target_file_id = target_identity.get("file_id")
-                    if (target_game_id and target_file_id
-                            and (target_game_id != source_game_id or target_file_id != source_file_id)):
+                    target_mod_id = target_identity.get("nexus_mod_id")
+                    if (target_game_id and target_file_id and target_mod_id and
+                            (target_game_id != source_game_id or target_file_id != source_file_id
+                             or target_mod_id != source_mod_id)):
                         file_identity_conflicts.add(candidate_key)
                 if file_identity_conflicts:
-                    # A single configured candidate with a complete but different
-                    # game/file identity is definitively the wrong Nexus file.
-                    # When several candidates remain, preserve the whole set for
-                    # the ambiguity guard below: identity disagreement must never
-                    # make one arbitrary variant look uniquely safe.
-                    if len(raw_intersection_candidates) == 1:
-                        candidates.difference_update(file_identity_conflicts)
-                        file_identity_excluded = set(file_identity_conflicts)
-                        file_identity_conflicts_seen = True
+                    # These candidates carry a complete, contradictory Nexus
+                    # identity and cannot be the referenced file. Filtering them
+                    # is safe; any remaining candidates still pass the normal
+                    # ambiguity guard below.
+                    candidates.difference_update(file_identity_conflicts)
+                    file_identity_excluded = set(file_identity_conflicts)
+                    file_identity_conflicts_seen = True
 
             ordered_keys = sorted(candidates, key=lambda item: self._target_order_index[item])
             if active_keys is None:
@@ -2453,97 +2150,9 @@ class ModMatchingContext:
             configured_mapped_found_count = len(mapped_found)
             identity_resolution: dict[str, Any] | None = None
             native_resolution: dict[str, Any] | None = None
-            if configured_rules_only and len(active_found) > 1 and source_vortex_mod_id:
-                # The configured row remains the authority: this check is only
-                # allowed to select among records already returned by that row.
-                # A preserved Vortex key can therefore never resurrect a target
-                # excluded by Name/Version/Archive/Nexus filters or by profile
-                # scope. Before accepting it, verify that every overlapping
-                # identity field agrees; a stale key with conflicting version,
-                # game or Nexus IDs must remain ambiguous.
-                source_key_candidates = [
-                    item for item in active_found
-                    if (item[0] == source_vortex_mod_id
-                        or self._targets.get(item[0], {}).get("vortex_mod_id") == source_vortex_mod_id)
-                ]
-                source_key_matches: list[tuple[str, Any]] = []
-                source_identity_conflicts: dict[str, list[str]] = {}
-                source_version_identity = version_key(source_version)
-                for item in source_key_candidates:
-                    target = self._targets.get(item[0], {})
-                    conflicts: list[str] = []
-                    target_game_id = _normalized_game_id(target.get("game_id"))
-                    if source_game_id and target_game_id and _normalized_game_id(source_game_id) != target_game_id:
-                        conflicts.append("gameId")
-                    target_mod_id = _positive_id(target.get("nexus_mod_id"))
-                    if source_mod_id and target_mod_id and source_mod_id != target_mod_id:
-                        conflicts.append("nexusModId")
-                    target_file_id = _positive_id(target.get("file_id"))
-                    if source_file_id and target_file_id and source_file_id != target_file_id:
-                        conflicts.append("nexusFileId")
-                    target_version_identity = version_key(target.get("version"))
-                    if (source_version_identity is not None and target_version_identity is not None
-                            and source_version_identity != target_version_identity):
-                        conflicts.append("version")
-                    if conflicts:
-                        source_identity_conflicts[item[0]] = conflicts
-                    else:
-                        source_key_matches.append(item)
-                identity_resolution = {
-                    "attempted": True,
-                    "method": "configured_row_then_preserved_vortex_mod_key",
-                    "sourceVortexModKey": source_vortex_mod_id,
-                    "candidateKeysBefore": [item[0] for item in active_found],
-                    "matchingCandidateKeys": [item[0] for item in source_key_matches],
-                    "keyCandidateConflicts": source_identity_conflicts,
-                    "resolved": len(source_key_matches) == 1,
-                    "reason": (
-                        "unique_preserved_vortex_mod_key_with_identity_agreement" if len(source_key_matches) == 1 else
-                        "preserved_vortex_mod_key_identity_conflict" if source_identity_conflicts else
-                        "preserved_vortex_mod_key_not_found" if not source_key_candidates else
-                        "preserved_vortex_mod_key_not_unique"
-                    ),
-                    "configuredFiltersRemainAuthoritative": True,
-                }
-                if len(source_key_matches) == 1:
-                    active_found = source_key_matches
-                    mapped_found = [item for item in active_found if mapped_keys is None or item[0] in mapped_keys]
-                    self.last_identity_resolution = "preserved_vortex_mod_key_after_configured_filters"
-                    if active_logger:
-                        active_logger.info(
-                            "Mod Matching resolved a configured-row ambiguity using the exact preserved Vortex key after all selected filters passed: source=%r row_candidates=%s selected=%s filters=%s",
-                            source_name, identity_resolution["candidateKeysBefore"],
-                            source_key_matches[0][0], " AND ".join(filters),
-                        )
-                elif active_logger:
-                    active_logger.warning(
-                        "Mod Matching preserved Vortex key did not resolve the configured-row ambiguity; selected filters remain authoritative: source=%r key=%r reason=%s candidates=%s conflicts=%s",
-                        source_name, source_vortex_mod_id, identity_resolution["reason"],
-                        identity_resolution["candidateKeysBefore"], source_identity_conflicts,
-                    )
             if not configured_rules_only:
                 native_reference = native_reference if isinstance(native_reference, dict) else {}
                 if len(active_found) > 1 and native_reference:
-                    id_hint = str(native_reference.get("idHint") or native_reference.get("id") or "").strip()
-                    if id_hint:
-                        id_matches = [
-                            item for item in active_found
-                            if (self._targets.get(item[0], {}).get("vortex_mod_id") == id_hint
-                                or item[0] == id_hint)
-                        ]
-                        native_resolution = {
-                            "attempted": True, "method": "vortex_idHint",
-                            "sourceIdHint": id_hint, "candidateCountBefore": len(active_found),
-                            "matchingCandidateKeys": [item[0] for item in id_matches],
-                            "resolved": len(id_matches) == 1,
-                            "reason": ("unique_native_vortex_id_hint" if len(id_matches) == 1 else
-                                       "native_id_hint_not_found" if not id_matches else "native_id_hint_not_unique"),
-                        }
-                        if len(id_matches) == 1:
-                            active_found = id_matches
-                            mapped_found = [item for item in active_found if mapped_keys is None or item[0] in mapped_keys]
-                            self.last_identity_resolution = "vortex_idHint"
-
                     file_md5 = _normalized_md5(native_reference.get("fileMD5") or native_reference.get("md5Hint"))
                     if len(active_found) > 1 and file_md5:
                         md5_matches = [
@@ -2570,20 +2179,21 @@ class ModMatchingContext:
                 if len(active_found) > 1:
                     matching_identity = [
                         item for item in active_found
-                        if source_game_id and source_file_id
+                        if source_game_id and source_file_id and source_mod_id
                         and self._targets.get(item[0], {}).get("game_id") == source_game_id
                         and self._targets.get(item[0], {}).get("file_id") == source_file_id
+                        and self._targets.get(item[0], {}).get("nexus_mod_id") == source_mod_id
                     ]
                     identity_resolution = {
                         "attempted": bool(source_game_id and source_file_id),
-                        "method": "gameId+fileId",
+                        "method": "gameId+nexusModId+fileId",
                         "sourceGameId": source_game_id,
                         "sourceFileId": source_file_id,
                         "candidateCountBefore": len(active_found),
                         "matchingCandidateKeys": [item[0] for item in matching_identity],
                         "resolved": len(matching_identity) == 1,
                         "reason": (
-                            "unique_game_file_identity" if len(matching_identity) == 1 else
+                            "unique_game_mod_file_identity" if len(matching_identity) == 1 else
                             "identity_not_available" if not source_game_id or not source_file_id else
                             "identity_not_unique"
                         ),
@@ -2591,7 +2201,7 @@ class ModMatchingContext:
                     if len(matching_identity) == 1:
                         active_found = matching_identity
                         mapped_found = [item for item in active_found if mapped_keys is None or item[0] in mapped_keys]
-                        self.last_identity_resolution = "gameId+fileId"
+                        self.last_identity_resolution = "gameId+nexusModId+nexusFileId"
                     elif (allow_primary_file_disambiguation and source_game_id and source_mod_id
                           and not source_file_id):
                         # Nexus page requirements carry a mod identity but no fileId.
@@ -2642,7 +2252,7 @@ class ModMatchingContext:
                 self.last_identity_disambiguation = deepcopy(identity_resolution)
                 if len(active_found) > 1 and active_logger:
                     active_logger.debug(
-                        "Mod Matching ambiguity could not be resolved by available identity metadata: source=%r game_id=%r file_id=%r mod_id=%r candidate_count=%d identity_matches=%s native_reference=%s page_resolution=%s",
+                        "Mod Matching ambiguity could not be resolved by available identity metadata: source=%r game_id=%r nexus_mod_id=%r file_id=%r candidate_count=%d identity_matches=%s native_reference=%s page_resolution=%s",
                         source_name, source_game_id, source_file_id, source_mod_id, len(active_found),
                         [item[0] for item in matching_identity] if 'matching_identity' in locals() else [],
                         native_resolution,
@@ -2750,9 +2360,9 @@ class ModMatchingContext:
         populate_diagnostics()
         if active_logger and "rule" not in target_label.casefold():
             active_logger.info(
-                "Mod Matching NOT FOUND for %s: source=%r outcome=%s rows_checked=%s expected_name=%r expected_version=%r expected_archive=%r expected_nexus_mod_id=%r expected_file_id=%r expected_vortex_mod_id=%r row_diagnostics=%s",
+                "Mod Matching NOT FOUND for %s: source=%r outcome=%s rows_checked=%s expected_name=%r expected_version=%r expected_archive=%r expected_nexus_mod_id=%r expected_file_id=%r row_diagnostics=%s",
                 target_label, source_name, self.last_outcome, searched_rows, source_name or None,
                 source_version or None, matching_values.get("archive_filename") or None, source_mod_id, source_file_id,
-                source_vortex_mod_id, self.last_row_diagnostics,
+                self.last_row_diagnostics,
             )
         return []

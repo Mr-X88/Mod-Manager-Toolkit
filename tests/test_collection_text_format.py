@@ -70,7 +70,7 @@ class CollectionTextFormatTests(unittest.TestCase):
             self.assertEqual(inspect_bundle(path, LOGGER)["container"], "json")
             decoded = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(decoded["containerFormat"], "mvtb-json")
-            self.assertEqual(decoded["manifest"]["profiles"][0]["name"], "Readable Collection")
+            self.assertEqual(decoded["manifest"]["interchangeSchema"]["profiles"][0]["name"], "Readable Collection")
             manifest, _members = read_bundle_contents(path)
             self.assertEqual(manifest["mods"][0]["identifiers"]["nexusFileId"], 456)
 
@@ -86,7 +86,7 @@ class CollectionTextFormatTests(unittest.TestCase):
             with self.assertRaises(BundleError):
                 create_bundle(path, self._manifest(), logger=LOGGER, text_format=False)
 
-    def test_legacy_zip_mvtb_remains_readable(self):
+    def test_profile_transfer_zip_mvtb_container_remains_readable(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "legacy.mvtb"
             create_bundle(path, self._manifest(), logger=LOGGER)
@@ -101,14 +101,14 @@ class CollectionTextFormatTests(unittest.TestCase):
             directory = Path(temporary) / "Collections"
             directory.mkdir()
             path = _default_collection_export_path(directory)
-            self.assertEqual(path.suffix, ".mvtb")
+            self.assertEqual(path.suffix, ".json")
             self.assertFalse(path.exists())
             self.assertEqual(
                 collection_mod_archive_for_bundle(path),
                 path.with_name(f"{path.stem}.mods.zip"),
             )
 
-    def test_native_vortex_collection_json_converts_to_readable_mvtb(self):
+    def test_native_vortex_collection_json_converts_to_profile_data_json(self):
         native = {
             "info": {"name": "Native Test", "domainName": "skyrimspecialedition", "author": "Curator"},
             "mods": [

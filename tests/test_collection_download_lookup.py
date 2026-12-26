@@ -162,7 +162,7 @@ class CollectionDownloadLookupTests(unittest.TestCase):
             output = Path(temporary) / "profile-data.json"
             with self.assertLogs(logger, level="INFO") as captured:
                 export_vortex_profile_as_collection_bundle(
-                    state, "skyrimse", "profile-1", output, logger, export_format="profile_data",
+                    state, "skyrimse", "profile-1", output, logger,
                 )
             manifest, _members = read_bundle_contents(output)
         log_text = "\n".join(captured.output)
@@ -170,7 +170,7 @@ class CollectionDownloadLookupTests(unittest.TestCase):
         self.assertNotIn("installed_mod_key", log_text)
         exported_mod = manifest["mods"][0]
         vortex_ext = exported_mod["extensions"]["vortex"]
-        self.assertIsNone(vortex_ext["archiveId"])
+        self.assertNotIn("archiveId", vortex_ext)
         self.assertEqual(vortex_ext["downloadMetadata"], {})
 
 

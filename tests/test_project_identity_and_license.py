@@ -13,7 +13,9 @@ import mo2_vortex_bridge.version as version_module
 class ProjectIdentityAndLicenseTests(unittest.TestCase):
     def test_application_name_and_requested_version(self) -> None:
         self.assertEqual(APP_NAME, "Mod Manager Toolkit")
-        self.assertEqual(APP_VERSION, "0.120")
+        # This working source tree is based on the audited v0.152 baseline.
+        # Implementation work and concept-document revisions do not imply a release bump.
+        self.assertEqual(APP_VERSION, "0.152")
         self.assertEqual(app_display_name(), "Mod Manager Toolkit")
 
     def test_fork_label_is_reflected_in_application_display_name(self) -> None:

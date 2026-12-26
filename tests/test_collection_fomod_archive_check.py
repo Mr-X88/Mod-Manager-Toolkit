@@ -39,13 +39,17 @@ def _fixture(root: Path):
 
 def test_collection_fomod_check_uses_profile_transfer_verifier_and_scrubs_local_paths(tmp_path):
     state, manifest, download = _fixture(tmp_path)
+    manifest["profiles"] = [{"id": "selected-non-active-profile", "name": "Exported Profile"}]
     logger = logging.getLogger("test.collection.fomod")
     captured = {}
 
-    def fake_countercheck(state_arg, game_id, snapshot, candidates, logger_arg, progress_callback=None):
+    def fake_countercheck(state_arg, game_id, snapshot, candidates, logger_arg, progress_callback=None,
+                          fomod_enrichment_callback=None, selected_profile_id=None,
+                          reconstruct_automatically=False, convert_to_mo2_plus=False):
         captured["state"] = state_arg
         captured["game_id"] = game_id
         captured["snapshot_root"] = snapshot.root
+        captured["selected_profile_id"] = selected_profile_id
         captured["candidates"] = candidates
         candidates[0]["record"]["fomod"] = {
             "installerType": "fomod", "selectionState": "known",
@@ -73,11 +77,13 @@ def test_collection_fomod_check_uses_profile_transfer_verifier_and_scrubs_local_
     with patch("mo2_vortex_bridge.vortex_files._run_fomod_archive_countercheck", side_effect=fake_countercheck) as check:
         summary = _apply_collection_fomod_archive_check(
             state, "skyrimse", tmp_path, manifest, logger,
+            verify_fomod_archive=True,
         )
 
     check.assert_called_once()
     assert captured["game_id"] == "skyrimse"
     assert captured["snapshot_root"] == tmp_path.resolve()
+    assert captured["selected_profile_id"] == "selected-non-active-profile"
     assert captured["candidates"][0]["download"] is download
     assert captured["candidates"][0]["rawFomod"]["type"] == "fomod"
     assert summary["checkedModCount"] == 1
@@ -95,15 +101,13 @@ def test_collection_fomod_check_uses_profile_transfer_verifier_and_scrubs_local_
     assert "candidateLocationsTried" not in portable_entry
 
 
-def test_collection_fomod_check_requires_vortex_user_data_root():
-    import pytest
-    from mo2_vortex_bridge.collection_transfer import CollectionTransferError
-
-    with pytest.raises(CollectionTransferError, match="requires the selected Vortex user-data folder"):
-        _apply_collection_fomod_archive_check(
-            {"persistent": {}}, "skyrimse", None, {"mods": []},
-            logging.getLogger("test.collection.fomod.no-root"),
-        )
+def test_collection_fomod_check_without_vortex_user_data_root_keeps_raw_choices_and_skips_enrichment():
+    summary = _apply_collection_fomod_archive_check(
+        {"persistent": {}}, "skyrimse", None, {"mods": []},
+        logging.getLogger("test.collection.fomod.no-root"),
+    )
+    assert summary["checkedModCount"] == 0
+    assert summary["skippedReason"] == "vortex_user_data_folder_unavailable"
 
 
 def test_collection_fomod_check_includes_download_only_member_when_archive_is_known(tmp_path):
@@ -116,8 +120,11 @@ def test_collection_fomod_check_includes_download_only_member_when_archive_is_kn
     }]}
     captured = {}
 
-    def fake_countercheck(_state, _game, _snapshot, candidates, _logger, progress_callback=None):
+    def fake_countercheck(_state, _game, _snapshot, candidates, _logger, progress_callback=None,
+                          fomod_enrichment_callback=None, selected_profile_id=None,
+                          reconstruct_automatically=False, convert_to_mo2_plus=False):
         captured["candidates"] = candidates
+        captured["selected_profile_id"] = selected_profile_id
         return {"enabled": True, "checkedModCount": len(candidates), "archiveConfigFoundCount": 0}
 
     with patch("mo2_vortex_bridge.vortex_files._run_fomod_archive_countercheck", side_effect=fake_countercheck):

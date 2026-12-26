@@ -35,7 +35,7 @@ class GuiLogQueueTests(unittest.TestCase):
         hidden = (
             "Transfer sample trace (alphabetically first active source mod): {large trace}",
             "END-OF-RUN TRANSFER SAMPLE TRACE (copy of transfer.log): {large trace}",
-            "DEPENDENCY-RULE SIX-FIELD MATCH TRACE: {candidate details}",
+            "DEPENDENCY-RULE PORTABLE-FIVE-FIELD MATCH TRACE: {candidate details}",
             "Vortex rule diagnostic: status=source_descriptor_enriched",
             "Vortex rule diagnostic summary: analyzed=200",
             "Applied Vortex->MO2 rule using shared Mod Matching: owner_source=Alpha",
@@ -67,11 +67,11 @@ class GuiLogQueueTests(unittest.TestCase):
         capture = CaptureHandler()
         self.logger.addHandler(capture)
         try:
-            self.emit(logging.DEBUG, "DEPENDENCY-RULE SIX-FIELD MATCH TRACE: disk diagnostic")
+            self.emit(logging.DEBUG, "DEPENDENCY-RULE PORTABLE-FIVE-FIELD MATCH TRACE: disk diagnostic")
         finally:
             self.logger.removeHandler(capture)
             capture.close()
-        self.assertEqual(received, ["DEPENDENCY-RULE SIX-FIELD MATCH TRACE: disk diagnostic"])
+        self.assertEqual(received, ["DEPENDENCY-RULE PORTABLE-FIVE-FIELD MATCH TRACE: disk diagnostic"])
         self.assertEqual(self.queued(), [])
 
 

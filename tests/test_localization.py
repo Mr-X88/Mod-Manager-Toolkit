@@ -34,55 +34,13 @@ class LocalizationTests(unittest.TestCase):
         self.assertEqual(translate_source_text(self.source), "No Skyrim installation folder is selected.")
 
 
-    def test_pyinstaller_language_directory_uses_internal_bundle_root(self) -> None:
-        import shutil
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
-
-        import mo2_vortex_bridge.gui as gui
-
-        source_root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as temporary:
-            temporary_root = Path(temporary)
-            bundle_root = temporary_root / "_internal"
-            app_root = temporary_root / "Mod Manager Toolkit"
-            app_root.mkdir()
-            shutil.copytree(source_root / "languages", bundle_root / "languages")
-            # An empty same-named folder beside the EXE must not shadow the
-            # catalogs that PyInstaller placed under sys._MEIPASS.
-            (app_root / "languages").mkdir()
-
-            with (
-                patch.object(gui.sys, "frozen", True, create=True),
-                patch.object(gui.sys, "_MEIPASS", str(bundle_root), create=True),
-                patch.object(gui, "_project_root", return_value=app_root),
-            ):
-                language_dir = gui._language_directory()
-                self.assertEqual(language_dir, bundle_root / "languages")
-                catalogs = gui._load_language_files(language_dir)
-
-            self.assertEqual(
-                catalogs["en"]["translations"]["tab_profile_transfer"],
-                "Profile Transfer",
-            )
-            self.assertEqual(
-                catalogs["de"]["translations"]["tab_profile_transfer"],
-                "Profilübertragung",
-            )
-            self.assertEqual(
-                catalogs["en"]["translations"]["matching_filter_name"],
-                "Name",
-            )
-
-    def test_all_source_templates_have_english_and_german_catalogue_entries(self) -> None:
+    def test_all_source_templates_have_english_catalogue_entries(self) -> None:
         import ast
         import json
         from pathlib import Path
 
         project_root = Path(__file__).resolve().parents[1]
         en = json.loads((project_root / "languages" / "en.json").read_text(encoding="utf-8"))["translations"]
-        de = json.loads((project_root / "languages" / "de.json").read_text(encoding="utf-8"))["translations"]
         missing = []
         for source_file in (project_root / "src" / "mo2_vortex_bridge").glob("*.py"):
             tree = ast.parse(source_file.read_text(encoding="utf-8"))
@@ -97,9 +55,9 @@ class LocalizationTests(unittest.TestCase):
                 if not isinstance(template_node, ast.Constant) or not isinstance(template_node.value, str):
                     continue
                 key = "legacy_source_" + hashlib.sha1(template_node.value.encode("utf-8")).hexdigest()[:20]
-                if key not in en or key not in de:
+                if key not in en:
                     missing.append(f"{source_file.name}:{node.lineno}:{template_node.value}")
-        self.assertEqual(missing, [], "Missing localization catalogue entries: " + "; ".join(missing))
+        self.assertEqual(missing, [], "Missing English localization catalogue entries: " + "; ".join(missing))
 
     def test_hpatchz_current_file_phase_is_translated_at_operation_time(self) -> None:
         import json
@@ -110,7 +68,15 @@ class LocalizationTests(unittest.TestCase):
         en = json.loads((project_root / "languages" / "en.json").read_text(encoding="utf-8"))["translations"]
         de = json.loads((project_root / "languages" / "de.json").read_text(encoding="utf-8"))["translations"]
         configure_localization({"en": {"translations": en}, "de": {"translations": de}}, "de")
-        self.assertEqual(translate_source_text(_HPATCHZ_PROGRESS_PHASE), "Delta-Patch anwenden (SSEVSS / hpatchz; aktuelle Datei)")
+        key = "legacy_source_" + hashlib.sha1(_HPATCHZ_PROGRESS_PHASE.encode("utf-8")).hexdigest()[:20]
+        translated = translate_source_text(_HPATCHZ_PROGRESS_PHASE)
+        ui_worklist = json.loads((project_root / "localization" / "worklists" / "LOCALIZATION_UI_TEXT_WORKLIST.json").read_text(encoding="utf-8"))
+        entry = next(item for item in ui_worklist["entries"] if item["key"] == key)
+        expected = entry.get("previous_values", {}).get("de")
+        self.assertEqual(translated, expected if expected and expected != _HPATCHZ_PROGRESS_PHASE else entry["placeholder"])
+        worklist = json.loads((project_root / "localization" / "worklists" / "LOCALIZATION_UI_TEXT_WORKLIST.json").read_text(encoding="utf-8"))
+        archived = next(entry for entry in worklist["entries"] if entry["key"] == key)
+        self.assertEqual(archived["previous_values"]["de"], "Delta-Patch anwenden (SSEVSS / hpatchz; aktuelle Datei)")
         set_language("en")
         self.assertEqual(translate_source_text(_HPATCHZ_PROGRESS_PHASE), _HPATCHZ_PROGRESS_PHASE)
 

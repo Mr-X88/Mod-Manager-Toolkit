@@ -161,9 +161,8 @@ class CollectionVortexModFileImportTests(unittest.TestCase):
         self.assertEqual(result["modsCreated"], 2)
         self.assertEqual(self.prepare_kwargs["include_mod_files"], True)
         self.assertTrue(self.prepare_kwargs["source_archives_omitted_from_package"])
-        # Positional argument 6 is Profile Transfer's use_hardlinks flag.
-        # The extracted sidecar and staging folder share this test filesystem.
-        self.assertTrue(self.prepare_args[5])
+        # Positional argument 6 is the legacy hardlink flag; it is now always disabled.
+        self.assertFalse(self.prepare_args[5])
         self.assertEqual(self.prepare_kwargs["source_folder_overrides_by_ref"]["mod-a"], self.sidecar_root / "folder-a")
         self.assertEqual(result["archiveDownloadRowsQueued"], 1)
         self.assertEqual(result["archiveDownloadRowsInvalid"], 1)
@@ -183,28 +182,22 @@ class CollectionVortexModFileImportTests(unittest.TestCase):
         self.assertEqual(self.commit_calls[0][1], self.staging)
         self.assertIsNone(result["stagingBackupRoot"])
 
-    def test_collection_payload_and_staging_use_same_filesystem_for_hardlinks(self):
-        self.assertTrue(vortex_direct._paths_share_filesystem(
-            self.sidecar_root, self.staging / "not-created-yet" / "mods",
-        ))
-
-    def test_collection_import_falls_back_to_copy_on_a_different_volume(self):
-        with patch.object(vortex_direct, "_paths_share_filesystem", return_value=False):
-            self._run()
+    def test_collection_import_always_uses_independent_copy_mode(self):
+        self._run()
         self.assertFalse(self.prepare_args[5])
 
-    def test_hardlinked_staging_file_survives_temporary_source_cleanup(self):
+    def test_collection_staging_file_is_independent_of_temporary_source(self):
         source_folder = self.sidecar_root / "folder-a"
         destination_folder = self.root / "prepared" / "mod-a"
         destination_folder.mkdir(parents=True)
-        result = vortex_direct._copy_or_link_mod(
-            source_folder, destination_folder, True, LOGGER,
+        result = vortex_direct._copy_mod_files(
+            source_folder, destination_folder, LOGGER,
         )
         source_file = source_folder / "folder-a.txt"
         destination_file = destination_folder / "folder-a.txt"
-        self.assertEqual(result["filesLinked"], 1)
-        self.assertEqual(result["filesCopied"], 0)
-        source_file.unlink()
+        self.assertEqual(result["filesLinked"], 0)
+        self.assertEqual(result["filesCopied"], 1)
+        source_file.write_text("changed at source", encoding="utf-8")
         self.assertEqual(destination_file.read_text(encoding="utf-8"), "folder-a")
 
     def test_collection_import_aborts_and_restores_database_when_download_rows_fail_readback(self):

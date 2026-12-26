@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from mo2_vortex_bridge import APP_VERSION, __version__
+from mo2_vortex_bridge.import_notices import build_transfer_result_notices
 from mo2_vortex_bridge.logging_setup import (
     attach_mod_matching_log_handler,
     finish_run,
@@ -57,6 +58,26 @@ class AppVersionAndTransferReportTests(unittest.TestCase):
         })
         self.assertIn("Queued Vortex archive placeholders created (archive bytes unavailable): 2", warnings)
         self.assertIn("Existing Vortex download rows found incomplete/invalid and handled: 1", warnings)
+
+    def test_profile_order_storage_warning_is_included_in_transfer_completion_details(self):
+        warning = "Profile-scoped deployment rules are stored but NOT enforced by native Vortex deployment."
+        warnings = _collect_transfer_warning_messages({"profileOrderEnforcementWarning": warning})
+        self.assertEqual(warnings, [warning])
+
+    def test_global_rule_storage_is_shown_as_information_not_as_warning(self):
+        notice = "Before/After rules apply globally."
+        result = {"profileOrderEnforcementNotice": notice}
+        self.assertEqual(_collect_transfer_warning_messages(result), [])
+        with tempfile.TemporaryDirectory() as temp:
+            report = _format_profile_transfer_report(result, temp, "created")
+        self.assertIn(f"Information:\n- {notice}\n\nWarnings:\nnone", report)
+        notices = build_transfer_result_notices(result)
+        self.assertEqual([item["severity"] for item in notices if notice in str(item)], ["info"])
+
+    def test_fomod_options_without_effect_are_shown_as_information(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = _format_profile_transfer_report({}, temp, "created", information="No effect:\n- Mod => Group: Option")
+        self.assertIn("Information:\nNo effect:\n- Mod => Group: Option\n\nWarnings:\nnone", report)
 
     def test_missing_archives_use_missing_import_data_warning_label(self):
         warnings = _collect_transfer_warning_messages({
@@ -109,7 +130,7 @@ class AppVersionAndTransferReportTests(unittest.TestCase):
         report = _format_profile_transfer_report(
             {
                 "status": "created",
-                "targetProfile": r"D:\ExampleData\MO2\profiles\TP_26",
+                "targetProfile": r"D:\ExampleData\MO2\profiles\Example",
                 "matchedMods": 232,
                 "unmatchedMods": [],
                 "transferWarningMessages": [],
@@ -176,7 +197,7 @@ class AppVersionAndTransferReportTests(unittest.TestCase):
     def test_profile_transfer_report_lists_warnings_and_errors(self):
         report = _format_profile_transfer_report(
             {
-                "targetProfile": "TP_26",
+                "targetProfile": "Example",
                 "matchedMods": 230,
                 "unmatchedMods": [{"name": "Missing Mod"}],
                 "transferWarningMessages": ["Archive unavailable"],

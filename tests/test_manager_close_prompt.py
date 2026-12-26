@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from mo2_vortex_bridge.localization_quality import format_fields
 from mo2_vortex_bridge import manager_dialogs, vortex_direct
 from mo2_vortex_bridge.manager_dialogs import (
     close_manager_from_guard_error, manager_prompt_text, normalize_manager_names, request_manager_close,
@@ -289,6 +290,7 @@ class ManagerClosePromptTests(unittest.TestCase):
         self.assertNotIn("dialog.wait_window(", prompt_source)
 
     def test_manager_dialog_strings_are_loaded_from_translation_section(self):
+        import json
         from pathlib import Path
         from mo2_vortex_bridge.gui import _load_language_files
 
@@ -304,13 +306,22 @@ class ManagerClosePromptTests(unittest.TestCase):
         for code, language in languages.items():
             self.assertTrue(required_keys.issubset(language["translations"]), code)
         german = languages["de"]["translations"]
+        project_root = Path(__file__).resolve().parents[1]
+        worklist = json.loads((project_root / "localization" / "worklists" / "LOCALIZATION_UI_TEXT_WORKLIST.json").read_text(encoding="utf-8"))
+        entries = {entry["key"]: entry for entry in worklist["entries"]}
+        archived = {key: entry.get("previous_values", {}) for key, entry in entries.items()}
         self.assertEqual(
-            german["manager_close_prompt_single"],
+            archived["manager_close_prompt_single"]["de"],
             "{manager} ist noch geöffnet. Soll {manager} geschlossen werden?",
         )
-        self.assertEqual(german["manager_close_yes"], "Ja")
-        self.assertEqual(german["manager_close_cancel"], "Abbrechen")
-        self.assertEqual(german["manager_close_joiner"], " und ")
+        self.assertEqual(archived["manager_close_yes"]["de"], "Ja")
+        self.assertEqual(archived["manager_close_cancel"]["de"], "Abbrechen")
+        self.assertEqual(archived["manager_close_joiner"]["de"], " und ")
+        # The German texts are translated; no worklist placeholder may be left.
+        for key in required_keys:
+            self.assertTrue(german[key].strip(), key)
+            self.assertNotEqual(german[key], entries[key]["placeholder"], key)
+            self.assertEqual(format_fields(german[key]), set(entries[key]["format_fields"]), key)
 
 
 

@@ -218,8 +218,7 @@ def request_manager_close_async(
 ) -> threading.Thread:
     """Detect running managers off-thread, then prompt and complete on Tk's thread.
 
-    Process enumeration can launch ``tasklist`` and, when needed, PowerShell/CIM.
-    Doing that work in a button callback blocks the whole Tk event loop (including
+    Doing process enumeration in a button callback blocks the whole Tk event loop (including
     scrolling and repainting).  This helper keeps all OS/process work on a daemon
     thread and uses ``after`` only from the UI thread to collect the result.
 
@@ -258,7 +257,7 @@ def request_manager_close_async(
             try:
                 parent.after(max(10, int(poll_interval_ms)), poll)
             except Exception:
-                # The owning window may have been destroyed while tasklist/CIM
+                # The owning window may have been destroyed while the check
                 # was still running.  There is no safe UI to resume into.
                 return
             return

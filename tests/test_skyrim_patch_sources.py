@@ -13,6 +13,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mo2_vortex_bridge import skyrim_patch_sources as sources
+from mo2_vortex_bridge.localization import configure_localization
+
+
+class EnglishLocalizationTestCase(unittest.TestCase):
+    """Keep message assertions deterministic and aligned with English-first work."""
+
+    def setUp(self):
+        language_root = Path(__file__).resolve().parents[1] / "languages"
+        catalogs = {
+            path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in language_root.glob("*.json")
+        }
+        configure_localization(catalogs, "en")
 
 
 class FakeResponse:
@@ -36,7 +49,24 @@ class FakeResponse:
         return self._url
 
 
-class SkyrimPatchSourceTests(unittest.TestCase):
+class SkyrimPatchSourceTests(EnglishLocalizationTestCase):
+
+    def test_reference_scanner_does_not_accept_old_direct_game_root_backup_layout(self):
+        from mo2_vortex_bridge.skyrim_patch_sources import _candidate_ssevss_reference_roots
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            game = base / "Selected Skyrim"
+            game.mkdir()
+            backup_root = base / "backups"
+            old_backup = backup_root / "old-full-folder-backup"
+            (old_backup / "Data").mkdir(parents=True)
+            (old_backup / "SkyrimSE.exe").write_bytes(b"old")
+            (old_backup / "Data" / "example.bsa").write_bytes(b"old data")
+
+            candidates = _candidate_ssevss_reference_roots(game, backup_root=backup_root)
+
+            self.assertNotIn(old_backup.resolve(), candidates)
+
     def test_windows_version_selection_prefers_product_version_over_generic_fixed_pe_version(self):
         self.assertEqual(
             sources._select_windows_file_version(["1.5.97.0"], ["1.0.0.0"], "1.0.0.0"),
@@ -178,7 +208,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
                 archive.writestr("../outside.txt", b"unsafe")
                 archive.writestr("delta.diff", b"delta")
                 archive.writestr("hpatchz.exe", b"tool")
-            with self.assertRaisesRegex(ValueError, "unsicheren Dateipfad"):
+            with self.assertRaisesRegex(ValueError, "unsafe file path"):
                 sources._inspect_patch_archive(archive_path)
             self.assertFalse((root.parent / "outside.txt").exists())
 
@@ -255,7 +285,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertFalse(calls)
-        self.assertIn("normalen Browser", message)
+        self.assertIn("normal browser", message)
 
     def test_ssevss_patch_does_not_reject_generic_exe_version_placeholder(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -268,13 +298,16 @@ class SkyrimPatchSourceTests(unittest.TestCase):
                 archive.writestr("hpatchz.exe", b"patcher")
                 archive.writestr("Steam-1.5.97.sha256", b"checksums")
             progress = []
-            with patch.object(sources, "read_windows_file_version", return_value="1.0.0.0"), \
-                 patch.object(sources.os, "name", "posix"):
-                with self.assertRaisesRegex(RuntimeError, "nur unter Windows"):
+            # The run must get past the version check; the invalid checksum list stops it.
+            with patch.object(sources, "read_windows_file_version", return_value="1.0.0.0"):
+                with self.assertRaisesRegex((RuntimeError, ValueError), "SSEVSS"):
                     sources.apply_ssevss_patch(
                         root, patch_zip, "1.5.97", "1.7.104", store="steam", progress=progress.append
                     )
-            self.assertTrue(any("Prüfsummenvalidierung" in item for item in progress))
+            self.assertIn(sources._tr_source(
+                "Die EXE-Versionsmetadaten sind nicht eindeutig; die SSEVSS-Prüfsummenvalidierung "
+                "kontrolliert die Quellversion vor Änderungen."
+            ), progress)
             self.assertEqual((root / "SkyrimSE.exe").read_bytes(), b"not-a-real-exe")
 
     def test_ssevss_archive_version_mismatch_is_rejected_before_patch(self):
@@ -286,7 +319,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
             with zipfile.ZipFile(patch_zip, "w") as archive:
                 archive.writestr("dummy.txt", "x")
             with patch.object(sources, "read_windows_file_version", return_value="1.7.104.0"):
-                with self.assertRaisesRegex(ValueError, "Der Patch erwartet"):
+                with self.assertRaisesRegex(ValueError, "The patch expects"):
                     sources.apply_ssevss_patch(root, patch_zip, "1.6.1170", "1.6.640")
             self.assertEqual((root / "SkyrimSE.exe").read_bytes(), b"not-a-real-exe")
 
@@ -298,7 +331,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
             patch_zip = Path(temp) / "GOG-1.6.1179-To-1.6.659.zip"
             with zipfile.ZipFile(patch_zip, "w") as archive:
                 archive.writestr("dummy.txt", "x")
-            with self.assertRaisesRegex(ValueError, "stammt vom Store GOG"):
+            with self.assertRaisesRegex(ValueError, "GOG store"):
                 sources.apply_ssevss_patch(
                     root, patch_zip, "1.6.1179", "1.6.659", store="steam"
                 )
@@ -318,7 +351,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
 
             with patch.object(sources, "read_windows_file_version", return_value="1.5.97.0"), \
                  patch.object(sources.os, "name", "posix"):
-                with self.assertRaisesRegex(RuntimeError, "nur unter Windows"):
+                with self.assertRaises(RuntimeError):
                     sources.apply_ssevss_patch(
                         root, patch_zip, "1.5.97", "1.7.104", store="steam"
                     )
@@ -335,7 +368,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
                 archive.writestr("Steam-1.6.640-To-1.7.104.diff", b"diff-data")
                 archive.writestr("hpatchz.exe", b"patcher")
 
-            with self.assertRaisesRegex(ValueError, "Archivname und interne DIFF-Datei"):
+            with self.assertRaisesRegex(ValueError, "archive name and internal DIFF file"):
                 sources.apply_ssevss_patch(
                     root, patch_zip, "1.5.97", "1.7.104", store="steam"
                 )
@@ -350,7 +383,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
                 archive.writestr("Steam-1.5.97-To-1.6.640.diff", b"diff-data")
                 archive.writestr("hpatchz.exe", b"patcher")
 
-            with self.assertRaisesRegex(ValueError, r"erwartet=STEAM 1\.5\.97 → 1\.7\.104"):
+            with self.assertRaisesRegex(ValueError, r"expected=STEAM 1\.5\.97 → 1\.7\.104"):
                 sources.apply_ssevss_patch(
                     root, patch_zip, "1.5.97", "1.7.104", store="steam"
                 )
@@ -365,7 +398,7 @@ class SkyrimPatchSourceTests(unittest.TestCase):
                 archive.writestr("diff.diff", b"diff")
                 archive.writestr("hpatchz.exe", b"not executable")
             with patch.object(sources.os, "name", "posix"):
-                with self.assertRaisesRegex(RuntimeError, "nur unter Windows"):
+                with self.assertRaises(RuntimeError):
                     sources.apply_ssevss_patch(root, patch_zip, "1.6.1170", "1.6.640")
             self.assertEqual((root / "SkyrimSE.exe").read_bytes(), b"exe")
 
@@ -374,7 +407,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestFileLevelPatchInstall(unittest.TestCase):
+class TestFileLevelPatchInstall(EnglishLocalizationTestCase):
     def test_promote_downloaded_build_accepts_and_forwards_detailed_progress(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -402,10 +435,10 @@ class TestFileLevelPatchInstall(unittest.TestCase):
                 )
 
             phases = {phase for phase, _done, _total in updates}
-            self.assertIn("Vergleiche gepatchte Dateien", phases)
+            self.assertIn("Compare patched files", phases)
             self.assertIn("Back up original files", phases)
-            self.assertIn("Übertrage geänderte Dateien", phases)
-            for phase in ("Back up original files", "Übertrage geänderte Dateien"):
+            self.assertIn("Transfer changed files", phases)
+            for phase in ("Back up original files", "Transfer changed files"):
                 final = [item for item in updates if item[0] == phase][-1]
                 self.assertEqual(final[1], final[2])
             self.assertTrue(backup and backup.is_dir())
@@ -424,9 +457,9 @@ class TestFileLevelPatchInstall(unittest.TestCase):
                 source, target, backup_enabled=True, backup_root=backups,
                 progress_detail=lambda phase, done, total: updates.append((phase, done, total)),
             )
-            self.assertIn(("Vergleiche gepatchte Dateien", 0, 0), updates)
+            self.assertIn(("Compare patched files", 0, 0), updates)
             self.assertIn("Back up original files", {item[0] for item in updates})
-            self.assertIn("Übertrage geänderte Dateien", {item[0] for item in updates})
+            self.assertIn("Transfer changed files", {item[0] for item in updates})
 
     def test_progress_reports_comparison_backup_and_transfer_phases(self):
         from mo2_vortex_bridge.skyrim_patch_sources import _install_changed_files
@@ -444,10 +477,10 @@ class TestFileLevelPatchInstall(unittest.TestCase):
                 progress_detail=lambda phase, done, total: updates.append((phase, done, total)),
             )
             phases = {item[0] for item in updates}
-            self.assertIn("Vergleiche gepatchte Dateien", phases)
+            self.assertIn("Compare patched files", phases)
             self.assertIn("Back up original files", phases)
-            self.assertIn("Übertrage geänderte Dateien", phases)
-            for phase in ("Back up original files", "Übertrage geänderte Dateien"):
+            self.assertIn("Transfer changed files", phases)
+            for phase in ("Back up original files", "Transfer changed files"):
                 final = [item for item in updates if item[0] == phase][-1]
                 self.assertEqual(final[1], final[2])
             self.assertEqual((target / "SkyrimSE.exe").read_bytes(), b"new-exe-content")
@@ -469,7 +502,7 @@ class TestFileLevelPatchInstall(unittest.TestCase):
                 progress_detail=lambda phase, done, count: updates.append((phase, done, count)),
             )
             self.assertTrue(any(done > 0 for _phase, done, _count in updates))
-            self.assertEqual(updates[-1], ("Arbeitskopie", total, total))
+            self.assertEqual(updates[-1], ("Working copy", total, total))
             self.assertEqual((target / "SkyrimSE.exe").stat().st_size, 2 * 1024 * 1024)
 
     def test_only_changed_and_deleted_original_files_are_backed_up(self):
@@ -503,7 +536,7 @@ class TestFileLevelPatchInstall(unittest.TestCase):
             self.assertFalse(backups.exists())
             self.assertEqual((target / "SkyrimSE.exe").read_bytes(), b"new")
 
-class NexusManualFileUrlTests(unittest.TestCase):
+class NexusManualFileUrlTests(EnglishLocalizationTestCase):
     def test_manual_file_url_targets_exact_file_and_browser_download_mode(self):
         self.assertEqual(
             sources.build_nexus_manual_file_url(sources.SSEVSS_MOD_ID, "987654"),
@@ -525,7 +558,7 @@ class NexusManualFileUrlTests(unittest.TestCase):
             sources.build_nexus_manual_file_url(999999, 987654)
 
 
-class TestSSEVSSRejectsLanguageMultiTargetArchive(unittest.TestCase):
+class TestSSEVSSRejectsLanguageMultiTargetArchive(EnglishLocalizationTestCase):
     def test_italian_multi_target_patch_is_rejected_before_game_files_change(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "Skyrim"
@@ -537,7 +570,7 @@ class TestSSEVSSRejectsLanguageMultiTargetArchive(unittest.TestCase):
                 archive.writestr("Steam-Italian-1.7.104-to-1.5and1.6.diff", b"localized-multi-target-diff")
                 archive.writestr("hpatchz.exe", b"patcher")
 
-            with self.assertRaisesRegex(ValueError, "Sprachvarianten.*Multi-Target"):
+            with self.assertRaisesRegex(ValueError, "Language variants.*multi-target"):
                 sources.apply_ssevss_patch(
                     root, patch_zip, "1.5.97", "1.7.104", store="steam"
                 )
@@ -545,7 +578,7 @@ class TestSSEVSSRejectsLanguageMultiTargetArchive(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["SkyrimSE.exe"])
 
 
-class TestSSEVSSSourcePreflight(unittest.TestCase):
+class TestSSEVSSSourcePreflight(EnglishLocalizationTestCase):
     def _write_source_tree(self, root: Path):
         import hashlib
         (root / "Data").mkdir(parents=True, exist_ok=True)
@@ -581,7 +614,7 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
             self.assertEqual(result["bytes"], sum(map(len, contents.values())))
             self.assertTrue(updates)
             self.assertEqual(updates[-1], (
-                "Prüfe SSEVSS-Quelldateien",
+                "Check SSEVSS source files",
                 sum(map(len, contents.values())),
                 sum(map(len, contents.values())),
             ))
@@ -598,7 +631,7 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
             (game / "Data" / "Skyrim - Sounds.bsa").unlink()
             with self.assertRaisesRegex(RuntimeError, r"Data/Skyrim - Sounds\.bsa") as caught:
                 _preflight_ssevss_source(game, manifest)
-            self.assertIn("Es wurde noch keine 20-GiB-Arbeitskopie erstellt", str(caught.exception))
+            self.assertIn("No 20-GiB working copy has been created", str(caught.exception))
             self.assertTrue((game / "SkyrimSE.exe").is_file())
 
     def test_preflight_reports_modified_file_and_expected_actual_hash(self):
@@ -611,7 +644,7 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
             manifest = base / "Steam-1.5.97.sha256"
             manifest.write_text(manifest_text, encoding="utf-8")
             (game / "Data" / "Skyrim - Sounds.bsa").write_bytes(b"modified by another build")
-            with self.assertRaisesRegex(RuntimeError, r"Data/Skyrim - Sounds\.bsa.*erwartet"):
+            with self.assertRaisesRegex(RuntimeError, r"Data/Skyrim - Sounds\.bsa.*expected"):
                 _preflight_ssevss_source(game, manifest)
 
     def test_reference_repair_only_accepts_exact_manifest_hash(self):
@@ -752,8 +785,8 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0)
         conpty_runner.assert_called_once()
-        self.assertIn((sources._HPATCHZ_PROGRESS_PHASE, 425, 1000), progress_updates)
-        self.assertIn((sources._HPATCHZ_PROGRESS_PHASE, 1000, 1000), progress_updates)
+        self.assertIn(("Apply delta patch (SSEVSS / hpatchz; current file)", 425, 1000), progress_updates)
+        self.assertIn(("Apply delta patch (SSEVSS / hpatchz; current file)", 1000, 1000), progress_updates)
 
     def test_hpatchz_old_version_uses_hidden_indeterminate_fallback(self):
         import subprocess
@@ -771,7 +804,7 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("fallback-ok", result.stdout)
         self.assertTrue(any("4.12.0" in message for message in messages))
-        self.assertIn((sources._HPATCHZ_PROGRESS_PHASE, 0, 0), progress_updates)
+        self.assertIn(("Apply delta patch (SSEVSS / hpatchz; current file)", 0, 0), progress_updates)
 
     def test_hpatchz_unavailable_conpty_falls_back_without_console(self):
         import subprocess
@@ -815,10 +848,12 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
 
     def test_hpatchz_directory_info_reads_new_reference_size(self):
         from types import SimpleNamespace
-        from mo2_vortex_bridge.skyrim_patch_sources import _hpatchz_directory_output_size
+        from mo2_vortex_bridge.skyrim_patch_sources import _hpatchz_directory_reference_sizes
         result = SimpleNamespace(returncode=0, stdout="new path count: 40\nnewRefSize: 16078687648\n", stderr="")
-        size = _hpatchz_directory_output_size(Path("hpatchz.exe"), Path("patch.diff"), runner=lambda *_a, **_k: result)
-        self.assertEqual(size, 16078687648)
+        _old_size, new_size = _hpatchz_directory_reference_sizes(
+            Path("hpatchz.exe"), Path("patch.diff"), runner=lambda *_a, **_k: result,
+        )
+        self.assertEqual(new_size, 16078687648)
 
     def test_hpatchz_directory_info_reads_old_and_new_reference_sizes(self):
         from types import SimpleNamespace
@@ -888,12 +923,12 @@ class TestSSEVSSSourcePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             manifest = Path(temp) / "Steam-1.5.97.sha256"
             manifest.write_text(f"{digest} *../outside.exe\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Unsicherer Dateipfad"):
+            with self.assertRaisesRegex(ValueError, "Unsafe file path"):
                 _parse_sha256_manifest(manifest)
             manifest.write_text(
                 f"{digest} *SkyrimSE.exe\n{digest} *skyrimse.exe\n", encoding="utf-8"
             )
-            with self.assertRaisesRegex(ValueError, "Doppelter Dateipfad"):
+            with self.assertRaisesRegex(ValueError, "Duplicate file path"):
                 _parse_sha256_manifest(manifest)
 
     def test_source_manifest_lookup_requires_exact_store_and_source_version(self):

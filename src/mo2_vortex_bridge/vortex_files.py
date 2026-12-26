@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .worker_runtime import OperationCancelled
 from .companion import EXPORT_FORMAT
 from .selection import (VORTEX_NATIVE_RELATION_TYPES,
                         vortex_native_relation_summary_type)
@@ -32,11 +33,10 @@ from .plugin_dependencies import (scan_mod_plugin_masters, resolve_vortex_mod_st
 from .nexus_mod_requirements import fetch_nexus_mod_page_requirements
 from .game_identity import identity_from_vortex, vortex_id_for_domain
 from .mod_matching import strip_mod_name_version_suffix, strip_mod_name_version_suffix_fields
+from .order_evidence import log_order_pair_decision, log_order_scan_summary
 
 
 VORTEX_INSTANCE_DATA_FOLDER_NAME = "Vortex Data"
-VORTEX_LEGACY_PROFILE2_INSTANCE_NAME = "profile2"
-VORTEX_LEGACY_PROFILE2_MANIFEST_NAME = ".mvtb-vortex-profile2.json"
 
 
 @dataclass(frozen=True)
@@ -98,16 +98,14 @@ def _has_vortex_user_data_markers(folder: Path) -> bool:
     """Return whether *folder* looks like a Vortex ``--user-data`` root.
 
     The live state.v2 database is the strongest marker. Depending on the Vortex
-    build it may be a LevelDB directory or a DuckDB file. Older JSON-based
-    layouts are also recognized.
+    build it may be a LevelDB directory or a file-backed database. Full-state
+    backups are also recognized.
     """
     try:
         if not folder.is_dir():
             return False
         state_database = folder / "state.v2"
         if state_database.is_dir() or state_database.is_file():
-            return True
-        if any((folder / name).is_file() for name in ("state.json", "vortex-state.json")):
             return True
         backups = folder / "temp" / "state_backups_full"
         if backups.is_dir():
@@ -152,26 +150,6 @@ def _managed_vortex_instance_from_manifest(data_container: Path, instance_number
         return None
 
 
-def _legacy_profile2_user_data_from_manifest(data_container: Path) -> Path | None:
-    """Recognize the prior profile2 path until it has been safely renamed."""
-    marker = data_container / VORTEX_LEGACY_PROFILE2_MANIFEST_NAME
-    if not marker.is_file():
-        return None
-    try:
-        payload = json.loads(marker.read_text(encoding="utf-8-sig"))
-        if not isinstance(payload, dict) or int(payload.get("schemaVersion", 0) or 0) != 1:
-            return None
-        if str(payload.get("instanceName") or "").casefold() != VORTEX_LEGACY_PROFILE2_INSTANCE_NAME:
-            return None
-        recorded = Path(str(payload.get("userData") or "")).expanduser().resolve()
-        expected = (data_container / VORTEX_LEGACY_PROFILE2_INSTANCE_NAME).resolve()
-        if recorded != expected or not recorded.is_dir():
-            return None
-        return recorded
-    except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError, TypeError, ValueError):
-        return None
-
-
 def is_vortex_managed_instance_user_data_folder(folder: str | Path) -> bool:
     """Recognize Instance2..Instance10 using the exact MVTB sidecar marker."""
     try:
@@ -179,16 +157,9 @@ def is_vortex_managed_instance_user_data_folder(folder: str | Path) -> bool:
         match = re.fullmatch(r"Instance(\d+)", candidate.name, flags=re.IGNORECASE)
         if match:
             return _managed_vortex_instance_from_manifest(candidate.parent, int(match.group(1))) == candidate
-        if candidate.name.casefold() == VORTEX_LEGACY_PROFILE2_INSTANCE_NAME:
-            return _legacy_profile2_user_data_from_manifest(candidate.parent) == candidate
         return False
     except (OSError, RuntimeError, ValueError):
         return False
-
-
-def is_vortex_profile2_user_data_folder(folder: str | Path) -> bool:
-    """Compatibility alias; all managed isolated Vortex instances are accepted."""
-    return is_vortex_managed_instance_user_data_folder(folder)
 
 
 def _managed_vortex_user_data_for_selection(selected: Path) -> Path | None:
@@ -196,7 +167,7 @@ def _managed_vortex_user_data_for_selection(selected: Path) -> Path | None:
     candidates: list[Path] = []
     name = selected.name.casefold()
     lookup_name = name
-    if re.fullmatch(r"instance(?:[2-9]|10)", name) or name == VORTEX_LEGACY_PROFILE2_INSTANCE_NAME:
+    if re.fullmatch(r"instance(?:[2-9]|10)", name):
         candidates.append(selected.parent)
     elif name == VORTEX_INSTANCE_DATA_FOLDER_NAME.casefold():
         candidates.append(selected)
@@ -218,24 +189,12 @@ def _managed_vortex_user_data_for_selection(selected: Path) -> Path | None:
             if key in seen:
                 continue
             seen.add(key)
-            if lookup_name == VORTEX_LEGACY_PROFILE2_INSTANCE_NAME:
-                legacy = _legacy_profile2_user_data_from_manifest(container)
-                if legacy is not None:
-                    return legacy
             explicit_match = re.fullmatch(r"Instance(10|[2-9])", lookup_name, flags=re.IGNORECASE)
             numbers = [int(explicit_match.group(1))] if explicit_match else list(range(2, 11))
             matches = [
                 managed for number in numbers
                 if (managed := _managed_vortex_instance_from_manifest(container, number)) is not None
             ]
-            # Keep the exact legacy Profile2 marker recognizable until the
-            # guarded Profile2 -> Instance2 migration has actually completed.
-            # Include it in installation/container scans so old cleanup targets
-            # remain selectable, but never let it override an explicit InstanceN.
-            if not explicit_match:
-                legacy = _legacy_profile2_user_data_from_manifest(container)
-                if legacy is not None:
-                    matches.append(legacy)
             if len(matches) == 1:
                 return matches[0]
             if len(matches) > 1:
@@ -287,7 +246,7 @@ def resolve_vortex_user_data_folder(folder: str | Path) -> Path:
         return selected.parent.resolve()
 
     # Most specific match wins: an actual --user-data folder already contains
-    # state.v2 (or a supported legacy state marker).
+    # state.v2 or a full-state backup.
     if _has_vortex_user_data_markers(selected):
         return selected
 
@@ -395,16 +354,8 @@ def discover_vortex_state_file(vortex_dir: Path | None = None,
             except OSError:
                 if logger:
                     logger.exception("Could not scan Vortex backup directory: %s", backup_dir)
-        for name in ("state.json", "vortex-state.json"):
-            path = root / name
-            try:
-                if path.is_file():
-                    raw_candidates.append((path, root, "legacy-json-state", path.stat().st_mtime))
-            except OSError:
-                continue
-
-    # Validate newest files first. This avoids loading every historical snapshot
-    # into memory when a recent valid backup is already available.
+    # Validate newest full-state backups first. This avoids loading every
+    # historical snapshot into memory when a recent valid backup is available.
     raw_candidates.sort(key=lambda item: item[3], reverse=True)
     candidates: list[tuple[Path, Path, str, float]] = []
     for candidate in raw_candidates:
@@ -423,11 +374,11 @@ def discover_vortex_state_file(vortex_dir: Path | None = None,
                 f"again. Detected database: {locations}"
             )
         raise FileNotFoundError(
-            "No Vortex JSON state snapshot found. Expected %APPDATA%\\Vortex\\temp\\state_backups_full\\*.json "
-            "or state.json. Use --vortex-dir or --state-file to select a source explicitly."
+            "No Vortex full-state JSON backup found. Expected %APPDATA%\\Vortex\\temp\\state_backups_full\\*.json "
+            "Use --vortex-dir or --state-file to select a full-state backup explicitly."
         )
 
-    # Prefer the freshest valid full snapshot, while falling back to legacy JSON.
+    # Prefer the freshest valid full-state backup.
     candidates.sort(key=lambda item: item[3], reverse=True)
     path, root, kind, modified_ts = candidates[0]
     modified = datetime.fromtimestamp(modified_ts).astimezone()
@@ -510,6 +461,7 @@ def _safe_vortex_mod_attributes(value: Any) -> dict[str, Any]:
         "dependencyDefinitions", "dlcDependencyDefinitions",
         "mvtbVortexDependencyMetadata", "mvtbNexusFileRequirements",
         "mvtbNexusModPageRequirements", "mvtbMo2PrioritySnapshots",
+        "mvtbFomodPlusData",
     }
     result: dict[str, Any] = {}
     for key in allowed:
@@ -536,7 +488,7 @@ def _safe_vortex_mod_attributes(value: Any) -> dict[str, Any]:
             "fileDependencyRequirements", "nexusFileRequirements", "versionDependencies",
             "dlcDependencies", "dependencyDefinitions", "dlcDependencyDefinitions",
             "mvtbVortexDependencyMetadata", "mvtbNexusFileRequirements",
-            "mvtbNexusModPageRequirements",
+            "mvtbNexusModPageRequirements", "mvtbFomodPlusData",
         }:
             value = sanitize_collection_value(value, key=key)
             if value is None:
@@ -667,6 +619,20 @@ def _scan_vortex_staged_file_inventory(
     return found, complete, scanned, reason
 
 
+def _vortex_conflict_mod_type(objects: list[dict[str, Any]]) -> str:
+    """Return the Vortex mod type that decides where a mod is deployed.
+
+    ``objects[0]`` is the Vortex mod record. Its ``type`` is authoritative and
+    an empty string is a real value: the game's default mod type, which nearly
+    every ordinary mod uses. A record without any type is deployed the same way.
+    """
+    native_type = objects[0].get("type") if objects else None
+    if isinstance(native_type, str):
+        return native_type.strip()
+    mod_type, _ = _pick(objects, ("modTypeId", "type", "modType"))
+    return str(mod_type if mod_type is not None else "").strip()
+
+
 def _build_vortex_file_conflict_analysis(
     scan_sources: dict[str, dict[str, Any]], logger: logging.Logger,
     progress_callback: Any | None = None,
@@ -686,6 +652,8 @@ def _build_vortex_file_conflict_analysis(
     deployment_file_owners = deployment_file_owners if isinstance(deployment_file_owners, dict) else {}
     deployment_metadata = deployment_metadata if isinstance(deployment_metadata, dict) else {}
     deployment_evidence_available = deployment_metadata.get("usableForSelectedProfile") is True
+    # The manifest covers one mod type only; "" is the game's default type.
+    deployment_mod_type = str(deployment_metadata.get("modTypeId") or "").strip().casefold()
 
     inventories: dict[str, set[str]] = {}
     complete_by_mod: dict[str, bool] = {}
@@ -704,7 +672,7 @@ def _build_vortex_file_conflict_analysis(
         if logger:
             logger.debug(
                 "Vortex staged file inventory: mod=%s name=%s type=%s files=%d complete=%s reason=%s",
-                mod_id, source.get("name") or mod_id, source.get("modTypeId") or "<unknown>",
+                mod_id, source.get("name") or mod_id, source.get("modTypeId") or "<default>",
                 scanned, complete, reason or "none",
             )
         if progress_callback:
@@ -718,15 +686,18 @@ def _build_vortex_file_conflict_analysis(
 
     path_owners: dict[tuple[str, str], list[str]] = {}
     for mod_id, files in inventories.items():
+        # An empty type is the default mod type, not a missing one.
         mod_type = str(scan_sources[mod_id].get("modTypeId") or "").strip().casefold()
-        if not mod_type:
-            continue
         for relative in files:
             path_owners.setdefault((mod_type, relative), []).append(mod_id)
 
     pair_stats: dict[tuple[str, str], dict[str, Any]] = {}
     pair_limit_hit = False
-    for (_mod_type, relative), owners in sorted(path_owners.items()):
+    # Files shared by few mods first: a readme or fomod file contained in nearly
+    # every mod must not use up the pair limit before real conflicts are seen.
+    for (mod_type, relative), owners in sorted(
+        path_owners.items(), key=lambda item: (len(item[1]), item[0]),
+    ):
         unique_owners = sorted(set(owners), key=str.casefold)
         if len(unique_owners) < 2:
             continue
@@ -760,12 +731,14 @@ def _build_vortex_file_conflict_analysis(
                         "rightDeploymentWinsCount": 0,
                         "deploymentUnresolvedCount": 0,
                         "sampleFiles": [],
+                        "_sharedPaths": set(),
                         "inventoryComplete": bool(complete_by_mod[left] and complete_by_mod[right]),
                         "scanWarnings": [value for value in (reasons_by_mod[left], reasons_by_mod[right]) if value],
                         "_leftOverrides": left_overrides,
                         "_rightOverrides": right_overrides,
                     }
                 pair = pair_stats[pair_key]
+                pair["_sharedPaths"].add(relative)
                 pair["sharedFileCount"] += 1
                 left_has = relative in pair["_leftOverrides"]
                 right_has = relative in pair["_rightOverrides"]
@@ -777,7 +750,7 @@ def _build_vortex_file_conflict_analysis(
                     pair["rightWinsCount"] += 1
                 else:
                     pair["unresolvedCount"] += 1
-                if deployment_evidence_available:
+                if deployment_evidence_available and mod_type == deployment_mod_type:
                     deployed_winner = deployment_file_owners.get(relative)
                     if deployed_winner == left:
                         pair["leftDeploymentWinsCount"] += 1
@@ -797,6 +770,25 @@ def _build_vortex_file_conflict_analysis(
 
     pairs: list[dict[str, Any]] = []
     for pair in pair_stats.values():
+        exact_shared_paths = sorted(pair.pop("_sharedPaths", set()), key=str.casefold)
+        if logger:
+            log_order_pair_decision(
+                logger, source="vortex-file-conflict-inventory",
+                left=pair.get("leftName") or pair.get("leftVortexModId"),
+                right=pair.get("rightName") or pair.get("rightVortexModId"),
+                winner=None, loser=None, shared_path_count=pair.get("sharedFileCount", 0),
+                shared_paths=exact_shared_paths, result="candidate_evidence_pending_mo2_graph_reconciliation",
+                evidence={
+                    "leftWins": pair.get("leftWinsCount", 0),
+                    "rightWins": pair.get("rightWinsCount", 0),
+                    "bothOverride": pair.get("bothOverrideCount", 0),
+                    "unresolved": pair.get("unresolvedCount", 0),
+                    "deploymentLeftWins": pair.get("leftDeploymentWinsCount", 0),
+                    "deploymentRightWins": pair.get("rightDeploymentWinsCount", 0),
+                    "deploymentUnresolved": pair.get("deploymentUnresolvedCount", 0),
+                    "inventoryComplete": pair.get("inventoryComplete") is True,
+                },
+            )
         pair.pop("_leftOverrides", None)
         pair.pop("_rightOverrides", None)
         pairs.append(pair)
@@ -824,10 +816,10 @@ def _build_vortex_file_conflict_analysis(
         )
         for pair in pairs:
             logger.debug(
-                "Vortex file-conflict pair: left=%s right=%s mod_type=%s shared_files=%d left_wins=%d right_wins=%d both_override=%d unresolved=%d inventory_complete=%s samples=%s",
-                pair["leftName"], pair["rightName"], pair["modTypeId"], pair["sharedFileCount"],
+                "Vortex file-conflict pair evidence: left=%s right=%s mod_type=%s shared_files=%d left_wins=%d right_wins=%d both_override=%d unresolved=%d inventory_complete=%s",
+                pair["leftName"], pair["rightName"], pair["modTypeId"] or "<default>", pair["sharedFileCount"],
                 pair["leftWinsCount"], pair["rightWinsCount"], pair["bothOverrideCount"],
-                pair["unresolvedCount"], pair["inventoryComplete"], pair["sampleFiles"],
+                pair["unresolvedCount"], pair["inventoryComplete"],
             )
     return result
 
@@ -925,15 +917,16 @@ def _read_active_vortex_deployment_file_owners(
         return {}, metadata
     metadata["fileCount"] = len(entries)
 
-    # Vortex's deployment manifest is normally for the default game target.
-    # When one manifest is shared by multiple mod types, don't project its
-    # winner onto a different mod type without an explicit per-entry target.
+    # Vortex writes one manifest per mod type: ``vortex.deployment.json`` for the
+    # default type "" and ``vortex.deployment.<type>.json`` for every other one.
+    # Only the unsuffixed file is read here, so it describes the default type
+    # whenever such mods exist; never project its winner onto another type.
     scanned_types = {str(item.get("modTypeId") or "").strip().casefold()
-                     for item in scan_sources.values() if isinstance(item, dict) and item.get("modTypeId")}
+                     for item in scan_sources.values() if isinstance(item, dict)}
     manifest_type = str(raw_manifest.get("modTypeId") or raw_manifest.get("modType") or "").strip().casefold()
     if not manifest_type and len(scanned_types) == 1:
         manifest_type = next(iter(scanned_types))
-    elif not manifest_type and len(scanned_types) > 1:
+    elif not manifest_type and len(scanned_types) > 1 and "" not in scanned_types:
         metadata["status"] = "ambiguous_mod_type"
         metadata["ignoredNonDefaultTargets"] = len(entries)
         logger.info(
@@ -1023,6 +1016,12 @@ def _safe_vortex_download_metadata(value: Any) -> dict[str, Any]:
             candidate = download[key]
             if key == "localPath" and isinstance(candidate, str):
                 candidate = Path(candidate.replace("\\", "/")).name
+            elif key == "installed" and isinstance(candidate, dict):
+                # installed.modId is the local Vortex storage key, not a Nexus
+                # identifier. Preserve only the non-identifying game context.
+                candidate = dict(candidate)
+                candidate.pop("modId", None)
+                candidate.pop("mod_id", None)
             try:
                 json.dumps(candidate, ensure_ascii=False)
             except (TypeError, ValueError):
@@ -1336,8 +1335,11 @@ def _fomod_folder_path_for_module_config(member_name: str) -> str:
     return ""
 
 
-def _archive_subprocess_kwargs() -> dict[str, Any]:
-    """Hide console archive utilities on Windows; never flash a CMD window."""
+def _archive_subprocess_kwargs(*, background: bool = False) -> dict[str, Any]:
+    """Hide console archive utilities on Windows; never flash a CMD window.
+
+    ``background`` leaves the window of MMT the first turn on a busy processor.
+    """
     if os.name != "nt":
         return {}
     startupinfo = subprocess.STARTUPINFO()
@@ -1345,13 +1347,14 @@ def _archive_subprocess_kwargs() -> dict[str, Any]:
     startupinfo.wShowWindow = subprocess.SW_HIDE
     return {
         "startupinfo": startupinfo,
-        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if background else 0),
     }
 
 
 def _run_archive_reader(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
     """Run an archive-listing utility without displaying a console window."""
-    kwargs.update(_archive_subprocess_kwargs())
+    kwargs.update(_archive_subprocess_kwargs(background=True))
     return subprocess.run(args, **kwargs)
 
 
@@ -1369,13 +1372,29 @@ def _inspect_with_external_reader(archive_path: Path) -> dict[str, Any]:
         return {"status": "unverified", "source": "local_archive", "reason": reason,
                 "reader": None}
 
+    from .fomod_reconstruction import known_module_config_identity
+    known = known_module_config_identity(archive_path) or {}
+    if known.get("moduleConfigIdentityState") == "not_present":
+        return {
+            "status": "absent", "source": "local_archive",
+            "checked": "case_insensitive_fomod_moduleconfig_xml", "reader": readers[0][0],
+        }
+    known_path = str(known.get("moduleConfigPath") or "")
+    if _archive_entry_is_fomod_module_config(known_path):
+        return {
+            "status": "present_module_config", "source": "local_archive",
+            "fomodFolderPath": _fomod_folder_path_for_module_config(known_path),
+            "moduleConfigPath": known_path,
+            "checked": "case_insensitive_fomod_moduleconfig_xml", "reader": readers[0][0],
+        }
+
     last_error: dict[str, Any] | None = None
     for reader_name, executable in readers:
         try:
             if reader_name == "7zip":
                 listing = _run_archive_reader(
-                    [executable, "l", "-slt", str(archive_path)],
-                    capture_output=True, text=True, errors="replace",
+                    [executable, "l", "-slt", "-sccUTF-8", str(archive_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                     timeout=_ARCHIVE_READER_TIMEOUT_SECONDS, check=False,
                 )
                 if listing.returncode != 0:
@@ -1434,7 +1453,7 @@ def _inspect_with_external_reader(archive_path: Path) -> dict[str, Any]:
             **(last_error or {"reason": "archive_inspection_failed"})}
 
 
-def _inspect_fomod_archive(archive_path: Path, *, inspect_external: bool = True) -> dict[str, Any]:
+def _inspect_fomod_archive(archive_path: Path) -> dict[str, Any]:
     """Check whether RAR, ZIP, or 7z contains fomod/ModuleConfig.xml.
 
     The ``fomod`` folder and ``ModuleConfig.xml`` filename are matched
@@ -1443,7 +1462,6 @@ def _inspect_fomod_archive(archive_path: Path, *, inspect_external: bool = True)
     UnRAR. No archive member is extracted, opened, or parsed.
     External tools are launched without a visible Windows console window.
     """
-    del inspect_external  # kept for compatibility with existing callers
     if not archive_path.is_file():
         return {"status": "unverified", "source": "local_archive", "reason": "archive_not_available"}
 
@@ -1653,6 +1671,158 @@ def _resolve_vortex_download_archive(state: dict[str, Any], mod: dict[str, Any],
     }
 
 
+def build_vortex_archive_size_inventory(
+    state: dict[str, Any], mods: dict[str, Any], downloads: dict[str, Any] | None,
+    game_id: str, user_data_root: str | Path | None, logger: logging.Logger,
+) -> dict[str, int]:
+    """Read exact local archive byte sizes for Vortex matching targets.
+
+    This is filesystem metadata only: it does not open or hash archive content.
+    Results are indexed by persistent mod key and synthetic unlinked-download key.
+    """
+    if not user_data_root:
+        logger.warning("Archive file size matching is enabled, but the Vortex user-data folder is unavailable.")
+        return {}
+    root = Path(user_data_root).expanduser()
+    snapshot = VortexStateFile(
+        path=root / "state.v2", root=root, kind="live",
+        modified_at=datetime.now(timezone.utc), age_seconds=0.0,
+    )
+    download_records = downloads if isinstance(downloads, dict) else {}
+    mod_records = mods if isinstance(mods, dict) else {}
+    result: dict[str, int] = {}
+    path_sizes: dict[str, int] = {}
+
+    def size_candidate(mod_record: dict[str, Any], download_record: dict[str, Any], archive_id: str) -> int | None:
+        try:
+            archive_path, _resolution = _resolve_vortex_download_archive(
+                state, mod_record, download_record, snapshot, game_id,
+            )
+            if archive_path is None or archive_path.is_symlink() or not archive_path.is_file():
+                return None
+            marker = os.path.normcase(os.path.abspath(os.fspath(archive_path)))
+            if marker not in path_sizes:
+                path_sizes[marker] = int(archive_path.stat().st_size)
+            return path_sizes[marker]
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning(
+                "Could not read Vortex target archive size: archiveId=%s error=%s",
+                archive_id, exc,
+            )
+            return None
+
+    for mod_key, raw_mod in mod_records.items():
+        if not isinstance(raw_mod, dict):
+            continue
+        attrs = _obj(raw_mod.get("attributes"))
+        archive_id = raw_mod.get("archiveId") or raw_mod.get("downloadId") or attrs.get("archiveId") or attrs.get("downloadId")
+        if archive_id in (None, ""):
+            continue
+        archive_id_text = str(archive_id)
+        download = download_records.get(archive_id_text)
+        if not isinstance(download, dict):
+            continue
+        size = size_candidate(raw_mod, download, archive_id_text)
+        if size is not None:
+            result[str(mod_key)] = size
+
+    for archive_id, raw_download in download_records.items():
+        if not isinstance(raw_download, dict):
+            continue
+        installed = _obj(raw_download.get("installed"))
+        if str(installed.get("modId") or "").strip():
+            continue
+        resolver_mod = {
+            "archiveId": str(archive_id),
+            "attributes": _obj(raw_download.get("attributes")),
+        }
+        size = size_candidate(resolver_mod, raw_download, str(archive_id))
+        if size is not None:
+            result[f"mvtb-download:{archive_id}"] = size
+    return result
+
+
+def build_vortex_archive_hash_inventory(
+    state: dict[str, Any], mods: dict[str, Any], downloads: dict[str, Any] | None,
+    game_id: str, user_data_root: str | Path | None, logger: logging.Logger,
+) -> dict[str, str]:
+    """Calculate Wabbajack-compatible hashes for Vortex target downloads.
+
+    This is called only when ``Archive file Hash`` is one of the configured
+    Mod Matching fields. It indexes hashes by persistent mod key and by the
+    synthetic download-only key understood by ``ModMatchingContext``.
+    """
+    if not user_data_root:
+        logger.warning("Archive file Hash matching is enabled, but the Vortex user-data folder is unavailable.")
+        return {}
+    root = Path(user_data_root).expanduser()
+    snapshot = VortexStateFile(
+        path=root / "state.v2", root=root, kind="live",
+        modified_at=datetime.now(timezone.utc), age_seconds=0.0,
+    )
+    download_records = downloads if isinstance(downloads, dict) else {}
+    mod_records = mods if isinstance(mods, dict) else {}
+    result: dict[str, str] = {}
+    path_hashes: dict[str, str] = {}
+
+    def hash_candidate(mod_record: dict[str, Any], download_record: dict[str, Any], archive_id: str) -> str | None:
+        try:
+            archive_path, _resolution = _resolve_vortex_download_archive(
+                state, mod_record, download_record, snapshot, game_id,
+            )
+            if archive_path is None or not archive_path.is_file() or archive_path.is_symlink():
+                return None
+            marker = os.path.normcase(os.path.abspath(os.fspath(archive_path)))
+            if marker not in path_hashes:
+                from .wabbajack import xxhash64_file_base64
+                path_hashes[marker] = xxhash64_file_base64(archive_path)
+            return path_hashes[marker]
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning(
+                "Could not calculate Vortex target archive hash: archiveId=%s error=%s",
+                archive_id, exc,
+            )
+            return None
+
+    # Installed mods use only their explicitly linked archiveId/downloadId.
+    for mod_key, raw_mod in mod_records.items():
+        if not isinstance(raw_mod, dict):
+            continue
+        attrs = _obj(raw_mod.get("attributes"))
+        archive_id = raw_mod.get("archiveId") or raw_mod.get("downloadId") or attrs.get("archiveId") or attrs.get("downloadId")
+        if archive_id in (None, ""):
+            continue
+        archive_id_text = str(archive_id)
+        download = download_records.get(archive_id_text)
+        if not isinstance(download, dict):
+            continue
+        digest = hash_candidate(raw_mod, download, archive_id_text)
+        if digest:
+            result[str(mod_key)] = digest
+
+    # Unlinked downloads are first-class matching targets too. The matcher
+    # skips these synthetic entries whenever Vortex says they are installed.
+    for archive_id, raw_download in download_records.items():
+        if not isinstance(raw_download, dict):
+            continue
+        installed = _obj(raw_download.get("installed"))
+        if str(installed.get("modId") or "").strip():
+            continue
+        resolver_mod = {
+            "archiveId": str(archive_id),
+            "attributes": _obj(raw_download.get("attributes")),
+        }
+        digest = hash_candidate(resolver_mod, raw_download, str(archive_id))
+        if digest:
+            result[f"mvtb-download:{archive_id}"] = digest
+
+    logger.info(
+        "Calculated Wabbajack-compatible hashes for Vortex Mod Matching targets: hashed_archives=%d",
+        len(path_hashes),
+    )
+    return result
+
+
 def _verify_mod_fomod_installer(state: dict[str, Any], mod: dict[str, Any],
                                 download: dict[str, Any], mod_id: str,
                                 game_id: str, snapshot: VortexStateFile | None,
@@ -1683,12 +1853,16 @@ def _run_fomod_archive_countercheck(
     state: dict[str, Any], game_id: str, snapshot: VortexStateFile | None,
     candidates: list[dict[str, Any]], logger: logging.Logger,
     progress_callback: Any | None = None,
+    fomod_enrichment_callback: Any | None = None,
+    selected_profile_id: str | None = None,
+    reconstruct_automatically: bool = False,
+    convert_to_mo2_plus: bool = False,
 ) -> dict[str, Any]:
-    """Inspect every active source archive after saved installer choices were read.
+    """Inspect the selected source archives after persisted FOMOD data was read.
 
-    This second phase is only called when the user enabled the archive checkbox.
-    It records both positive and negative findings and compares them with the
-    first-phase Launcher A installerChoices result.
+    Callers choose a narrow set for Supplement/Reconstruct, or the complete
+    selected profile when Verify is enabled or the source FOMOD dataset is
+    wholly empty. The function itself never widens that set.
     """
     summary: dict[str, Any] = {
         "enabled": True,
@@ -1696,6 +1870,10 @@ def _run_fomod_archive_countercheck(
         "archiveConfigFoundCount": 0,
         "archiveConfigMissingCount": 0,
         "archiveUnverifiedCount": 0,
+        "moduleConfigIdentityVerifiedCount": 0,
+        "moduleConfigIdentityUnverifiedCount": 0,
+        "moduleConfigIdentityAmbiguousCount": 0,
+        "moduleConfigIdentityMissingCount": 0,
         "selectionAndArchiveMatchedCount": 0,
         "archiveConfigWithoutSavedSelectionsCount": 0,
         "archivesWithoutConfigAndWithoutSavedSelectionsCount": 0,
@@ -1708,7 +1886,59 @@ def _run_fomod_archive_countercheck(
         "unverifiedArchives": [],
         "matchedSelectionsAndArchives": [],
         "archivesWithConfigButNoSavedSelections": [],
+        "reconstructionCandidateCount": 0,
+        "reconstructionDecision": "not_required",
+        "reconstructedCount": 0,
+        "reconstructionUnresolvedCount": 0,
+        "reconstructedMods": [],
+        "mo2FomodPlusConversionCount": 0,
+        "mo2FomodPlusConversionSkippedCount": 0,
+        "mo2FomodPlusConversions": [],
+        "wrongInstalledFilesMods": [],
     }
+    reconstruction_candidates: list[dict[str, Any]] = []
+    runtime_context_providers: list[Any] = []
+
+    def runtime_context_provider(root: Any) -> Any:
+        if not runtime_context_providers:
+            from .fomod_runtime_context import make_vortex_runtime_context_provider
+            profile_settings = _obj(_obj(state.get("settings")).get("profiles"))
+            runtime_profile_id = str(selected_profile_id or profile_settings.get("activeProfileId") or "").strip() or None
+            runtime_context_providers.append(make_vortex_runtime_context_provider(
+                state, snapshot.root if snapshot is not None else None,
+                str(game_id), logger, profile_id=runtime_profile_id,
+            ))
+        return runtime_context_providers[0](root)
+
+    def staging_folder_of(item: dict[str, Any]) -> Path | None:
+        if snapshot is None:
+            return None
+        mod_record = _obj(item.get("mod"))
+        install_path = mod_record.get("installationPath") or mod_record.get("id") or item.get("modId")
+        folder = resolve_vortex_mod_staging_folder(state, snapshot.root, str(game_id), str(install_path))
+        return folder if folder is not None and folder.is_dir() else None
+
+    def wrong_installed_files(item: dict[str, Any], payload: Any, archive_path: Path) -> list[dict[str, str]]:
+        """Warn about a mod whose installed files contradict its saved choice."""
+        from .fomod_install_check import find_wrong_fomod_files
+        try:
+            folder = staging_folder_of(item)
+            wrong = (find_wrong_fomod_files(payload, archive_path, folder, runtime_context_provider)
+                     if payload and folder is not None else [])
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # a failed check must not stop the transfer
+            logger.warning("Could not compare the installed FOMOD files of %s with its choice: %s", item.get("name"), exc)
+            return []
+        if wrong:
+            summary["wrongInstalledFilesMods"].append({"modName": item.get("name"), "files": wrong})
+            logger.warning(
+                "Installed FOMOD files differ from the saved Vortex choice; FOMOD processing skipped for this mod. "
+                "Reinstall it in Vortex: mod=%s files=%d: %s", item.get("name"), len(wrong),
+                "; ".join(f"{row['path']} expected={row['expected'] or 'base files'} "
+                          f"installed={row['installed'] or 'base files'}" for row in wrong),
+            )
+        return wrong
 
     if progress_callback and candidates:
         try:
@@ -1716,7 +1946,12 @@ def _run_fomod_archive_countercheck(
         except Exception:
             logger.debug("FOMOD archive-check progress callback rejected initial update", exc_info=True)
 
-    for check_index, item in enumerate(candidates, start=1):
+    def archive_of(item: dict[str, Any]) -> Path | None:
+        return _resolve_vortex_download_archive(
+            state, _obj(item.get("mod")), _obj(item.get("download")), snapshot, str(game_id))[0]
+
+    from .archive_read_ahead import reading_ahead
+    for check_index, item in enumerate(reading_ahead(candidates, archive_of, logger), start=1):
         raw_fomod = item.get("rawFomod")
         has_marker = isinstance(raw_fomod, dict) and raw_fomod.get("type") == "fomod"
         detection = _verify_mod_fomod_installer(
@@ -1726,17 +1961,188 @@ def _run_fomod_archive_countercheck(
         normalized = _normalize_installer_choices(
             raw_fomod, item.get("sourcePath"), detection
         )
+        archive_path = None
+        module_identity: dict[str, Any] | None = None
+        conversion_report: dict[str, Any] | None = None
+        wrong_files: list[dict[str, str]] = []
+        if detection.get("status") == "present_module_config":
+            try:
+                mod_record = _obj(item.get("mod"))
+                archive_path, _resolution = _resolve_vortex_download_archive(
+                    state, mod_record, _obj(item.get("download")), snapshot, str(game_id),
+                )
+                if archive_path is not None:
+                    from .fomod_reconstruction import read_fomod_module_config_identity
+                    module_identity = read_fomod_module_config_identity(archive_path, logger)
+                    identity_state = str(module_identity.get("moduleConfigIdentityState") or "unverified")
+                    if isinstance(normalized, dict):
+                        normalized = deepcopy(normalized)
+                        normalized.update(module_identity)
+                    elif module_identity.get("moduleConfigSha256"):
+                        normalized = {
+                            "installerType": "fomod", "selections": [],
+                            "selectionState": "unknown",
+                            "selectionSource": "original_archive_identity_check",
+                            **module_identity,
+                        }
+                    if identity_state == "verified":
+                        summary["moduleConfigIdentityVerifiedCount"] += 1
+                        mod_attributes = _obj(mod_record.get("attributes"))
+                        preserved_plus = mod_attributes.get("mvtbFomodPlusData")
+                        preserved_payload = preserved_plus.get("payload") if isinstance(preserved_plus, dict) else None
+                        preserved_sha = str(preserved_plus.get("moduleConfigSha256") or "").casefold() if isinstance(preserved_plus, dict) else ""
+                        actual_sha = str(module_identity.get("moduleConfigSha256") or "").casefold()
+                        if (isinstance(preserved_payload, dict) and isinstance(preserved_payload.get("steps"), list)
+                                and preserved_sha and actual_sha and preserved_sha == actual_sha):
+                            try:
+                                from .fomod_reconstruction import fomod_plus_meta_record
+                                try:
+                                    preserved_record = fomod_plus_meta_record(
+                                        preserved_payload, mod_name=str(item.get("name") or ""), logger=logger,
+                                    )
+                                except TypeError:
+                                    try:
+                                        preserved_record = fomod_plus_meta_record(
+                                            preserved_payload, mod_name=str(item.get("name") or ""),
+                                        )
+                                    except TypeError:
+                                        preserved_record = fomod_plus_meta_record(preserved_payload)
+                            except (TypeError, ValueError):
+                                preserved_record = None
+                            from .fomod_matching import plus_data_is_outdated
+                            if isinstance(preserved_record, dict) and plus_data_is_outdated(
+                                    preserved_payload, raw_fomod, archive_path):
+                                logger.info(
+                                    "The FOMOD choice was changed in Vortex; its current choice is used instead of the kept FOMOD Plus data: mod=%s",
+                                    item.get("name"),
+                                )
+                                preserved_record = None
+                            if isinstance(preserved_record, dict):
+                                preserved_record["rawVortexChoices"] = normalized.get("rawVortexChoices") if isinstance(normalized, dict) else None
+                                preserved_record["rawMO2Selection"] = deepcopy(preserved_payload)
+                                preserved_record["selectionSource"] = "mmt_vortex_fomod_plus_data"
+                                preserved_record["fomodPlusConversion"] = {
+                                    "status": "already_present",
+                                    "reason": "verified_mmt_fomod_plus_data_reused",
+                                    "moduleConfigSha256": actual_sha,
+                                }
+                                preserved_record.update(module_identity)
+                                normalized = preserved_record
+                                item["record"]["fomod"] = preserved_record
+                                logger.info(
+                                    "Reused previously converted MMT FOMOD Plus data after exact ModuleConfig verification: mod=%s archive=%s",
+                                    item.get("name"), archive_path.name if archive_path is not None else "unavailable",
+                                )
+                        elif isinstance(preserved_plus, dict) and preserved_sha and actual_sha and preserved_sha != actual_sha:
+                            logger.warning(
+                                "Ignored stale MMT FOMOD Plus data because its ModuleConfig identity differs from the current archive: mod=%s",
+                                item.get("name"),
+                            )
+                    elif identity_state == "ambiguous":
+                        summary["moduleConfigIdentityAmbiguousCount"] += 1
+                    elif identity_state == "not_present":
+                        summary["moduleConfigIdentityMissingCount"] += 1
+                    else:
+                        summary["moduleConfigIdentityUnverifiedCount"] += 1
+                else:
+                    summary["moduleConfigIdentityUnverifiedCount"] += 1
+                has_vortex_selection = bool(item.get("hasVortexSelection")) or _vortex_fomod_has_saved_selection(raw_fomod)
+                converted = None
+                if reconstruct_automatically and has_vortex_selection and archive_path is not None:
+                    from .fomod_conversion import convert_vortex_choices_to_mo2_fomod_plus
+                    converted = convert_vortex_choices_to_mo2_fomod_plus(raw_fomod, archive_path, logger)
+                    wrong_files = wrong_installed_files(item, converted[0], archive_path)
+                    if wrong_files and isinstance(normalized, dict):
+                        from .fomod_install_check import WRONG_FILES_REASON
+                        normalized = deepcopy(normalized)
+                        normalized["fomodPlusConversion"] = {"status": "skipped", "reason": WRONG_FILES_REASON}
+                        summary["mo2FomodPlusConversionSkippedCount"] += int(bool(convert_to_mo2_plus))
+                if (convert_to_mo2_plus and has_vortex_selection and not wrong_files
+                        and archive_path is not None and isinstance(normalized, dict)):
+                    existing_plus = normalized.get("rawMO2Selection")
+                    existing_conversion = normalized.get("fomodPlusConversion")
+                    if (isinstance(existing_plus, dict) and isinstance(existing_plus.get("steps"), list)):
+                        conversion_report = {"status": "already_present", "reason": "mo2_fomod_plus_data_already_available"}
+                    elif isinstance(existing_conversion, dict) and existing_conversion.get("status") == "converted":
+                        conversion_report = {"status": "already_present", "reason": "vortex_fomod_data_already_converted"}
+                    else:
+                        try:
+                            from .fomod_conversion import convert_vortex_choices_to_mo2_fomod_plus
+                            payload, conversion_report = converted or convert_vortex_choices_to_mo2_fomod_plus(
+                                raw_fomod, archive_path, logger,
+                            )
+                            normalized = deepcopy(normalized)
+                            normalized["fomodPlusConversion"] = deepcopy(conversion_report)
+                            if payload is not None:
+                                normalized["rawMO2Selection"] = payload
+                                normalized["selectionSource"] = "vortex_fomod_plus_conversion"
+                                item["record"]["fomod"] = normalized
+                                summary["mo2FomodPlusConversionCount"] += 1
+                            else:
+                                item["record"]["fomod"] = normalized
+                                summary["mo2FomodPlusConversionSkippedCount"] += 1
+                        except (OSError, RuntimeError, ValueError, TypeError) as conversion_exc:
+                            conversion_report = {"status": "skipped", "reason": str(conversion_exc) or type(conversion_exc).__name__}
+                            summary["mo2FomodPlusConversionSkippedCount"] += 1
+                    summary["mo2FomodPlusConversions"].append({
+                        "modName": item.get("name"),
+                        "archiveName": archive_path.name if archive_path is not None else item.get("archiveName"),
+                        **conversion_report,
+                    })
+                    logger.info(
+                        "Vortex -> MO2 FOMOD Plus conversion: mod=%s archive=%s status=%s reason=%s",
+                        item.get("name"), archive_path.name if archive_path is not None else "unavailable",
+                        conversion_report.get("status"), conversion_report.get("reason"),
+                    )
+            except OperationCancelled:
+                raise
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                summary["moduleConfigIdentityUnverifiedCount"] += 1
+                logger.warning("Could not verify Vortex ModuleConfig.xml identity for %s: %s", item.get("name"), exc)
+        needs_reconstruction = (
+            not isinstance(normalized, dict)
+            or normalized.get("selectionState") not in {"known", "complete"}
+            or (
+                bool(convert_to_mo2_plus) and bool(reconstruct_automatically)
+                and isinstance(normalized.get("fomodPlusConversion"), dict)
+                and normalized["fomodPlusConversion"].get("status") == "skipped"
+            )
+        )
+        if (detection.get("status") == "present_module_config"
+                and needs_reconstruction and not wrong_files
+                and snapshot is not None and archive_path is not None):
+            try:
+                staging_folder = staging_folder_of(item)
+                if staging_folder is not None:
+                    reconstruction_candidates.append({
+                        "item": item,
+                        "archivePath": archive_path,
+                        "stagingFolder": staging_folder,
+                        "selectionState": (normalized or {}).get("selectionState", "missing")
+                            if isinstance(normalized, dict) else "missing",
+                        "moduleConfigIdentity": ({
+                            key: value for key, value in normalized.items()
+                            if str(key).startswith("moduleConfig")
+                        } if isinstance(normalized, dict) else {}),
+                    })
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning(
+                    "Could not resolve Vortex staging folder for FOMOD candidate %s: %s",
+                    item.get("name"), exc,
+                )
         item["record"]["fomod"] = normalized
         selection_state = (
             normalized.get("selectionState")
             if isinstance(normalized, dict) else "unknown"
         )
-        has_saved_selections = selection_state == "known"
+        has_saved_selections = selection_state in {"known", "complete"}
         entry = {
             "modName": item["name"],
             "archiveName": detection.get("archiveName") or item.get("archiveName"),
             "archivePathSource": detection.get("pathSource"),
             "moduleConfigPath": detection.get("moduleConfigPath"),
+            "moduleConfigSha256": (normalized.get("moduleConfigSha256") if isinstance(normalized, dict) else None),
+            "moduleConfigIdentityState": (normalized.get("moduleConfigIdentityState") if isinstance(normalized, dict) else "unverified"),
             "fomodFolderPath": detection.get("fomodFolderPath"),
             "reader": detection.get("reader"),
             "selectionState": selection_state,
@@ -1812,6 +2218,120 @@ def _run_fomod_archive_countercheck(
                     entry["verificationReason"], has_marker,
                 )
 
+    summary["reconstructionCandidateCount"] = len(reconstruction_candidates)
+    if reconstruction_candidates:
+        # The checkbox is the only authorization. Verify may discover more
+        # candidates, but it never silently enables reconstruction.
+        decision = "yes" if reconstruct_automatically else "no"
+        if reconstruct_automatically:
+            logger.info(
+                "FOMOD reconstruction was automatically authorized by the 'Reconstruct defective or missing FOMOD data' option: candidates=%d",
+                len(reconstruction_candidates),
+            )
+        else:
+            logger.info(
+                "Vortex FOMOD reconstruction candidates collected, but reconstruction is disabled; the source records remain unchanged"
+            )
+        summary["reconstructionDecision"] = decision
+        if decision == "yes":
+            for candidate in reconstruction_candidates:
+                item = candidate["item"]
+                try:
+                    from .fomod_reconstruction import reconstruct_fomod_from_installed_files
+                    reconstructed = reconstruct_fomod_from_installed_files(
+                        candidate["stagingFolder"], candidate["archivePath"], logger,
+                        runtime_context_provider=runtime_context_provider,
+                    )
+                    if reconstructed.get("selectionState") == "known":
+                        reconstructed = deepcopy(reconstructed)
+                        identity = candidate.get("moduleConfigIdentity")
+                        if isinstance(identity, dict):
+                            reconstructed.update(identity)
+                        reconstructed["selectionSource"] = "reconstructed_from_installed_files"
+                        candidate_archive = candidate["archivePath"]
+                        candidate_identity = candidate.get("moduleConfigIdentity")
+                        reconstructed["reconstructionEvidence"] = {
+                            "archiveFileName": candidate_archive.name,
+                            "archiveSizeBytes": candidate_archive.stat().st_size,
+                            "moduleConfigSha256": (candidate_identity or {}).get("moduleConfigSha256")
+                                if isinstance(candidate_identity, dict) else None,
+                        }
+                        if convert_to_mo2_plus and (
+                            bool(item.get("hasVortexSelection"))
+                            or _vortex_fomod_has_saved_selection(item.get("rawFomod"))
+                        ):
+                            try:
+                                from .companion import _native_fomod_plus_payload
+                                reconstructed_for_plus = deepcopy(reconstructed)
+                                reconstructed_for_plus["selectionSource"] = "reconstructed_fomod_plus"
+                                native_plus_payload = _native_fomod_plus_payload(reconstructed_for_plus)
+                                if isinstance(native_plus_payload, dict):
+                                    reconstructed["rawMO2Selection"] = native_plus_payload
+                                    reconstructed["selectionSource"] = "reconstructed_fomod_plus"
+                                    reconstructed["fomodPlusConversion"] = {
+                                        "status": "converted",
+                                        "format": "mo2-fomod-plus",
+                                        "source": "reconstructed_installed_files_plus_ModuleConfig.xml",
+                                        "moduleConfigSha256": (identity or {}).get("moduleConfigSha256"),
+                                    }
+                                    summary["mo2FomodPlusConversionCount"] += 1
+                                else:
+                                    reconstructed["fomodPlusConversion"] = {
+                                        "status": "skipped",
+                                        "reason": "reconstructed_fomod_plus_payload_unavailable",
+                                    }
+                                    summary["mo2FomodPlusConversionSkippedCount"] += 1
+                            except (OSError, RuntimeError, ValueError, TypeError) as conversion_exc:
+                                summary["mo2FomodPlusConversionSkippedCount"] += 1
+                                logger.warning(
+                                    "Could not convert reconstructed FOMOD selection to MO2 FOMOD Plus: mod=%s error=%s",
+                                    item.get("name"), conversion_exc,
+                                )
+                        item["record"]["fomod"] = reconstructed
+                        summary["reconstructedCount"] += 1
+                        detail = {
+                            "modName": item.get("name"),
+                            "archiveName": candidate["archivePath"].name,
+                            "selectionState": "known",
+                        }
+                        summary["reconstructedMods"].append(detail)
+                        logger.info(
+                            "Vortex FOMOD selection reconstructed after complete archive scan and user approval: mod=%s archive=%s groups=%d",
+                            item.get("name"), candidate["archivePath"].name,
+                            len(reconstructed.get("selections") or []),
+                        )
+                    else:
+                        summary["reconstructionUnresolvedCount"] += 1
+                        reconstruction_details = (
+                            reconstructed.get("reconstruction")
+                            if isinstance(reconstructed.get("reconstruction"), dict) else {}
+                        )
+                        unresolved_groups = reconstruction_details.get("unresolvedGroups")
+                        unresolved_summary = (
+                            "; ".join(str(value) for value in unresolved_groups[:5])
+                            if isinstance(unresolved_groups, list) else ""
+                        )
+                        logger.warning(
+                            "Vortex FOMOD reconstruction remained %s after user approval: mod=%s archive=%s reason=%s method=%s unresolved_groups=%s",
+                            reconstructed.get("selectionState"), item.get("name"), candidate["archivePath"].name,
+                            reconstructed.get("reason") or "not_fully_resolved",
+                            reconstruction_details.get("method") or "unknown",
+                            unresolved_summary or "none_reported",
+                        )
+                except OperationCancelled:
+                    raise
+                except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                    summary["reconstructionUnresolvedCount"] += 1
+                    logger.warning(
+                        "Could not reconstruct Vortex FOMOD selection after user approval: mod=%s archive=%s error=%s",
+                        item.get("name"), candidate["archivePath"].name, exc,
+                    )
+        else:
+            logger.info(
+                "Vortex FOMOD enrichment was not authorized; decision=%s candidates=%d; no selection was reconstructed or written",
+                decision, len(reconstruction_candidates),
+            )
+
     logger.info(
         "FOMOD archive comparison summary: checked=%d config_found=%d config_missing=%d missing_without_saved_selections=%d unverified=%d selections_and_config_matched=%d config_without_saved_selections=%d mods_with_missing_config_warnings=%d saved_selections_without_config_informational=%d",
         summary["checkedModCount"], summary["archiveConfigFoundCount"],
@@ -1848,6 +2368,41 @@ def _run_fomod_archive_countercheck(
     return summary
 
 
+def _vortex_fomod_has_saved_selection(raw: Any) -> bool:
+    """Return True when Vortex persisted at least one FOMOD group record.
+
+    An empty ``choices`` list is still a real saved group selection. A bare
+    ``{type: fomod}`` marker without an options/group structure is not a saved
+    selection and must not be sent through the Vortex-to-MO2 converter.
+    """
+    if not isinstance(raw, dict) or raw.get("type") != "fomod":
+        return False
+    options = raw.get("options")
+    if not isinstance(options, list):
+        return False
+    for step in options:
+        if not isinstance(step, dict):
+            continue
+        groups = step.get("groups")
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if isinstance(group, dict) and isinstance(group.get("choices"), list):
+                # Each valid group is retained even when its choices list is empty.
+                return True
+    return False
+
+
+def _vortex_has_saved_fomod_record(mod: Any, raw: Any) -> bool:
+    """Detect any per-mod FOMOD record that can anchor a targeted check."""
+    if isinstance(raw, dict) and raw.get("type") == "fomod":
+        return True
+    mod_obj = _obj(mod)
+    attrs = _obj(mod_obj.get("attributes"))
+    plus_record = attrs.get("mvtbFomodPlusData")
+    return isinstance(plus_record, dict) and isinstance(plus_record.get("payload"), dict)
+
+
 def _normalize_installer_choices(raw: Any, source_path: str | None,
                                  detection: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Normalize Vortex installerChoices and distinguish absent FOMODs from missing choices."""
@@ -1859,44 +2414,70 @@ def _normalize_installer_choices(raw: Any, source_path: str | None,
     options = raw.get("options") if marker else None
     selections: list[dict[str, Any]] = []
     recognized_groups = 0
+    invalid_groups = 0
     if isinstance(options, list):
         for step_index, step in enumerate(options):
             if not isinstance(step, dict):
+                invalid_groups += 1
                 continue
             step_name = str(step.get("name") or f"Step {step_index + 1}")
             groups = step.get("groups")
             if not isinstance(groups, list):
+                invalid_groups += 1
                 continue
             for group_index, group in enumerate(groups):
                 if not isinstance(group, dict):
+                    invalid_groups += 1
                     continue
                 group_name = str(group.get("name") or f"Group {group_index + 1}")
                 choices = group.get("choices")
                 if not isinstance(choices, list):
+                    invalid_groups += 1
                     continue
+                # Vortex's persisted IChoices payload intentionally omits the
+                # FOMOD group type. An empty choices array is still a saved
+                # group decision; ModuleConfig.xml supplies the cardinality
+                # needed to validate it later. Never discard it here.
                 selected_names: list[str] = []
                 choice_indices: list[Any] = []
+                deselected_names: list[str] = []
+                explicit_deselected = False
                 for choice in choices:
                     if isinstance(choice, str) and choice.strip():
                         selected_names.append(choice.strip())
                     elif isinstance(choice, dict):
                         name = choice.get("name")
+                        state_value = choice.get("selected")
                         if isinstance(name, str) and name.strip():
-                            selected_names.append(name.strip())
+                            if state_value is False:
+                                deselected_names.append(name.strip())
+                                explicit_deselected = True
+                            else:
+                                selected_names.append(name.strip())
                         if choice.get("idx") is not None:
                             choice_indices.append(choice.get("idx"))
-                # Empty group records are not saved installer selections.
-                # Only actual selected plugin names or indices are usable.
-                if selected_names or choice_indices:
-                    selections.append({
-                        "stepName": step_name,
-                        "groupName": group_name,
-                        "groupType": None,
-                        "selectedPlugins": selected_names,
-                        "visibility": None,
-                        "extensions": {"vortex": {"choiceIndices": choice_indices}},
-                    })
-                    recognized_groups += 1
+                raw_deselected = group.get("deselectedPlugins", group.get("deselected"))
+                if isinstance(raw_deselected, list):
+                    explicit_deselected = True
+                    for entry in raw_deselected:
+                        name = entry.get("name") if isinstance(entry, dict) else entry
+                        if isinstance(name, str) and name.strip() and name.strip() not in deselected_names:
+                            deselected_names.append(name.strip())
+                # Preserve empty groups too: an empty selection can be an
+                # intentional SelectAtMostOne/SelectAny choice and must not be
+                # confused with missing metadata by the comparison engine.
+                selection_entry = {
+                    "stepName": step_name,
+                    "groupName": group_name,
+                    "groupType": group.get("type"),
+                    "selectedPlugins": selected_names,
+                    "visibility": None,
+                    "extensions": {"vortex": {"choiceIndices": choice_indices}},
+                }
+                if explicit_deselected:
+                    selection_entry["deselectedPlugins"] = deselected_names
+                selections.append(selection_entry)
+                recognized_groups += 1
 
     # A readable original archive without a ModuleConfig.xml under a ``fomod``
     # folder proves that no configurable FOMOD installer is present. A folder
@@ -1909,7 +2490,13 @@ def _normalize_installer_choices(raw: Any, source_path: str | None,
             "rawVortexChoices": None,
         }
 
-    if recognized_groups > 0:
+    if marker and isinstance(options, list) and recognized_groups > 0 and invalid_groups == 0:
+        # The complete serialized Vortex selection structure is available,
+        # including groups for which the user deliberately selected nothing.
+        # Group cardinality is validated later against the exact ModuleConfig.xml.
+        state = "known"
+        reason = None
+    elif recognized_groups > 0 and invalid_groups == 0:
         state = "known"
         reason = None
     elif marker and detection.get("status") == "not_checked":
@@ -2303,16 +2890,6 @@ def _profile_mod_status(profile: dict[str, Any], mod_id: str,
     return "unknown", raw_profile_state
 
 
-def _enabled(profile: dict[str, Any], mod_id: str) -> tuple[bool | None, Any]:
-    """Compatibility wrapper for callers that only need enabled/disabled/unknown."""
-    status, raw = _profile_mod_status(profile, mod_id)
-    if status == "enabled":
-        return True, raw
-    if status == "disabled":
-        return False, raw
-    return None, raw
-
-
 def _is_collection_mod(*raw_records: Any, mod_key: str | None = None) -> bool:
     """Return True only for explicit Vortex collection-type records.
 
@@ -2622,12 +3199,18 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                            include_fomod: bool = True,
                            include_dependencies: bool = True,
                            include_mod_rules: bool = True,
+                           include_deactivated_mods: bool = False,
+                           calculate_archive_file_hash: bool = False,
+                           calculate_archive_file_size: bool = True,
                            verify_fomod_archive: bool = False,
+                           reconstruct_incomplete_fomod: bool = False,
+                           convert_vortex_fomod_to_mo2_plus: bool = False,
                            progress_callback: Any | None = None,
                            archive_paths_out: dict[str, Path] | None = None,
                            archive_path_conflicts_out: set[str] | None = None,
                            vortex_cli_active: bool = False,
-                           include_nexus_mod_page_requirements: bool | None = None) -> dict[str, Any]:
+                           include_nexus_mod_page_requirements: bool = False,
+                           fomod_enrichment_callback: Any | None = None) -> dict[str, Any]:
     """Convert a Vortex Redux-state snapshot into the companion's narrow export format.
 
     ``include_fomod`` and ``include_dependencies`` control whether those fields
@@ -2637,13 +3220,19 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
     folder re-check only.
     When ``archive_paths_out`` is supplied, local archive paths are collected
     during this same active-mod pass, not by a second traversal of Vortex state.
-    Nexus mod-page requirements use the public Nexus GraphQL v2 API and are
-    independent of how the local Vortex state was read. The explicit
-    ``include_nexus_mod_page_requirements`` option lets the desktop transfer
-    enable the same enrichment for JSON snapshots and Direct LevelDB. When it
-    is omitted, ``vortex_cli_active`` retains the historical behavior for
-    external callers. The separate Nexus REST v3 file-requirements lookup
-    remains opt-in and requires the user's API-key setting.
+    ``calculate_archive_file_hash`` opts into streaming Wabbajack-compatible
+    xxHash64 hashes for locally available original archives. The separate
+    ``calculate_archive_file_size`` option reads the exact byte length from
+    filesystem metadata without reading archive contents.
+    Vortex Profile Transfer is offline-first. Native Vortex relationships,
+    locally stored dependency attributes and saved MMT requirement metadata
+    are used by default. The public Nexus GraphQL v2 lookup is available only
+    when ``include_nexus_mod_page_requirements=True`` is explicitly supplied;
+    neither CLI/JSON nor Direct LevelDB mode enables it implicitly. Existing
+    local MMT page-requirement metadata remains authoritative and is never
+    overwritten by a later API result. The separate Nexus REST v3 file-
+    requirements lookup remains independently opt-in and requires the user's
+    API-key setting.
     """
     persistent = _obj(state.get("persistent"))
     settings = _obj(state.get("settings"))
@@ -2695,6 +3284,33 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
     downloads_root = _obj(persistent.get("downloads"))
     downloads = _obj(downloads_root.get("files"))
     mod_map = _obj(mods_root.get(game_id))
+    # Determine whether the source manager has any FOMOD record at all before
+    # applying the selected-profile candidate filter. A mod may have saved
+    # choices in another profile (or be disabled/unlisted here); that still
+    # means the manager's source dataset is not globally empty. In that case,
+    # missing choices on an unrelated selected mod must not trigger a full
+    # archive discovery scan.
+    source_manager_fomod_record_ids: set[str] = set()
+    source_manager_fomod_choices: dict[str, tuple[Any | None, str | None]] = {}
+    if include_fomod:
+        for source_mod_id, source_raw_mod in mod_map.items():
+            source_mod_obj = _obj(source_raw_mod)
+            source_attrs = _obj(source_mod_obj.get("attributes"))
+            source_archive_id, _ = _pick([source_mod_obj, source_attrs], ("archiveId", "downloadId"))
+            source_download = _obj(downloads.get(str(source_archive_id))) if source_archive_id is not None else {}
+            source_search_obj = {
+                **source_mod_obj,
+                "attributes": source_attrs,
+                "download": source_download,
+                "downloadInfo": _obj(source_download.get("modInfo")),
+                "downloadAttributes": _obj(source_download.get("attributes")),
+            }
+            source_raw_fomod, source_raw_fomod_path = _find_installer_choices(source_search_obj)
+            source_manager_fomod_choices[str(source_mod_id)] = (
+                source_raw_fomod, source_raw_fomod_path,
+            )
+            if _vortex_has_saved_fomod_record(source_mod_obj, source_raw_fomod):
+                source_manager_fomod_record_ids.add(str(source_mod_id))
     # When Mod Rules are selected, inventory every enabled mod in the selected
     # source profile. Vortex's fileOverrides are only explicit per-file choices;
     # they are not a complete list of all overlapping files. The deployed-file
@@ -2706,25 +3322,7 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             for raw_mod in mod_map.values()
         )
     )
-    file_conflict_scan_types: set[str] = set()
-    if include_mod_rules:
-        for raw_mod_id, raw_mod in mod_map.items():
-            profile_status, _raw_profile_state = _profile_mod_status(profile, str(raw_mod_id), raw_mod)
-            if profile_status != "enabled":
-                continue
-            raw_obj = _obj(raw_mod)
-            raw_attrs = _obj(raw_obj.get("attributes"))
-            raw_archive_id, _ = _pick([raw_obj, raw_attrs], ("archiveId", "downloadId"))
-            raw_download = _obj(downloads.get(str(raw_archive_id))) if raw_archive_id is not None else {}
-            raw_download_info = _obj(raw_download.get("modInfo"))
-            raw_download_attrs = _obj(raw_download.get("attributes"))
-            raw_type, _ = _pick(
-                [raw_obj, raw_attrs, raw_download, raw_download_info, raw_download_attrs],
-                ("modTypeId", "type", "modType"),
-            )
-            if raw_type is not None and str(raw_type).strip():
-                file_conflict_scan_types.add(str(raw_type).strip().casefold())
-    file_conflict_scan_requested = bool(include_mod_rules and file_conflict_scan_types)
+    file_conflict_scan_requested = bool(include_mod_rules)
     file_conflict_scan_sources: dict[str, dict[str, Any]] = {}
     result_mods: list[dict[str, Any]] = []
     skipped_uninstalled = 0
@@ -2733,9 +3331,9 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
     disabled_in_profile = 0
     enabled_collections = 0
     disabled_collections = 0
-    # Only mods enabled in the selected source profile are transfer candidates.
-    # Disabled profile members and installed-but-unlisted mods stay out of the
-    # transfer; activation is therefore an affirmative state at the destination.
+    # By default, only enabled members are transfer candidates. The explicit
+    # opt-in below can include disabled profile members while preserving their
+    # activation state; installed-but-unlisted and unknown-status records stay out.
     # A Nexus mod ID identifies a mod page, not a unique Vortex installation;
     # several distinct Vortex records may legitimately reference the same page.
     nexus_record_counts: dict[str, int] = {}
@@ -2815,15 +3413,16 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                         collection_name or mod_id, mod_id, profile_status)
             report_scan_item(scan_index, mod_id, raw_mod)
             continue
-        # Source selection is active-only: disabled mods are not transferred.
-        # This deliberately happens before metadata/FOMOD processing so an
-        # inactive source entry cannot be imported or create irrelevant warnings.
-        if profile_status != "enabled":
+        enabled = profile_status == "enabled"
+        if not enabled:
             disabled_in_profile += 1
-            report_scan_item(scan_index, mod_id, raw_mod)
-            continue
-        enabled = True
-        enabled_in_profile += 1
+            if not include_deactivated_mods:
+                # This happens before metadata/FOMOD processing so an inactive
+                # source entry cannot create irrelevant work or warnings.
+                report_scan_item(scan_index, mod_id, raw_mod)
+                continue
+        else:
+            enabled_in_profile += 1
 
         # Local source archives are collected here, from the same confirmed
         # active Vortex record and download object used for the normalized
@@ -2834,14 +3433,15 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         # configured downloads root (often Downloads/<gameId>/...).
         local_archive_candidate: Path | None = None
         archive_path_resolution: dict[str, Any] = {}
-        if archive_paths_out is not None:
+        if archive_paths_out is not None or calculate_archive_file_hash or calculate_archive_file_size:
             try:
                 resolved_archive, archive_path_resolution = _resolve_vortex_download_archive(
                     state, mod, download, snapshot, str(game_id),
                 )
                 if resolved_archive is not None:
                     local_archive_candidate = resolved_archive.resolve(strict=True)
-                    record_archive_path(local_archive_candidate.name, local_archive_candidate)
+                    if archive_paths_out is not None:
+                        record_archive_path(local_archive_candidate.name, local_archive_candidate)
                 else:
                     logger.debug(
                         "No local Vortex archive resolved for active mod %s: archive=%s reason=%s tried=%s",
@@ -2877,20 +3477,40 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             name = str(name).strip()
         name = strip_mod_name_version_suffix(name)
         logger.debug("Selected Vortex mod display name via %s: %s", name_source, name)
-        archive_name, _ = _pick(objects, ("archiveName", "modFilename", "fileName", "filename"))
-        if archive_name is None:
+        metadata_archive_name, _ = _pick(objects, ("archiveName", "modFilename", "fileName", "filename"))
+        if metadata_archive_name is None:
             local_path, _ = _pick([download], ("localPath", "filePath", "path"))
             if local_path:
-                archive_name = local_path
-        if archive_name is not None:
-            # Vortex may store an absolute path in legacy/custom file-name fields.
-            # The archive filename is sufficient for matching and is portable.
-            archive_name = Path(str(archive_name).replace("\\", "/")).name
-            # Also index the actual local file under Vortex's canonical archive
-            # name. Some legacy records expose a display/archive name that differs
-            # from the physical download.localPath basename.
-            if archive_paths_out is not None and local_archive_candidate is not None and archive_name:
-                record_archive_path(str(archive_name), local_archive_candidate)
+                metadata_archive_name = local_path
+        if metadata_archive_name is not None:
+            metadata_archive_name = Path(str(metadata_archive_name).replace("\\", "/")).name
+
+        # Capture the filename and exact byte size as one identity pair from
+        # the very same resolved archive path. Vortex metadata can retain a
+        # stale/canonical fileName while download.localPath points at the
+        # actual registered file (for example after a manual rename). Using
+        # the metadata name together with the localPath size would associate
+        # two different archive identities in the exported JSON and matcher.
+        archive_file_metadata: dict[str, Any] = {
+            "fileName": local_archive_candidate.name if local_archive_candidate is not None else metadata_archive_name,
+            "sizeBytes": None,
+            "sourcePath": str(local_archive_candidate) if local_archive_candidate is not None else None,
+        }
+        if local_archive_candidate is not None:
+            try:
+                archive_stat = local_archive_candidate.stat()
+                if local_archive_candidate.is_file() and not local_archive_candidate.is_symlink():
+                    if calculate_archive_file_size:
+                        archive_file_metadata["sizeBytes"] = int(archive_stat.st_size)
+                    if archive_paths_out is not None and metadata_archive_name:
+                        # Keep a metadata-name alias for archive lookup, but
+                        # the exported matcher identity remains the physical
+                        # filename paired with the physical size.
+                        record_archive_path(str(metadata_archive_name), local_archive_candidate)
+            except OSError as exc:
+                logger.warning("Could not read archive metadata for Vortex mod %s (%s): %s", name, local_archive_candidate, exc)
+        archive_name = archive_file_metadata.get("fileName")
+        archive_size_bytes = archive_file_metadata.get("sizeBytes")
         nexus_mod_id, _ = _pick(objects, ("nexusModId", "modId", "nexusID"))
         nexus_file_id, _ = _pick(objects, ("nexusFileId", "fileId", "fileID"))
         if not has_positive_nexus_id(nexus_mod_id):
@@ -2998,7 +3618,7 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                     rules.append(raw_rule)
         plugin_scan: dict[str, Any] = {"pluginFiles": [], "pluginMasterDependencies": [], "parsedPluginFiles": []}
         source_mod_folder: Path | None = None
-        if snapshot is not None and (include_dependencies or file_conflict_scan_requested):
+        if snapshot is not None and (include_dependencies or file_conflict_scan_requested or include_fomod):
             mod_install_path = mod.get("installationPath") or mod.get("id") or mod_id
             source_mod_folder = resolve_vortex_mod_staging_folder(
                 state, snapshot.root, str(game_id), str(mod_install_path)
@@ -3008,17 +3628,20 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         elif include_dependencies and snapshot is not None:
             logger.debug("Could not resolve safe Vortex staging folder for plugin-master scan: mod=%s installationPath=%s",
                          mod_id, mod.get("installationPath") or mod.get("id") or mod_id)
-        if (file_conflict_scan_requested and mod_type_id is not None
-                and str(mod_type_id).strip().casefold() in file_conflict_scan_types):
+        if file_conflict_scan_requested and enabled:
             file_conflict_scan_sources[str(mod_id)] = {
                 "name": str(name),
-                "modTypeId": str(mod_type_id) if mod_type_id is not None else None,
+                "modTypeId": _vortex_conflict_mod_type(objects),
                 "installationPath": str(mod.get("installationPath") or mod.get("id") or mod_id),
                 "folder": source_mod_folder,
                 "fileOverrides": _safe_vortex_file_overrides(mod.get("fileOverrides")),
             }
         if include_fomod:
-            raw_fomod, fomod_source_path = _find_installer_choices(mod)
+            # Reuse manager-wide preflight results for this mod; do not parse
+            # the same installerChoices a second time for active profile rows.
+            raw_fomod, fomod_source_path = source_manager_fomod_choices.get(
+                str(mod_id), (None, None),
+            )
             # Phase one only reads the selections persisted by Launcher A.
             # The optional archive counter-check must not run in this loop.
             fomod_detection = {
@@ -3067,12 +3690,34 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             # it represented actual saved FOMOD choices, or when FOMOD data was
             # explicitly excluded by the user.
             vortex_attributes.pop("installerChoices", None)
+            vortex_attributes.pop("mvtbFomodPlusData", None)
 
+        download_info_for_hash = _obj(download.get("modInfo"))
+        download_meta_for_hash = _obj(download_info_for_hash.get("meta"))
+        archive_hash, _archive_hash_source = _pick(
+            [attrs, mod, download, download_meta_for_hash],
+            ("archiveHash",),
+        )
+        if calculate_archive_file_hash and local_archive_candidate is not None:
+            try:
+                from .wabbajack import xxhash64_file_base64
+                archive_hash = xxhash64_file_base64(local_archive_candidate)
+                logger.info("Calculated Wabbajack-compatible archive hash: mod=%s archive=%s", name, local_archive_candidate.name)
+            except OSError as exc:
+                logger.warning("Could not calculate archive hash for Vortex mod %s (%s): %s", name, local_archive_candidate, exc)
+        if archive_size_bytes is not None and local_archive_candidate is not None:
+            logger.debug(
+                "Captured paired Vortex archive identity: mod=%s archive=%s sizeBytes=%d path=%s",
+                name, archive_name, archive_size_bytes, local_archive_candidate,
+            )
         record = {
             "id": str(mod_id),
             "name": str(name),
             "archiveName": str(archive_name) if archive_name else None,
             "archiveFormat": archive_format,
+            "archiveHash": archive_hash,
+            "archiveHashAlgorithm": "xxHash64" if archive_hash else None,
+            "archiveSizeBytes": archive_size_bytes,
             "nexusModId": str(nexus_mod_id) if nexus_mod_id is not None else None,
             "nexusFileId": str(nexus_file_id) if nexus_file_id is not None else None,
             "version": str(version) if version is not None else None,
@@ -3126,10 +3771,20 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         if nexus_mod_id is not None and str(nexus_mod_id).strip():
             normalized_nexus_id = str(nexus_mod_id).strip()
             nexus_record_counts[normalized_nexus_id] = nexus_record_counts.get(normalized_nexus_id, 0) + 1
-        # Only enabled source-profile mods are exported. Target-side ambiguity
-        # is handled by the strict MO2 matcher.
+        # Enabled source-profile mods are exported by default; explicitly
+        # deactivated members are included only through the dedicated opt-in.
+        # Target-side ambiguity is handled by the strict MO2 matcher.
         result_mods.append(record)
-        if include_fomod and verify_fomod_archive:
+        if include_fomod:
+            source_fomod_record = _vortex_has_saved_fomod_record(mod, raw_fomod)
+            normalized_state = (fomod or {}).get("selectionState") if isinstance(fomod, dict) else None
+            plus_data = _obj(attrs).get("mvtbFomodPlusData")
+            plus_payload = plus_data.get("payload") if isinstance(plus_data, dict) else None
+            plus_payload_valid = isinstance(plus_payload, dict) and isinstance(plus_payload.get("steps"), list)
+            source_record_state = (
+                normalized_state if isinstance(raw_fomod, dict) and raw_fomod.get("type") == "fomod"
+                else ("known" if plus_payload_valid else "partial" if source_fomod_record else None)
+            )
             fomod_archive_candidates.append({
                 "record": record,
                 "mod": mod,
@@ -3139,25 +3794,71 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                 "archiveName": str(archive_name) if archive_name else None,
                 "rawFomod": raw_fomod,
                 "sourcePath": fomod_source_path,
+                "hasSavedFomodRecord": source_fomod_record,
+                "hasVortexSelection": _vortex_fomod_has_saved_selection(raw_fomod),
+                "sourceSelectionState": source_record_state,
             })
         report_scan_item(scan_index, mod_id, raw_mod)
 
     fomod_archive_summary: dict[str, Any] | None = None
-    if include_fomod and verify_fomod_archive:
-        # Phase two starts only after the complete enabled-mod scan has read
-        # Launcher A's saved installerChoices. It then compares those results
-        # against the original archives and records found/missing/unverified
-        # ModuleConfig.xml locations for the final transfer report.
-        fomod_archive_summary = _run_fomod_archive_countercheck(
-            state, str(game_id), snapshot, fomod_archive_candidates, logger,
-            progress_callback=progress_callback,
-        )
-        for record in result_mods:
-            fomod = record.get("fomod")
-            if isinstance(fomod, dict) and fomod.get("selectionState") == "not_applicable":
-                vortex_attrs = record.get("vortexAttributes")
-                if isinstance(vortex_attrs, dict):
-                    vortex_attrs.pop("installerChoices", None)
+    if include_fomod:
+        # Manager-wide source records decide whether the exceptional empty-
+        # dataset discovery scan is needed. Per-profile candidate selection
+        # remains limited to the currently selected profile.
+        source_record_count = len(source_manager_fomod_record_ids)
+        if verify_fomod_archive:
+            selected_fomod_archive_candidates = list(fomod_archive_candidates)
+            archive_scan_scope = "all_selected_mod_archives_verify_enabled"
+        elif source_record_count == 0:
+            # A completely absent source FOMOD dataset is not evidence that
+            # the selected mods do not use FOMOD. Discover them by checking all
+            # relevant original archives once.
+            selected_fomod_archive_candidates = list(fomod_archive_candidates)
+            archive_scan_scope = "all_selected_mod_archives_no_source_fomod_records"
+        else:
+            selected_fomod_archive_candidates = []
+            for item in fomod_archive_candidates:
+                if (convert_vortex_fomod_to_mo2_plus and item.get("hasVortexSelection")):
+                    selected_fomod_archive_candidates.append(item)
+                    continue
+                if (reconstruct_incomplete_fomod and item.get("hasSavedFomodRecord")
+                        and str(item.get("sourceSelectionState") or "").casefold() not in {"known", "complete"}):
+                    selected_fomod_archive_candidates.append(item)
+            archive_scan_scope = "source_fomod_records_only"
+
+        if selected_fomod_archive_candidates:
+            logger.info(
+                "Vortex FOMOD archive-check scope: scope=%s source_records=%d candidates=%d verify=%s supplement=%s reconstruct=%s",
+                archive_scan_scope, source_record_count, len(selected_fomod_archive_candidates),
+                bool(verify_fomod_archive), bool(convert_vortex_fomod_to_mo2_plus),
+                bool(reconstruct_incomplete_fomod),
+            )
+            # Phase two starts only after the complete source-mod scan has read
+            # persisted choices. The selected candidate set is independent of
+            # which operation (Verify, Supplement, or Reconstruct) consumes it.
+            fomod_archive_summary = _run_fomod_archive_countercheck(
+                state, str(game_id), snapshot, selected_fomod_archive_candidates, logger,
+                progress_callback=progress_callback,
+                fomod_enrichment_callback=fomod_enrichment_callback,
+                selected_profile_id=str(selected_profile_id) if selected_profile_id else None,
+                reconstruct_automatically=bool(reconstruct_incomplete_fomod),
+                convert_to_mo2_plus=bool(convert_vortex_fomod_to_mo2_plus),
+            )
+            fomod_archive_summary["scanScope"] = archive_scan_scope
+            fomod_archive_summary["sourceDatasetRecordCount"] = source_record_count
+            fomod_archive_summary["candidateModCount"] = len(selected_fomod_archive_candidates)
+            fomod_archive_summary["verifyRequested"] = bool(verify_fomod_archive)
+            for record in result_mods:
+                fomod = record.get("fomod")
+                if isinstance(fomod, dict) and fomod.get("selectionState") == "not_applicable":
+                    vortex_attrs = record.get("vortexAttributes")
+                    if isinstance(vortex_attrs, dict):
+                        vortex_attrs.pop("installerChoices", None)
+        else:
+            logger.info(
+                "Vortex FOMOD archive inspection skipped: source_records=%d scope=%s; no saved choices require supplement and no defective records require reconstruction",
+                source_record_count, archive_scan_scope,
+            )
     elif include_fomod:
         # The optional second phase is entirely skipped when unchecked. The
         # first-phase saved selection data remains available, but a marker with
@@ -3172,14 +3873,10 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                     fomod.get("rawReference") or "unknown",
                 )
 
-    # Nexus mod-page requirements are optional and independent of the local
-    # Vortex state access method. The desktop transfer explicitly enables this
-    # enrichment for both Direct LevelDB and CLI/JSON snapshot runs.
-    nexus_page_lookup_enabled = (
-        bool(vortex_cli_active)
-        if include_nexus_mod_page_requirements is None
-        else bool(include_nexus_mod_page_requirements)
-    )
+    # Network enrichment is never inferred from the Vortex read mode. It is
+    # available only to callers that explicitly request it; normal Profile
+    # Transfer passes False and uses local Vortex/MMT data exclusively.
+    nexus_page_lookup_enabled = bool(include_nexus_mod_page_requirements)
     nexus_page_lookup_summary: dict[str, int] = {"eligibleMods": 0, "fetched": 0, "partial": 0, "lookupFailed": 0}
     if include_dependencies and nexus_page_lookup_enabled:
         page_mod_ids = sorted({
@@ -3208,8 +3905,24 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
                     continue
                 mod_id = str(record.get("nexusModId") or "").strip()
                 page_requirements = page_requirements_by_mod.get(mod_id)
-                if isinstance(page_requirements, dict):
-                    record["nexusModPageRequirements"] = page_requirements
+                if not isinstance(page_requirements, dict):
+                    continue
+                # Saved MMT metadata came from a prior successful acquisition and
+                # is part of the local Vortex state. Keep it authoritative: an
+                # explicit online enrichment must not replace it (especially with
+                # lookup_failed/partial/empty API responses). A deliberate refresh
+                # workflow, if added later, must be a separate user action.
+                existing_page_requirements = record.get("nexusModPageRequirements")
+                if isinstance(existing_page_requirements, dict) and existing_page_requirements:
+                    logger.info(
+                        "Preserving locally stored MMT Nexus mod-page requirements; "
+                        "online result not applied: game=%s mod_id=%s local_status=%s online_status=%s",
+                        game_id, mod_id,
+                        str(existing_page_requirements.get("status") or "stored"),
+                        str(page_requirements.get("status") or "unknown"),
+                    )
+                    continue
+                record["nexusModPageRequirements"] = page_requirements
             for page_requirements in page_requirements_by_mod.values():
                 status = str(page_requirements.get("status") or "")
                 if status == "fetched":
@@ -3228,7 +3941,7 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
     duplicate_nexus_records_preserved = sum(
         count - 1 for count in nexus_record_counts.values() if count > 1
     )
-    if file_conflict_scan_requested:
+    if file_conflict_scan_sources:
         deployment_file_owners, deployment_metadata = _read_active_vortex_deployment_file_owners(
             state, str(game_id), str(selected_profile_id) if selected_profile_id else None,
             file_conflict_scan_sources, logger,
@@ -3241,15 +3954,16 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         file_conflict_analysis["explicitFileOverridesDeclared"] = file_override_declarations_present
         logger.info(
             "Vortex file-conflict inventory requested by Mod Rules selection: active_mod_types=%d active_mods=%d explicit_fileOverrides_present=%s deployment_evidence=%s",
-            len(file_conflict_scan_types), len(file_conflict_scan_sources),
+            len({str(item["modTypeId"]).casefold() for item in file_conflict_scan_sources.values()}),
+            len(file_conflict_scan_sources),
             file_override_declarations_present, deployment_metadata.get("usableForSelectedProfile", False),
         )
     elif include_mod_rules:
         file_conflict_analysis = {
-            "status": "not_comparable_no_mod_type", "scannedMods": 0,
+            "status": "not_comparable_no_active_mods", "scannedMods": 0,
             "fileEntries": 0, "pairs": [], "deploymentEvidenceAvailable": False,
         }
-        logger.info("Vortex file-conflict inventory could not start because no active profile mod exposes a resolvable mod type")
+        logger.info("Vortex file-conflict inventory skipped because the selected profile has no enabled mods")
     else:
         file_conflict_analysis = {
             "status": "not_requested", "scannedMods": 0, "fileEntries": 0, "pairs": [],
@@ -3257,9 +3971,15 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         }
     annotate_plugin_master_targets(result_mods, logger, game_id=game_id)
     result_mods.sort(key=lambda item: (str(item.get("name") or "").casefold(), str(item.get("id") or "").casefold()))
-    logger.info("Vortex active-only export: enabled_source_mods=%d disabled_source_mods_excluded=%d collections_excluded=%d exported_mods=%d uninstalled_excluded=%d unknown_excluded=%d duplicate_nexus_id_records_preserved=%d",
-                enabled_in_profile, disabled_in_profile, enabled_collections + disabled_collections, len(result_mods),
-                skipped_uninstalled, skipped_unknown, duplicate_nexus_records_preserved)
+    exported_disabled = disabled_in_profile if include_deactivated_mods else 0
+    logger.info(
+        "Vortex source-profile export: enabled_source_mods=%d disabled_source_mods_exported=%d "
+        "disabled_source_mods_excluded=%d collections_excluded=%d exported_mods=%d "
+        "uninstalled_excluded=%d unknown_excluded=%d transfer_deactivated_mods=%s duplicate_nexus_id_records_preserved=%d",
+        enabled_in_profile, exported_disabled, 0 if include_deactivated_mods else disabled_in_profile,
+        enabled_collections + disabled_collections, len(result_mods), skipped_uninstalled,
+        skipped_unknown, include_deactivated_mods, duplicate_nexus_records_preserved,
+    )
 
     game_name = selected_game_info.get("name") or selected_game_info.get("displayName") or game_id
     app_state = _obj(state.get("app"))
@@ -3275,7 +3995,7 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
         "mods": result_mods,
         "profileRules": _safe_rules(profile) if include_mod_rules else [],
         "fileConflictAnalysis": file_conflict_analysis,
-        "activeOnly": True,
+        "activeOnly": not include_deactivated_mods,
         "profileMembershipOnly": False,
         "activeOnlyStats": {
             "sourceRecords": len(mod_map),
@@ -3285,8 +4005,9 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             "disabledCollections": disabled_collections,
             "enabledProfileEntries": enabled_in_profile + enabled_collections,
             "exportedActive": enabled_in_profile,
+            "exportedDisabled": exported_disabled,
             "exportedProfileMembers": len(result_mods),
-            "excludedDisabled": disabled_in_profile,
+            "excludedDisabled": 0 if include_deactivated_mods else disabled_in_profile,
             "excludedUninstalled": skipped_uninstalled,
             "excludedUnknown": skipped_unknown,
             "excludedDuplicateVersions": 0,
@@ -3297,7 +4018,8 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             "enabledInProfile": enabled_in_profile,
             "disabledInProfile": disabled_in_profile,
             "exportedProfileMembers": len(result_mods),
-            "disabledExcluded": disabled_in_profile,
+            "disabledExcluded": 0 if include_deactivated_mods else disabled_in_profile,
+            "disabledExported": exported_disabled,
             "collectionsExcluded": enabled_collections + disabled_collections,
             "enabledCollectionsExcluded": enabled_collections,
             "disabledCollectionsExcluded": disabled_collections,
@@ -3317,6 +4039,8 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
              if snapshot is not None and snapshot.kind == "live-leveldb"
              else "Vortex manager state was read from the selected JSON snapshot."),
             "Dependencies are unknown when no dependency array exists in the selected state records.",
+            ("Explicitly deactivated profile members were included by user selection."
+             if include_deactivated_mods else "Explicitly deactivated profile members were excluded by default."),
         ],
     }
     if fomod_archive_summary is not None:
@@ -3391,7 +4115,7 @@ def find_vortex_archive_paths(state: dict[str, Any], game_id: str | None,
                     len(result), excluded)
     return result
 
-def summarize_vortex_state(state: dict[str, Any], snapshot: VortexStateFile) -> dict[str, Any]:
+def summarize_vortex_state(state: dict[str, Any], snapshot: VortexStateFile | None = None) -> dict[str, Any]:
     """Return discoverable game/profile choices with explicit status buckets."""
     persistent = _obj(state.get("persistent"))
     settings = _obj(state.get("settings"))
@@ -3463,10 +4187,10 @@ def summarize_vortex_state(state: dict[str, Any], snapshot: VortexStateFile) -> 
             "activeCountKnown": known_statuses > 0,
         })
     return {
-        "sourceFile": str(snapshot.path),
-        "sourceKind": snapshot.kind,
-        "modifiedAt": snapshot.modified_at.isoformat(),
-        "ageHours": round(snapshot.age_seconds / 3600.0, 2),
+        "sourceFile": str(snapshot.path) if snapshot is not None else "",
+        "sourceKind": snapshot.kind if snapshot is not None else "in-memory",
+        "modifiedAt": snapshot.modified_at.isoformat() if snapshot is not None else "",
+        "ageHours": round(snapshot.age_seconds / 3600.0, 2) if snapshot is not None else 0.0,
         "activeGameId": active_game,
         "activeProfileId": active_profile,
         "games": games,

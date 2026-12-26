@@ -14,9 +14,7 @@ from mo2_vortex_bridge.mod_order import (
     vortex_rules_to_mo2_order,
 )
 from mo2_vortex_bridge.profile_data import (
-    _analyze_loot_rule_cycles,
     _build_mo2_plugin_payloads,
-    apply_loot_member,
     capture_vortex_profile_payload,
     write_profile_payload_to_mo2,
     write_profile_payload_to_vortex,
@@ -26,14 +24,26 @@ from mo2_vortex_bridge.vortex_direct import (
     _enabled_mod_state_keys,
     _apply_mo2_priority_conflict_rule,
     _initial_conflict_rule_graph,
-    _map_preserved_vortex_rules,
+    _map_preserved_vortex_rules as _map_preserved_vortex_rules_impl,
     _target_profile_mod_records,
 )
 
 
+def _map_preserved_vortex_rules(records_by_ref, legacy_projection, *args, **kwargs):
+    """Adapt historical unit-test fixtures to the current central-map API."""
+    if "mod_mapping_by_ref" not in kwargs:
+        kwargs["mod_mapping_by_ref"] = {
+            str(source_ref): {"target": {"storageKey": str(target_key)}}
+            for source_ref, target_key in (legacy_projection or {}).items()
+            if target_key not in (None, "")
+        }
+    kwargs.setdefault("include_requires_recommends", bool(kwargs.get("include_dependencies", True)))
+    return _map_preserved_vortex_rules_impl(records_by_ref, *args, **kwargs)
+
+
 LOGGER = logging.getLogger("test.dependency-cycles-plugin-import")
 LOGGER.addHandler(logging.NullHandler())
-DEFAULT_ROWS = [["name", "version"], ["archive_filename"]]
+DEFAULT_ROWS = [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
 
 
 def _manifest_mod(name, version, archive, *, key=None, vortex_key=None, rules=None):
@@ -534,78 +544,6 @@ class Mo2ToVortexPriorityRuleTests(unittest.TestCase):
         self.assertEqual(graph, {"OBody-NG": {"OBodies"}, "OBodies": set()})
 
 
-class LootRuleCycleTests(unittest.TestCase):
-    def test_group_cycle_is_detected(self):
-        result = _analyze_loot_rule_cycles({
-            "groups": [
-                {"name": "A", "after": ["B"]},
-                {"name": "B", "after": ["A"]},
-            ],
-            "plugins": [],
-        })
-        self.assertEqual(len(result["groupCycles"]), 1)
-
-    def test_plugin_after_and_req_cycle_is_detected(self):
-        result = _analyze_loot_rule_cycles({
-            "plugins": [
-                {"name": "A.esp", "after": ["B.esp"]},
-                {"name": "B.esp", "req": ["A.esp"]},
-            ]
-        })
-        self.assertEqual(len(result["pluginCycles"]), 1)
-        self.assertEqual(set(result["pluginCycles"][0]), {"A.esp", "B.esp"})
-
-    def test_group_and_plugin_rules_are_checked_together(self):
-        result = _analyze_loot_rule_cycles({
-            "groups": [{"name": "Group A", "after": ["Group B"]}],
-            "plugins": [
-                {"name": "A.esp", "group": "Group A"},
-                {"name": "B.esp", "group": "Group B", "after": ["A.esp"]},
-            ],
-        })
-        self.assertEqual(len(result["pluginCycles"]), 1)
-        self.assertEqual(set(result["pluginCycles"][0]), {"A.esp", "B.esp"})
-
-    def test_conditional_and_regex_plugin_rules_are_not_guessed(self):
-        result = _analyze_loot_rule_cycles({
-            "plugins": [
-                {"name": "A.esp", "after": [{"name": "B.esp", "condition": "file('x')"}]},
-                {"name": "B.esp", "after": ["A.esp"]},
-                {"name": "C.esp", "after": ["Other.*.esp"]},
-            ]
-        })
-        self.assertEqual(result["pluginCycles"], [])
-
-    def test_large_loot_graph_cycle_check_does_not_hit_recursion_limit(self):
-        count = 1800
-        plugins = []
-        for index in range(count):
-            previous = f"Plugin{(index - 1) % count}.esp"
-            plugins.append({"name": f"Plugin{index}.esp", "after": [previous]})
-        result = _analyze_loot_rule_cycles({"plugins": plugins})
-        self.assertEqual(len(result["pluginCycles"]), 1)
-        self.assertEqual(len(result["pluginCycles"][0]), count)
-
-    def test_cycle_import_does_not_create_or_overwrite_target_userlist(self):
-        try:
-            import yaml  # noqa: F401
-        except ImportError:
-            self.skipTest("PyYAML unavailable in this test environment")
-        incoming = b"groups:\n  - name: A\n    after: [B]\n  - name: B\n    after: [A]\n"
-        manifest = {"extensions": {"loot": {"userlistMember": "loot/userlist.yaml"}}}
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "userlist.yaml"
-            original = b"groups:\n  - name: Keep\n"
-            target.write_bytes(original)
-            result = apply_loot_member(
-                {"loot/userlist.yaml": incoming}, manifest, "skyrimspecialedition",
-                "Skyrim Special Edition", target, LOGGER,
-            )
-            self.assertEqual(result["status"], "cycle_detected")
-            self.assertFalse(result["written"])
-            self.assertEqual(target.read_bytes(), original)
-
-
 class VortexPluginActivationImportTests(unittest.TestCase):
     def test_activation_and_complete_load_order_are_merged_without_guessing(self):
         plugins, loadorder, diagnostics = _build_mo2_plugin_payloads(
@@ -665,6 +603,36 @@ class VortexPluginActivationImportTests(unittest.TestCase):
         self.assertIn("Skyrim.esm", plugin_text)
         self.assertIn("*MyMod.esp", plugin_text)
         self.assertEqual(diagnostics["implicitAutoLoadedPluginCount"], 0)
+
+
+    def test_original_vortex_plugin_format_treats_bare_plugins_as_enabled(self):
+        # Classic Skyrim, Fallout 3, Fallout: New Vegas and Oblivion use the
+        # original Vortex format: only active plugins appear in plugins.txt,
+        # without an asterisk. Disabled plugins can still be present in the
+        # complete loadorder.txt and must stay disabled in the MO2 result.
+        plugins, loadorder, diagnostics = _build_mo2_plugin_payloads(
+            b"A.esm\nC.esp\n",
+            b"A.esm\nB.esp\nC.esp\n",
+            game_id="falloutnv",
+        )
+        plugin_lines = plugins.decode("utf-8").splitlines()
+        self.assertIn("*A.esm", plugin_lines)
+        self.assertIn("B.esp", plugin_lines)
+        self.assertNotIn("*B.esp", plugin_lines)
+        self.assertIn("*C.esp", plugin_lines)
+        self.assertEqual(loadorder.decode("utf-8").splitlines(), ["A.esm", "B.esp", "C.esp"])
+        self.assertEqual(diagnostics["sourcePluginFormat"], "original")
+        self.assertEqual(diagnostics["sourceEnabledPlugins"], 2)
+        self.assertEqual(diagnostics["loadOrderEntriesMissingFromActivationFile"], ["B.esp"])
+
+    def test_fallout4_style_vortex_plugin_format_keeps_unmarked_entries_disabled(self):
+        _plugins, _loadorder, diagnostics = _build_mo2_plugin_payloads(
+            b"*A.esm\nB.esp\n",
+            b"A.esm\nB.esp\n",
+            game_id="skyrimse",
+        )
+        self.assertEqual(diagnostics["sourcePluginFormat"], "fallout4")
+        self.assertEqual(diagnostics["sourceEnabledPlugins"], 1)
 
     def test_contradictory_duplicate_activation_entries_fail_closed(self):
         with self.assertRaises(ValueError):
@@ -778,10 +746,6 @@ class VortexPluginActivationImportTests(unittest.TestCase):
             self.assertEqual(stats["pluginEntriesLeftDisabled"], 1)
 
     def test_vortex_writer_reads_back_mo2_files_and_preserves_activation(self):
-        try:
-            import yaml  # noqa: F401
-        except ImportError:
-            self.skipTest("PyYAML unavailable in this test environment")
         profile = {
             "pluginOrder": ["B.esp", "A.esm", "C.esl"],
             "extensions": {"transferBridge": {"profileData": {
@@ -852,7 +816,7 @@ class VortexPluginActivationImportTests(unittest.TestCase):
                 "Dragonborn.esm", "ccBGSSSE001-Fish.esm", "ccQDRSSE001-SurvivalMode.esl",
             ]
             self.assertEqual(metadata["implicitPluginNames"], expected_implicit)
-            self.assertEqual(metadata["implicitPluginSource"], "game_primary_plugins+Skyrim.ccc")
+            self.assertNotIn("implicitPluginSource", metadata)
             target = root / "mo2-profile"
             target.mkdir()
             profile = {"manager": "vortex", "extensions": {"transferBridge": {

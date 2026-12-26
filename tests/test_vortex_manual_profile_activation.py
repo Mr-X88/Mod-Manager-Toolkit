@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mo2_vortex_bridge import transfer_gui, vortex_direct
+from mo2_vortex_bridge import transfer_gui, vortex_cli, vortex_direct
 
 
 class VortexManualProfileActivationTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class VortexManualProfileActivationTests(unittest.TestCase):
                         "activeProfileId": "old-profile",
                         "lastActiveProfile": {"skyrimse": "old-profile"},
                     },
-                    "gameMode": {"current": "skyrimse"},
+                    "gameMode": {"current": "skyrimse"}, "interface": {"profilesVisible": True},
                 },
             }
             preflight = type("Preflight", (), {
@@ -84,7 +84,7 @@ class VortexManualProfileActivationTests(unittest.TestCase):
             }
             help_result = type("Result", (), {
                 "returncode": 0,
-                "stdout": "Vortex CLI options: --merge --user-data --get",
+                "stdout": "Vortex CLI options: --merge --user-data --get --del",
                 "stderr": "",
             })()
 
@@ -95,7 +95,7 @@ class VortexManualProfileActivationTests(unittest.TestCase):
                  patch.object(vortex_direct, "discover_vortex_executable", return_value=root / "Vortex" / "Vortex.exe"), \
                  patch.object(vortex_direct, "_prepare_mod_entries", side_effect=ReachedPreparation) as prepare:
                 with self.assertRaises(ReachedPreparation):
-                    vortex_direct.migrate_mo2_profile_to_vortex(
+                    vortex_cli.migrate_mo2_profile_to_vortex(
                         bundle_path=root / "unused.mvtb",
                         source_instance=source,
                         target_user_data=target,

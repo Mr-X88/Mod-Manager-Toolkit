@@ -1,0 +1,7 @@
+{
+  "id": "mvtb-archive-installer",
+  "name": "Mod Manager Toolkit Archive Installer",
+  "author": "Mod Manager Toolkit",
+  "description": "Runs Toolkit archive installation jobs through Vortex's native installer and FOMOD workflow.",
+  "version": "0.2.0"
+}

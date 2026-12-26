@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import tempfile
 import unittest
@@ -22,9 +23,18 @@ from mo2_vortex_bridge.skyrim_version_manager import (
     compare_build_versions,
 )
 from mo2_vortex_bridge.skyrim_version_gui import _decode_fields, _version_sort_key
+from mo2_vortex_bridge.localization import configure_localization
 
 
 class SkyrimVersionManagerTests(unittest.TestCase):
+    def setUp(self):
+        language_root = Path(__file__).resolve().parents[1] / "languages"
+        catalogs = {
+            path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in language_root.glob("*.json")
+        }
+        configure_localization(catalogs, "en")
+
     def test_release_metadata_selects_windows_x64_asset_and_checksum_file(self):
         release = {
             "tag_name": "v1.0.1",
@@ -121,7 +131,7 @@ class SkyrimVersionManagerTests(unittest.TestCase):
             progress: list[str] = []
             with patch("mo2_vortex_bridge.skyrim_version_manager._read_url", side_effect=OSError("offline")):
                 _refresh_catalog(runtime, progress.append)
-            self.assertTrue(any("mitgelieferten Versionskatalog" in value for value in progress))
+            self.assertTrue(any("bundled version catalog" in value for value in progress))
 
     def test_driver_uses_reliquary_hash_detection_and_prewrite_plan_confirmation(self):
         self.assertIn("local/catalog-candidates", RELIQUARY_DRIVER_SOURCE)

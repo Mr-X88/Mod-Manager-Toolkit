@@ -4,12 +4,14 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from mo2_vortex_bridge.vortex_cli import create_bridge_vortex_cli_merge_preflight
 from mo2_vortex_bridge.vortex_direct import (
-    DirectVortexPreflight, create_bridge_vortex_cli_merge_preflight,
+    DirectVortexPreflight, create_vortex_database_snapshot,
     persist_vortex_state_backups,
 )
 from mo2_vortex_bridge.vortex_files import VortexStateFile
@@ -423,13 +425,55 @@ class VortexFullLevelDBSnapshotTests(unittest.TestCase):
             self.assertEqual(document["app"]["unrelated"]["value"], "keep-me")
             self.assertTrue(preflight.state["persistent"]["mods"] == {})
 
-    def test_no_installed_database_binding_falls_back_to_native_snapshot_path(self):
+    def test_an_instance_without_any_profile_is_accepted(self):
+        """Vortex stores no profiles after its last managed game was removed."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            user_data = root / "vortex-user-data"
+            _make_leveldb_files(user_data / "state.v2")
+
+            def without(*prefixes):
+                database = _FakeDB(str(user_data / "state.v2"))
+                database.rows = [row for row in database.rows if not row[0].startswith(prefixes)]
+                return lambda *_a, **_k: database
+
+            logger = logging.getLogger("test.full-snapshot-no-profiles")
+            with patch.dict(os.environ, {"MVTB_PLYVEL_NEXT_AVAILABLE": "1"}):
+                preflight = create_vortex_database_snapshot(
+                    user_data, root / "backups", logger,
+                    db_factory=without(b"persistent###mods###", b"persistent###profiles###"))
+                self.assertEqual(preflight.state["persistent"]["profiles"], {})
+                self.assertEqual(preflight.state["persistent"]["mods"], {})
+                for damaged in (b"persistent###", b"settings###"):
+                    self.assertIsNone(create_vortex_database_snapshot(
+                        user_data, root / "backups", logger, db_factory=without(damaged)))
+
+    def test_without_database_binding_the_state_comes_from_vortex_or_not_at_all(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             user_data = root / "vortex-user-data"
             (user_data / "state.v2").mkdir(parents=True)
             with patch.dict(os.environ, {"MVTB_PLYVEL_NEXT_AVAILABLE": "0"}):
-                preflight = create_bridge_vortex_cli_merge_preflight(
-                    user_data, root / "backups", logging.getLogger("test.full-snapshot-no-binding"),
-                )
-            self.assertIsNone(preflight)
+                logger = logging.getLogger("test.full-snapshot-no-binding")
+                self.assertIsNone(create_vortex_database_snapshot(user_data, root / "backups", logger))
+                executable = root / "Vortex.exe"
+                executable.write_bytes(b"not executed")
+                answers = [
+                    SimpleNamespace(returncode=0, stderr="", stdout="\n".join([
+                        "BROKEN LOGGING: info start-up message",
+                        'persistent.mods.skyrimse.SkyUI v5.2-12604.id = "SkyUI v5.2-12604"',
+                        'settings.gameMode.current = "skyrimse"',
+                    ])),
+                    SimpleNamespace(returncode=1, stderr="", stdout=""),
+                ]
+                preflights = [
+                    create_bridge_vortex_cli_merge_preflight(
+                        user_data, root / "backups", logger, vortex_executable=executable,
+                        runner=lambda *_a, _answer=answer, **_k: _answer,
+                    ) for answer in answers
+                ]
+            self.assertEqual(preflights[0].snapshot.kind, "bridge-generated-vortex-cli-json")
+            self.assertEqual(
+                preflights[0].state["persistent"]["mods"],
+                {"skyrimse": {"SkyUI v5.2-12604": {"id": "SkyUI v5.2-12604"}}})
+            self.assertIsNone(preflights[1])

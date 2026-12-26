@@ -622,6 +622,18 @@ class TestSSEVSSCompatibleVersionActions(unittest.TestCase):
 
 
 class TestReliquaryLocalBuildVerification(unittest.TestCase):
+    def setUp(self):
+        import json
+        from pathlib import Path
+        from mo2_vortex_bridge.localization import configure_localization
+
+        language_root = Path(__file__).resolve().parents[1] / "languages"
+        catalogs = {
+            path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in language_root.glob("*.json")
+        }
+        configure_localization(catalogs, "en")
+
     def test_local_catalog_build_is_verified_by_reliquary_version_label_not_synthetic_id(self):
         from mo2_vortex_bridge.skyrim_version_gui import _verify_reliquary_build_identity
 
@@ -648,16 +660,36 @@ class TestReliquaryLocalBuildVerification(unittest.TestCase):
     def test_catalog_origin_download_still_requires_exact_reliquary_catalog_id(self):
         from mo2_vortex_bridge.skyrim_version_gui import _verify_reliquary_build_identity
 
-        with self.assertRaisesRegex(RuntimeError, "Katalog-ID"):
+        with self.assertRaisesRegex(RuntimeError, "catalog ID"):
             _verify_reliquary_build_identity(
                 {"id": "different-id", "label": "1.7.104", "confidence": "high"},
+                "selected-catalog-id", "1.7.104", verification_mode="catalog_id",
+            )
+
+    def test_catalog_id_match_also_requires_the_hash_identified_version_label(self):
+        from mo2_vortex_bridge.skyrim_version_gui import _verify_reliquary_build_identity
+
+        # This is the regression that previously passed: catalog ID matched,
+        # but the downloaded bytes were identified as another Skyrim build.
+        with self.assertRaisesRegex(RuntimeError, r"identified version 1\.6\.1170"):
+            _verify_reliquary_build_identity(
+                {"id": "selected-catalog-id", "label": "1.6.1170", "confidence": "high"},
+                "selected-catalog-id", "1.7.104", verification_mode="catalog_id",
+            )
+
+    def test_catalog_id_match_rejects_missing_hash_identified_version_label(self):
+        from mo2_vortex_bridge.skyrim_version_gui import _verify_reliquary_build_identity
+
+        with self.assertRaisesRegex(RuntimeError, "known Steam version"):
+            _verify_reliquary_build_identity(
+                {"id": "selected-catalog-id", "label": "", "confidence": "unknown"},
                 "selected-catalog-id", "1.7.104", verification_mode="catalog_id",
             )
 
     def test_unknown_folder_is_not_promoted_even_if_exe_version_would_be_available(self):
         from mo2_vortex_bridge.skyrim_version_gui import _verify_reliquary_build_identity
 
-        with self.assertRaisesRegex(RuntimeError, "keiner bekannten Steam-Version"):
+        with self.assertRaisesRegex(RuntimeError, "known Steam version"):
             _verify_reliquary_build_identity(None, "selected-id", "1.7.104", verification_mode="label")
 
 
@@ -690,7 +722,7 @@ class TestSkyrimVersionOperationLogHelpers(unittest.TestCase):
         drain_source = inspect.getsource(SkyrimVersionManagerPanel._drain_events)
         self.assertIn("ProgressDisplay(", build_source)
         self.assertNotIn("ttk.Progressbar", build_source)
-        self.assertIn("counter_text=self._progress_counter_text", drain_source)
+        self.assertIn("counter_text=self._step_counter(phase, self._progress_counter_text", drain_source)
         self.assertIn("_set_progress_indeterminate", drain_source)
 
     def test_downloaded_build_promotion_has_five_ordered_progress_phases(self):

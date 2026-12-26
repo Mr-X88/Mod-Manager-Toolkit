@@ -345,8 +345,11 @@ def _report_progress(progress_detail: Callable[[str, int, int], None] | None,
 
 def _copy_tree_with_progress(source: Path, destination: Path, *, total_bytes: int,
                               progress_detail: Callable[[str, int, int], None] | None = None,
-                              phase: str = _tr_source('Arbeitskopie')) -> None:
+                              phase: str | None = None) -> None:
     """Clone a tree while reporting copied bytes; symlinks remain symlinks."""
+    if phase is None:
+        # Resolve the current locale at call time, not when this module is imported.
+        phase = _tr_source('Arbeitskopie')
     copied = 0
     last_emit = 0.0
     _report_progress(progress_detail, phase, 0, total_bytes)
@@ -407,7 +410,7 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
     # Emit the comparison phase even when every file differs in size and no
     # expensive same-size hash comparison is needed. The GUI can then display
     # the correct logical phase number (2/5) without fabricating a byte count.
-    _report_progress(progress_detail, _tr_source("Vergleiche gepatchte Dateien"), 0, compare_total)
+    _report_progress(progress_detail, _tr_source("Compare patched files"), 0, compare_total)
     for rel, src in src_files.items():
         dst = dst_files.get(rel)
         if dst is None or src.stat().st_size != dst.stat().st_size:
@@ -418,14 +421,14 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
             compare_done += amount
             now = time.monotonic()
             if compare_done >= compare_total or now - last_compare_emit >= 0.25:
-                _report_progress(progress_detail, _tr_source('Vergleiche gepatchte Dateien'), compare_done, compare_total)
+                _report_progress(progress_detail, _tr_source("Compare patched files"), compare_done, compare_total)
                 last_compare_emit = now
         if _file_sha256(src, hash_advanced if progress_detail else None) != _file_sha256(
             dst, hash_advanced if progress_detail else None
         ):
             changed.append(rel)
     if compare_total:
-        _report_progress(progress_detail, _tr_source('Vergleiche gepatchte Dateien'), compare_total, compare_total)
+        _report_progress(progress_detail, _tr_source("Compare patched files"), compare_total, compare_total)
 
     deleted = sorted(set(dst_files) - set(src_files))
     if not changed and not deleted:
@@ -472,7 +475,7 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
         _report_progress(progress_detail, _tr_source("Back up original files"), backup_total, backup_total)
 
         # Transfer changed/new staged files with atomic per-file replacement.
-        _report_progress(progress_detail, _tr_source('Übertrage geänderte Dateien'), 0, transfer_total)
+        _report_progress(progress_detail, _tr_source("Transfer changed files"), 0, transfer_total)
         for rel in changed:
             src = src_files[rel]; dst = destination / Path(rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +485,7 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
                 transfer_done += amount
                 now = time.monotonic()
                 if transfer_done >= transfer_total or now - last_transfer_emit >= 0.25:
-                    _report_progress(progress_detail, _tr_source('Übertrage geänderte Dateien'), transfer_done, transfer_total)
+                    _report_progress(progress_detail, _tr_source("Transfer changed files"), transfer_done, transfer_total)
                     last_transfer_emit = now
             try:
                 _copy_file_with_progress(src, temporary, on_chunk=transfer_advanced if progress_detail else None)
@@ -493,7 +496,7 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
                 temporary.unlink(missing_ok=True)
                 raise
             applied.append(rel)
-        _report_progress(progress_detail, _tr_source('Übertrage geänderte Dateien'), transfer_total, transfer_total)
+        _report_progress(progress_detail, _tr_source("Transfer changed files"), transfer_total, transfer_total)
 
         for rel in deleted:
             dst = dst_files[rel]
@@ -723,7 +726,7 @@ def _inspect_patch_archive(archive_path: Path) -> dict[str, Any]:
             raise ValueError(_tr_source('Das ausgewählte Patcharchiv ist beschädigt oder kein gültiges ZIP.')) from exc
     else:
         executable = _seven_zip_executable()
-        listing = _seven_zip_run([executable, "l", "-slt", str(path)], timeout=120)
+        listing = _seven_zip_run([executable, "l", "-slt", "-sccUTF-8", str(path)], timeout=120)
         if listing.returncode != 0:
             detail = (listing.stderr or listing.stdout or "").strip()[-800:]
             raise ValueError(_tr_source('7-Zip konnte das {__mvtb_0}-Patcharchiv nicht lesen. {__mvtb_1}', __mvtb_0=suffix[1:].upper(), __mvtb_1=detail))
@@ -1054,11 +1057,6 @@ def _candidate_ssevss_reference_roots(game_root: Path, reference_roots: Iterable
             files_root = backup / "files"
             if files_root.is_dir():
                 add(files_root)
-            # Some legacy full-folder backups stored the game root directly.
-            # Ignore external-only backups (for example ContentCatalog.txt),
-            # so many small metadata backups cannot crowd out real game backups.
-            if (backup / "SkyrimSE.exe").is_file() or (backup / "Data").is_dir():
-                add(backup)
     return candidates
 
 
@@ -1321,12 +1319,6 @@ def _hpatchz_directory_reference_sizes(hpatchz: Path, diff: Path, *,
     return sizes["oldRefSize"], sizes["newRefSize"]
 
 
-def _hpatchz_directory_output_size(hpatchz: Path, diff: Path, *,
-                                    runner: Callable[..., Any] = subprocess.run) -> int | None:
-    """Compatibility helper returning the target byte size from hpatchz -info."""
-    return _hpatchz_directory_reference_sizes(hpatchz, diff, runner=runner)[1]
-
-
 def _same_filesystem(left: Path, right: Path) -> bool:
     """Return whether two existing paths use the same mounted filesystem/volume."""
     try:
@@ -1573,7 +1565,7 @@ def apply_ssevss_patch(game_root: Path, patch_zip: Path, source_version: str, ta
                                  progress_detail=progress_detail, phase=_tr_source('Erstelle Arbeitskopie'))
         repair_total = sum(int(source_file.stat().st_size) for source_file in repairs.values())
         repair_done = 0
-        _report_progress(progress_detail, _tr_source('Stelle geprüfte SSEVSS-Quelldateien wieder her'), 0, repair_total)
+        _report_progress(progress_detail, _tr_source("Restore verified SSEVSS source files"), 0, repair_total)
         for relative_name, source_file in repairs.items():
             destination = stage.joinpath(*PurePosixPath(relative_name).parts)
             if progress:
@@ -1581,10 +1573,10 @@ def apply_ssevss_patch(game_root: Path, patch_zip: Path, source_version: str, ta
             def repair_advanced(amount: int) -> None:
                 nonlocal repair_done
                 repair_done += amount
-                _report_progress(progress_detail, _tr_source('Stelle geprüfte SSEVSS-Quelldateien wieder her'), repair_done, repair_total)
+                _report_progress(progress_detail, _tr_source("Restore verified SSEVSS source files"), repair_done, repair_total)
             _copy_file_with_progress(source_file, destination, on_chunk=repair_advanced if progress_detail else None)
         if repairs:
-            _report_progress(progress_detail, _tr_source('Stelle geprüfte SSEVSS-Quelldateien wieder her'), repair_total, repair_total)
+            _report_progress(progress_detail, _tr_source("Restore verified SSEVSS source files"), repair_total, repair_total)
         # Verify the clone, including each repaired file, before hpatchz is allowed to run.
         preflight = _preflight_ssevss_source(
             stage, source_manifest, progress=progress, progress_detail=progress_detail,
@@ -1617,7 +1609,7 @@ def apply_ssevss_patch(game_root: Path, patch_zip: Path, source_version: str, ta
             raise RuntimeError(
                 _tr_source('SSEVSS/hpatchz hat den Patch abgelehnt. Die ursprüngliche Installation blieb unverändert. {__mvtb_0}{__mvtb_1}', __mvtb_0=detail[-1200:], __mvtb_1=explanation)
             )
-        _report_progress(progress_detail, _tr_source('Delta-Patch erfolgreich; prüfe Zielversion'), 1, 1)
+        _report_progress(progress_detail, _tr_source("Delta patch succeeded; checking target version"), 1, 1)
         _cleanup_ssevss_downgrade_artifacts(stage, expected_dst, progress=progress)
         patched_version = read_windows_file_version(stage / "SkyrimSE.exe")
         if patched_version and _version_triplet(patched_version) != expected_dst:

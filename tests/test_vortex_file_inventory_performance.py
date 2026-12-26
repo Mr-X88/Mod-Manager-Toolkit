@@ -6,11 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mo2_vortex_bridge.vortex_cli import _write_compact_merge_document
 from mo2_vortex_bridge.vortex_direct import (
-    _copy_or_link_mod,
+    _copy_mod_files,
     _directory_file_stats,
     _iter_mod_files,
-    _write_compact_merge_document,
 )
 from mo2_vortex_bridge.worker_runtime import OperationCancelled
 
@@ -67,13 +67,16 @@ class VortexFileInventoryPerformanceTests(unittest.TestCase):
             (root / "textures" / "coat.dds").write_bytes(b"texture-data")
             inventory = _iter_mod_files(root, self.logger)
 
-            result = _copy_or_link_mod(
-                root, target, False, self.logger, file_inventory=inventory,
+            result = _copy_mod_files(
+                root, target, self.logger, file_inventory=inventory,
             )
 
             self.assertEqual((target / "textures" / "coat.dds").read_bytes(), b"texture-data")
             self.assertEqual(result["filesCopied"], 1)
+            self.assertEqual(result["filesLinked"], 0)
             self.assertEqual(result["bytes"], len(b"texture-data"))
+            (root / "textures" / "coat.dds").write_bytes(b"new-source-data")
+            self.assertEqual((target / "textures" / "coat.dds").read_bytes(), b"texture-data")
 
     def test_chunked_copy_checks_cancellation_inside_a_large_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -86,18 +89,18 @@ class VortexFileInventoryPerformanceTests(unittest.TestCase):
             seen = []
 
             def progress(current, total, label, unit):
-                seen.append(current)
-                if current >= 1024 * 1024:
-                    raise OperationCancelled("cancel during mod staging")
+                seen.append((current, total, label, unit))
+                raise OperationCancelled("cancel after mod copy progress notification")
 
             with self.assertRaises(OperationCancelled):
-                _copy_or_link_mod(
-                    root, target, False, self.logger, file_inventory=inventory,
+                _copy_mod_files(
+                    root, target, self.logger, file_inventory=inventory,
                     progress_callback=progress,
                 )
 
-            self.assertGreaterEqual(max(seen), 1024 * 1024)
-            self.assertLess((target / "large.bin").stat().st_size, 4 * 1024 * 1024)
+            self.assertEqual(len(seen), 1, "Progress should be reported once for the mod, not per chunk/file.")
+            self.assertEqual(seen[0][0], 4 * 1024 * 1024)
+            self.assertEqual((target / "large.bin").stat().st_size, 4 * 1024 * 1024)
 
     def test_directory_file_stats_scans_regular_files_and_skips_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:

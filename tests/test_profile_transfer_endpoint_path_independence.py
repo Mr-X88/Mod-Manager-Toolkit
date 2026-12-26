@@ -58,11 +58,9 @@ def _fake_app(transfer, shared_path: str):
         shared_vortex_user_data_path=shared_path,
         shared_vortex_user_data_explicit=False,
         backup_manager_paths={"Vortex": shared_path},
-        import_target_paths={"Vortex": shared_path},
+        collection_manager_paths={"Vortex": shared_path},
         backup_manager_var=_Var("MO2"),
         backup_root_var=_Var(""),
-        import_target_manager_var=_Var("MO2"),
-        import_target_path_var=_Var(""),
         user_data_var=_Var(shared_path),
         transfer_panel=transfer,
         collection_panel=None,
@@ -136,7 +134,7 @@ def test_generic_vortex_default_change_does_not_overwrite_transfer_endpoints(mon
     app = _fake_app(transfer, str(generic))
 
     VortexTransferApp._remember_vortex_user_data(
-        app, str(generic), origin="profile_data",
+        app, str(generic), origin="backup",
     )
 
     assert transfer.source_path_var.get() == str(source)

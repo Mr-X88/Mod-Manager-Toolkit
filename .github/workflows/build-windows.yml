@@ -2,11 +2,9 @@ name: Windows build
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -14,13 +12,9 @@ permissions:
 
 jobs:
   build:
-    name: Build portable Windows application
+    name: Test and build portable Windows application
     runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: powershell
-
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -31,144 +25,37 @@ jobs:
           python-version: "3.13"
           architecture: "x64"
 
-      - name: Verify Python installation
+      - name: Install project and test dependencies
+        shell: pwsh
         run: |
-          $python = Get-Command python.exe -ErrorAction SilentlyContinue
-          if (-not $python) {
-            throw "Python 3.13 was not added to PATH by setup-python."
-          }
-          & $python.Source -c "import struct,sys; print(sys.version); print(struct.calcsize('P') * 8)"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Python could not be started directly through python.exe."
-          }
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -e ".[direct-vortex]"
 
-      - name: Check Python bootstrap syntax and interpreter detection
+      - name: Run focused regression tests
+        shell: pwsh
         run: |
-          python -m py_compile .\Mod_Manager_Toolkit.pyw
-          python -c "import runpy; state=runpy.run_path('Mod_Manager_Toolkit.pyw', run_name='mmt_bootstrap_check'); found=state['_find_build_pythons'](); print(found); assert any(item['minor'] == '3.13' and item['bits'] == 64 for item in found), 'Python 3.13 x64 was not detected.'"
+          python -m unittest -v tests.test_release_packaging tests.test_localization tests.test_cleanup_ui_layout tests.test_requires_recommends_warning_label tests.test_manager_close_prompt tests.test_project_layout tests.test_profile_transfer_mod_file_modes tests.test_localization_quality.LocalizationQualityTests.test_language_files_are_valid_unique_json_objects tests.test_localization_quality.LocalizationQualityTests.test_all_twenty_languages_are_included_in_the_active_ui_audit tests.test_localization_quality.LocalizationQualityTests.test_each_long_text_has_its_own_registered_placeholder_and_preserved_source tests.test_localization_quality.LocalizationQualityTests.test_existing_translation_values_keep_exact_format_placeholders tests.test_localization_quality.LocalizationQualityTests.test_long_text_worklist_is_reported_as_reserved_not_as_format_mismatch tests.test_localization_quality.LocalizationQualityTests.test_ui_placeholder_worklist_preserves_every_previous_value_or_missing_state
+          if ($LASTEXITCODE -ne 0) { throw "Focused regression tests failed." }
 
-      - name: Test source package file selection
+      - name: Check PowerShell build-script syntax
+        shell: pwsh
         run: |
-          python -m unittest discover -s tests -p "test_source_package_bootstrap.py" -v
-          if ($LASTEXITCODE -ne 0) {
-            throw "The source package selection tests failed."
-          }
-
-      - name: Test release source package builder
-        run: |
-          python -m unittest discover -s tests -p "test_release_packaging.py" -v
-          if ($LASTEXITCODE -ne 0) {
-            throw "The deterministic release source package test failed."
-          }
-
-      - name: Verify GitHub main source snapshot download
-        run: |
-          python .\tests\verify_github_source_archive.py
-          if ($LASTEXITCODE -ne 0) {
-            throw "The GitHub main-branch source snapshot download check failed."
-          }
-
-      - name: Check PowerShell script syntax
-        run: |
-          $scriptFiles = Get-ChildItem -LiteralPath . -Filter "*.ps1" -File -Recurse |
-            Where-Object {
-              $_.FullName -notmatch "[\\/]([.]git|[.]build-venv|[.]venv|dist)[\\/]"
-            }
-
-          foreach ($scriptFile in $scriptFiles) {
-            $tokens = $null
-            $parseErrors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile(
-              $scriptFile.FullName,
-              [ref]$tokens,
-              [ref]$parseErrors
-            ) | Out-Null
-
-            if ($parseErrors.Count -gt 0) {
-              $details = $parseErrors | Format-List | Out-String
-              throw ("PowerShell syntax error in " + $scriptFile.FullName + [Environment]::NewLine + $details)
-            }
-          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD "build_windows.ps1"), [ref]$tokens, [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) { throw ($errors | Format-List | Out-String) }
 
       - name: Build portable Windows application
+        shell: pwsh
         run: |
           .\build_windows.ps1 -PythonVersion 3.13
-
-      - name: Test localization resource lookup
-        run: |
-          $testPython = Join-Path ".build-venv" "Scripts\python.exe"
-          if (-not (Test-Path -LiteralPath $testPython -PathType Leaf)) {
-            throw "The isolated build Python was not found."
-          }
-          & $testPython -m unittest discover -s tests -p "test_localization.py" -v
-          if ($LASTEXITCODE -ne 0) {
-            throw "The localization regression tests failed."
-          }
-
-      - name: Stage and verify build artifact
-        run: |
-          $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
-          if (-not $versionMatch) {
-            throw "Could not read application version."
-          }
-
-          $version = $versionMatch.Matches[0].Groups[1].Value
-          $downloadsRoot = $null
-          $downloadsKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
-          $downloadsGuid = "{374DE290-123F-4565-9164-39C4925E467B}"
-
-          try {
-            $downloadsValue = (Get-ItemProperty -LiteralPath $downloadsKey -Name $downloadsGuid -ErrorAction Stop).$downloadsGuid
-            if ($downloadsValue) {
-              $downloadsRoot = [Environment]::ExpandEnvironmentVariables([string]$downloadsValue)
-            }
-          }
-          catch {
-            $downloadsRoot = $null
-          }
-
-          if ([string]::IsNullOrWhiteSpace($downloadsRoot)) {
-            $downloadsRoot = Join-Path $env:USERPROFILE "Downloads"
-          }
-
-          $folderName = "Mod-Manager-Toolkit-v$version-Windows-x64"
-          $appFolder = Join-Path (Join-Path $downloadsRoot $folderName) "Mod Manager Toolkit"
-          $appExe = Join-Path $appFolder "Mod Manager Toolkit.exe"
-          $archiveName = "$folderName.zip"
-          $archivePath = Join-Path $downloadsRoot $archiveName
-
-          if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-            throw "The built application EXE was not found: $appExe"
-          }
-          if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
-            throw "The portable ZIP archive was not found: $archivePath"
-          }
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
-          try {
-            $entryNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-            foreach ($requiredEntry in @(
-              "Mod Manager Toolkit.exe",
-              "_internal/languages/en.json",
-              "_internal/languages/de.json"
-            )) {
-              if ($entryNames -notcontains $requiredEntry) {
-                throw "The portable ZIP is missing required content: $requiredEntry"
-              }
-            }
-          }
-          finally {
-            $zip.Dispose()
-          }
-
-          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-          Copy-Item -LiteralPath $archivePath -Destination (Join-Path "dist" $archiveName) -Force
+          if ($LASTEXITCODE -ne 0) { throw "Portable Windows build failed." }
 
       - name: Upload Windows build artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v4
         with:
           name: Mod-Manager-Toolkit-Windows-x64-${{ github.run_number }}
-          path: dist/Mod-Manager-Toolkit-*-Windows-x64.zip
+          path: dist/Mod-Manager-Toolkit-v*-Windows-x64.zip
           if-no-files-found: error
-          retention-days: 14

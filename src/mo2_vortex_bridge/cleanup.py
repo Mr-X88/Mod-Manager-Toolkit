@@ -1,8 +1,9 @@
 """Conservative, preview-first cleanup for MO2, Vortex, and standalone game folders.
 
 No destructive action is performed by ``build_cleanup_plan``. Execution requires
-a confirmation and moves payloads to the OS recycle bin rather than permanently
-removing them. On Windows, the Shell supplies the confirmation and progress UI.
+a confirmation and moves payloads to the OS recycle bin. Only removing a whole
+game category deletes permanently. On Windows, the Shell supplies the
+confirmation and progress UI for the recycle bin.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
@@ -18,13 +19,14 @@ import logging
 import os
 import re
 import stat
-import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
+from .companion import with_general_header
 from .game_identity import identity_from_mo2, identity_from_vortex
 from .transfer import resolve_mo2_instance
 from .mo2_instance import mo2_instance_paths
@@ -47,14 +49,8 @@ class CleanupOperationAborted(RuntimeError):
         self.metadata_updated = int(metadata_updated)
 
 
-class CleanupRecycleResult(list[str]):
-    """List-compatible recycle result with a separate already-absent state.
-
-    ``list(result)`` contains every payload path whose cleanup is complete, so
-    existing callers remain compatible. The attributes distinguish paths
-    moved to the Recycle Bin by this run from paths that were already absent
-    before the Shell operation began.
-    """
+class CleanupRecycleOutcome:
+    """Explicit result of the recycle-bin phase."""
 
     def __init__(
         self, recycled_paths: list[str] | None = None,
@@ -62,7 +58,6 @@ class CleanupRecycleResult(list[str]):
     ) -> None:
         self.recycled_paths = list(recycled_paths or [])
         self.already_missing_paths = list(already_missing_paths or [])
-        super().__init__([*self.recycled_paths, *self.already_missing_paths])
 
 
 class _CleanupProgressCollector:
@@ -339,7 +334,7 @@ def _read_ini(path: Path) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(interpolation=None, strict=False)
     parser.optionxform = str.lower
     if path.is_file() and not _is_reparse(path):
-        parser.read(path, encoding="utf-8-sig")
+        parser.read_string(with_general_header(path.read_text(encoding="utf-8-sig")), source=str(path))
     return parser
 
 
@@ -922,6 +917,16 @@ def _index_vortex_manifest_tree(
                         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
                     )
                     if is_wanted_file:
+                        if not info.st_ino:
+                            # Windows directory listings contain no file ID. Without it
+                            # every pair needs a slower samefile() call, and a changed
+                            # timestamp alone would invalidate a reviewed preview.
+                            try:
+                                info = os.lstat(entry.path)
+                            except OSError as exc:
+                                raise OSError(
+                                    f"Could not inspect Vortex {label} path {entry.path}: {exc}"
+                                ) from exc
                         indexed[relative_key] = info
                     if is_wanted_dir:
                         if is_reparse or not stat.S_ISDIR(info.st_mode):
@@ -1681,9 +1686,12 @@ def _vortex_forget_game_database_ops(state: dict[str, Any], game_id: str) -> tup
         if str(key).casefold() == folded:
             prefixes.append(f"settings###profiles###lastActiveProfile###{key}")
     removed_ids = {value.casefold() for value in profile_ids if value}
-    active_profile_id = str(profile_settings.get("activeProfileId") or "").casefold()
-    if active_profile_id and active_profile_id in removed_ids:
-        prefixes.append("settings###profiles###activeProfileId")
+    # nextProfileId must go too. Vortex otherwise starts with a profile change
+    # to a profile that no longer exists.
+    for current_key in ("activeProfileId", "nextProfileId"):
+        current_id = str(profile_settings.get(current_key) or "").casefold()
+        if current_id and current_id in removed_ids:
+            prefixes.append(f"settings###profiles###{current_key}")
 
     # Remove this game's mod-history entries while preserving history for all
     # other games in the same Vortex state database.
@@ -1886,7 +1894,7 @@ def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
     }
 
 
-def _mo2_configured_category_roots(root: Path) -> tuple[dict[str, Path], Path | None]:
+def _mo2_configured_category_roots(root: Path, *, allow_empty: bool = False) -> tuple[dict[str, Path], Path | None]:
     """Resolve MO2's configured data folders while protecting shared downloads.
 
     MO2 keeps the instance INI separate from its configurable Base/Mods/Profiles
@@ -1903,7 +1911,6 @@ def _mo2_configured_category_roots(root: Path) -> tuple[dict[str, Path], Path | 
 
     root_lexical = Path(os.path.abspath(os.fspath(root)))
     root_resolved = root.resolve(strict=True)
-    flags = configured.get("configured") if isinstance(configured.get("configured"), dict) else {}
 
     def reject_reparse_components(candidate: Path, kind: str) -> None:
         """Reject symlink/junction components before resolving configured paths."""
@@ -1950,11 +1957,8 @@ def _mo2_configured_category_roots(root: Path) -> tuple[dict[str, Path], Path | 
 
     mods_candidate = configured.get("mods")
     profiles_candidate = configured.get("profiles")
+    # Without overwrite_directory MO2 uses <base>/overwrite, beside mods.
     overwrite_candidate = configured.get("overwrite")
-    if not flags.get("overwrite") and isinstance(mods_candidate, Path):
-        # MO2's standard Overwrite directory lives inside the configured Mods
-        # directory, not beside the global instance INI.
-        overwrite_candidate = mods_candidate / "overwrite"
 
     roots = {
         "mods": resolve_setting("mods", mods_candidate),
@@ -1964,7 +1968,8 @@ def _mo2_configured_category_roots(root: Path) -> tuple[dict[str, Path], Path | 
     downloads_root = resolve_setting("downloads", configured.get("downloads"), allow_external=True)
     for kind in ("mods", "profiles"):
         path = roots[kind]
-        if path is None or not path.is_dir() or _is_reparse(path):
+        # A missing directory is fine: an earlier removal may have stopped halfway.
+        if path is None or (os.path.lexists(path) and (not path.is_dir() or _is_reparse(path))):
             raise ValueError(f"MO2 {kind} directory is missing or unsafe: {path or '(not configured)'}")
     if roots["overwrite"] is not None:
         overwrite = roots["overwrite"]
@@ -2002,7 +2007,7 @@ def _mo2_configured_category_roots(root: Path) -> tuple[dict[str, Path], Path | 
                 raise ValueError(
                     f"MO2 category directories overlap ({first} and {second}); refusing an ambiguous deletion plan."
                 )
-    if not final_roots:
+    if not final_roots and not allow_empty:
         raise ValueError("No MO2 mods or profiles directories were found for the selected game category.")
     return roots, downloads_root
 
@@ -2035,7 +2040,10 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
     overwrite = roots.get("overwrite")
     if overwrite is not None and overwrite.exists() and not _path_is_same_or_inside(overwrite, roots["mods"]):
         target_roots.append(overwrite)
-    target_roots = sorted({Path(value).resolve(strict=True) for value in target_roots}, key=lambda value: str(value).casefold())
+    target_roots = sorted(
+        {Path(value).resolve(strict=True) for value in target_roots if value.exists()},
+        key=lambda value: str(value).casefold(),
+    )
 
     payload_inventory: dict[str, dict[str, Any]] = {}
     for target in target_roots:
@@ -2049,7 +2057,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
 
     profile_rows: list[dict[str, Any]] = []
     profiles_root = roots["profiles"]
-    with os.scandir(profiles_root) as entries:
+    with os.scandir(profiles_root) if profiles_root.exists() else nullcontext(()) as entries:
         for entry in sorted(entries, key=lambda item: (item.name.casefold(), item.name)):
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode) or bool(
@@ -2061,7 +2069,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
 
     mods_root = roots["mods"]
     mod_count = 0
-    with os.scandir(mods_root) as entries:
+    with os.scandir(mods_root) if mods_root.exists() else nullcontext(()) as entries:
         for entry in entries:
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode) or bool(
@@ -2094,6 +2102,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
     warnings = [
         "MO2 game-category removal permanently deletes this instance's installed mods, Overwrite data and all profiles (including profile-local saves and INI files).",
         "The MO2 application, ModOrganizer.ini, actual game installation, and configured Downloads directory are preserved.",
+        "Afterwards MMT creates empty folders and an empty profile named Default, and selects it in ModOrganizer.ini.",
         "External/shared MO2 mod or profile directories are not supported by this operation; the preview refuses to delete them.",
     ]
     log = logging.getLogger("mvtb.cleanup")
@@ -2118,6 +2127,46 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
         "mo2_game_category_profile_count": len(profile_rows),
         "mo2_download_root": str(downloads_root) if downloads_root is not None else "",
     }
+
+
+def _prepare_empty_mo2_instance(plan: dict[str, Any], log: logging.Logger) -> bool:
+    """Leave an instance that MO2 can start without a missing-profile error.
+
+    ``selected_profile`` would otherwise still name a deleted profile.
+    The removal is already complete here, so a failure is only reported.
+    """
+    try:
+        root = resolve_mo2_instance(str(plan.get("root") or ""))
+        roots, _downloads = _mo2_configured_category_roots(root, allow_empty=True)
+        for path in roots.values():
+            if path is not None:
+                path.mkdir(parents=True, exist_ok=True)
+        profile = roots["profiles"] / "Default"
+        profile.mkdir(exist_ok=True)
+        modlist = profile / "modlist.txt"
+        if not modlist.exists():
+            modlist.write_bytes(b"# This file was automatically generated by Mod Organizer.\r\n")
+        (profile / "archives.txt").touch()
+
+        ini = mo2_instance_paths(root)["ini"]
+        original = ini.read_bytes()
+        line = b"selected_profile=@ByteArray(Default)"
+        updated, count = re.subn(rb"(?mi)^[ \t]*selected_profile[ \t]*=[^\r\n]*", lambda _match: line, original)
+        if not count:
+            newline = b"\r\n" if b"\r\n" in original else b"\n"
+            updated = re.sub(
+                rb"(?mi)^(\xef\xbb\xbf)?[ \t]*\[General\][^\r\n]*",
+                lambda match: match.group(0) + newline + line, original, count=1,
+            )
+        if updated != original:
+            temporary = ini.with_name(ini.name + ".mvtb-cleanup.tmp")
+            temporary.write_bytes(updated)
+            os.replace(temporary, ini)
+    except (OSError, ValueError) as exc:
+        log.warning("MO2 data was removed, but the empty Default profile could not be prepared: %s", exc)
+        return False
+    log.info("MO2 instance prepared for the next start: empty data folders and the profile Default were created.")
+    return True
 
 
 def _vortex_game_profile_entries(state: dict[str, Any], game_id: str) -> list[dict[str, Any]]:
@@ -2162,11 +2211,6 @@ def _vortex_game_profile_entries(state: dict[str, Any], game_id: str) -> list[di
                         "prefix": f"persistent###profiles###{outer_key}###{nested_game_key}###{nested_key}",
                     })
     return result
-
-
-def _vortex_game_profiles(state: dict[str, Any], game_id: str) -> dict[str, dict[str, Any]]:
-    """Compatibility projection of the profile resolver used by cleanup."""
-    return {entry["id"]: entry["profile"] for entry in _vortex_game_profile_entries(state, game_id)}
 
 
 def _vortex_game_location(state: dict[str, Any], game_id: str) -> Path | None:
@@ -2520,10 +2564,11 @@ def _scrub_vortex_state_snapshot(state: dict[str, Any], game_id: str) -> tuple[b
     last_active = profile_settings.get("lastActiveProfile")
     if isinstance(last_active, dict) and _vortex_casefold_pop(last_active, game_id):
         counts["settings"] += 1
-    active_profile_id = str(profile_settings.get("activeProfileId") or "").casefold()
-    if active_profile_id and active_profile_id in removed_profile_ids:
-        profile_settings.pop("activeProfileId", None)
-        counts["settings"] += 1
+    for current_key in ("activeProfileId", "nextProfileId"):
+        current_id = str(profile_settings.get(current_key) or "").casefold()
+        if current_id and current_id in removed_profile_ids:
+            profile_settings.pop(current_key, None)
+            counts["settings"] += 1
 
     return any(counts.values()), counts
 
@@ -2959,7 +3004,13 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
                 candidate = Path(os.path.expandvars(local)).expanduser()
                 if not candidate.is_absolute():
                     candidate = download_root / candidate
-                if _safe_regular_file(candidate) and _inside(candidate, download_root):
+                # Another remaining mod can use the same file through its own row.
+                used_by_other_mod = any(
+                    reference.casefold() not in target_mod_references
+                    for other_id, row in downloads.items()
+                    if isinstance(row, dict) and str(row.get("localPath") or "").casefold() == local.casefold()
+                    for reference in references_by_archive.get(str(other_id), []))
+                if not used_by_other_mod and _safe_regular_file(candidate) and _inside(candidate, download_root):
                     archive_path = str(candidate.resolve())
                     paths_to_trash.append(archive_path)
         vortex_partial_cleanup[key]["archive_prefix"] = archive_prefix
@@ -3069,8 +3120,9 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
         if str(key).casefold() == str(game_id).casefold():
             full_reset_settings_prefixes.append(f"settings###profiles###lastActiveProfile###{key}")
     profile_ids = {str(entry.get("id") or "").casefold() for entry in profile_entries}
-    if str(profile_settings.get("activeProfileId") or "").casefold() in profile_ids:
-        full_reset_settings_prefixes.append("settings###profiles###activeProfileId")
+    for current_key in ("activeProfileId", "nextProfileId"):
+        if str(profile_settings.get(current_key) or "").casefold() in profile_ids:
+            full_reset_settings_prefixes.append(f"settings###profiles###{current_key}")
     full_reset_aux_prefixes: list[str] = []
     deployment_state = persistent.get("deployment") if isinstance(persistent.get("deployment"), dict) else {}
     for branch_name in ("needToDeploy", "purged"):
@@ -4959,25 +5011,6 @@ def list_cleanup_games(manager: str, root: str | Path) -> list[dict[str, str]]:
             if game:
                 ids.add(str(game))
                 continue
-            # Support Vortex' historical grouped profile layouts:
-            # profiles[gameId][profileId] and profiles[outer][gameId][profileId].
-            for nested_key, nested_value in value.items():
-                if not isinstance(nested_value, dict):
-                    continue
-                if any(field in nested_value for field in ("modState", "features", "lastActivated", "gameId", "game_id")):
-                    nested_game = nested_value.get("gameId") or nested_value.get("game_id") or key
-                    if str(nested_game).strip():
-                        ids.add(str(nested_game))
-                    continue
-                for grouped_game, grouped_profiles in nested_value.items():
-                    if not isinstance(grouped_profiles, dict):
-                        continue
-                    if any(
-                        isinstance(profile, dict)
-                        and any(field in profile for field in ("modState", "features", "lastActivated", "gameId", "game_id"))
-                        for profile in grouped_profiles.values()
-                    ):
-                        ids.add(str(grouped_game))
 
         # Per-instance install paths, per-game last-active profile references,
         # and the currently active game are additional Vortex-managed markers.
@@ -5093,8 +5126,8 @@ def _send_to_recycle_bin(
                 "Cleanup recycle queue skipped: all %d planned paths were already missing before Shell invocation.",
                 len(missing_before),
             )
-            return CleanupRecycleResult([], missing_before)
-        return CleanupRecycleResult()
+            return CleanupRecycleOutcome([], missing_before)
+        return CleanupRecycleOutcome()
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -5148,7 +5181,7 @@ def _send_to_recycle_bin(
                     "Windows Shell reported an abort after all %d selected items had successful PostDeleteItem results and verified missing source paths; treating the cleanup payload phase as complete.",
                     len(unique),
                 )
-            return CleanupRecycleResult(succeeded, missing_before)
+            return CleanupRecycleOutcome(succeeded, missing_before)
 
         failure_details = _windows_cleanup_item_failure_details(failed, callback_results)
         unknown_details = [Path(value).name or "<unnamed item>" for value in unknown[:12]]
@@ -5202,7 +5235,7 @@ def _send_to_recycle_bin(
                 already_missing_paths=missing_before,
                 shell_aborted=False,
             ) from exc
-    return CleanupRecycleResult(moved, missing_before)
+    return CleanupRecycleOutcome(moved, missing_before)
 
 
 
@@ -5683,7 +5716,7 @@ def _purge_vortex_deployment_links_from_manifest(
             )
         try:
             # unlink() on a file symlink removes the link, never its target.
-            deployed.unlink()
+            _remove_even_if_read_only(deployed, Path.unlink)
         except OSError as exc:
             raise OSError(f"Could not remove Vortex deployment link {deployed}: {exc}") from exc
         if os.path.lexists(deployed):
@@ -5738,6 +5771,22 @@ def _remove_vortex_deployment_manifest_after_category_delete(plan: dict[str, Any
     if os.path.lexists(manifest_path):
         raise RuntimeError(f"Vortex deployment manifest still exists after removal: {manifest_path}")
     return True
+
+def _remove_even_if_read_only(path: Path, remove: Callable[[Path], None]) -> None:
+    """Run ``remove``; on Windows clear a read-only flag once if it was refused.
+
+    Hard links share this flag, so a second link to the same file loses it too.
+    Its contents stay untouched.
+    """
+    try:
+        remove(path)
+    except PermissionError:
+        mode = path.lstat().st_mode
+        if mode & stat.S_IWRITE:
+            raise
+        os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE)
+        remove(path)
+
 
 def _permanently_delete_vortex_category_paths(
     paths: list[str], payload_inventory: dict[str, dict[str, Any]],
@@ -5816,7 +5865,7 @@ def _permanently_delete_vortex_category_paths(
                             stack.append((child, False))
                 else:
                     try:
-                        current.rmdir()
+                        _remove_even_if_read_only(current, Path.rmdir)
                     except OSError as exc:
                         raise OSError(f"Could not remove {manager_name} category directory: {current}: {exc}") from exc
                     directories_removed += 1
@@ -5824,7 +5873,7 @@ def _permanently_delete_vortex_category_paths(
                     emit()
             else:
                 try:
-                    current.unlink()
+                    _remove_even_if_read_only(current, Path.unlink)
                 except OSError as exc:
                     raise OSError(f"Could not remove {manager_name} category file: {current}: {exc}") from exc
                 files_removed += 1
@@ -6053,9 +6102,10 @@ def _apply_cleanup_metadata(
             last_active_after = profile_settings_after.get("lastActiveProfile", {}) if isinstance(profile_settings_after.get("lastActiveProfile"), dict) else {}
             if any(str(key).casefold() == game_id.casefold() for key in last_active_after):
                 raise RuntimeError("Vortex full-game cleanup could not be verified; lastActiveProfile still references the selected game.")
-            active_after = str(profile_settings_after.get("activeProfileId") or "").casefold()
-            if active_after and active_after in set(plan.get("vortex_full_reset_profile_ids", [])):
-                raise RuntimeError("Vortex full-game cleanup could not be verified; activeProfileId still references a deleted profile.")
+            for current_key in ("activeProfileId", "nextProfileId"):
+                current_after = str(profile_settings_after.get(current_key) or "").casefold()
+                if current_after and current_after in set(plan.get("vortex_full_reset_profile_ids", [])):
+                    raise RuntimeError(f"Vortex full-game cleanup could not be verified; {current_key} still references a deleted profile.")
             profile_entries_removed = len(plan.get("profiles", []))
             deployment_after = load_vortex_leveldb_prefix(
                 root, "persistent###deployment###", logger, db_factory=db_factory,
@@ -6151,13 +6201,14 @@ def _apply_cleanup_metadata(
             removed_profile_ids = {
                 str(value).casefold() for value in plan.get("vortex_forget_game_profile_ids", []) if value
             }
-            active_profile_after = str(
-                profiles_settings_after.get("activeProfileId") or ""
-            ).casefold() if isinstance(profiles_settings_after, dict) else ""
-            if active_profile_after and active_profile_after in removed_profile_ids:
-                raise RuntimeError(
-                    "Vortex stop-managing verification failed: settings.profiles.activeProfileId still points to a removed profile."
-                )
+            for current_key in ("activeProfileId", "nextProfileId"):
+                current_after = str(
+                    profiles_settings_after.get(current_key) or ""
+                ).casefold() if isinstance(profiles_settings_after, dict) else ""
+                if current_after and current_after in removed_profile_ids:
+                    raise RuntimeError(
+                        f"Vortex stop-managing verification failed: settings.profiles.{current_key} still points to a removed profile."
+                    )
             # persistent.downloads is intentionally not read-modified or verified here.
             # Its records, game associations and archive paths must remain intact.
             deployment_state = load_vortex_leveldb_prefix(root, "persistent###deployment###", logger, db_factory=db_factory)
@@ -6405,7 +6456,6 @@ def execute_cleanup_plan(
     plan: dict[str, Any],
     *,
     logger: logging.Logger | None = None,
-    runner: Callable[..., Any] = subprocess.run,
     platform_name: str | None = None,
     db_factory: Callable[..., Any] | None = None,
     shell_owner_hwnd: int | None = None,
@@ -6420,7 +6470,7 @@ def execute_cleanup_plan(
     manager_close_started = time.perf_counter()
     if manager_key != "gamefolder":
         from .vortex_direct import ensure_mod_managers_closed
-        ensure_mod_managers_closed(runner, platform_name=platform_name, manager_names=(manager,))
+        ensure_mod_managers_closed(platform_name=platform_name, manager_names=(manager,))
     manager_close_seconds = time.perf_counter() - manager_close_started
     # Rebuild from the exact selected options so the approved preview cannot
     # silently drift while the user is reviewing it.
@@ -6428,6 +6478,11 @@ def execute_cleanup_plan(
     root = str(plan.get("root") or "")
     game_id = str(plan.get("game_id") or "")
     gamefolder = plan.get("gamefolder") if isinstance(plan.get("gamefolder"), dict) else None
+    # Written first, so that a stopped run also shows which instance it changed.
+    log.info(
+        "Cleanup started: manager=%s instance=%s game=%s mode=%s",
+        manager, root or (gamefolder or {}).get("root"), game_id, mode or "gamefolder",
+    )
     revalidation_started = time.perf_counter()
     if manager_key == "gamefolder":
         if not gamefolder:
@@ -6613,6 +6668,7 @@ def execute_cleanup_plan(
     deployment_manifest_removed = False
     is_vortex_game_category = manager_key == "vortex" and bool(plan.get("vortex_game_category"))
     is_mo2_game_category = manager_key == "mo2" and bool(plan.get("mo2_game_category"))
+    mo2_prepared = False
     recycle_started = time.perf_counter()
     if is_mo2_game_category:
         initially_present = [str(path) for path in paths if os.path.lexists(path)]
@@ -6645,6 +6701,7 @@ def execute_cleanup_plan(
                 "Some files may already have been deleted; inspect the listed directories and create a fresh preview. "
                 f"Remaining paths: {', '.join(remaining[:8]) or 'none'}; error: {exc}"
             ) from exc
+        mo2_prepared = _prepare_empty_mo2_instance(plan, log)
         trashed = []
         newly_recycled_paths = []
         recycle_seconds = time.perf_counter() - recycle_started
@@ -6705,10 +6762,10 @@ def execute_cleanup_plan(
             if progress_callback is not None:
                 recycle_kwargs["progress_callback"] = progress_callback
             recycle_result = _send_to_recycle_bin(paths, **recycle_kwargs)
-            trashed = list(recycle_result)
-            newly_recycled_paths = list(getattr(recycle_result, "recycled_paths", trashed))
+            trashed = [*recycle_result.recycled_paths, *recycle_result.already_missing_paths]
+            newly_recycled_paths = list(recycle_result.recycled_paths)
             already_missing_paths = list(already_missing_before_execution)
-            already_missing_paths.extend(getattr(recycle_result, "already_missing_paths", []))
+            already_missing_paths.extend(recycle_result.already_missing_paths)
         except CleanupOperationAborted as exc:
             trashed = list(exc.succeeded_paths)
             already_missing_paths = list(already_missing_before_execution)
@@ -6817,12 +6874,13 @@ def execute_cleanup_plan(
         "vortex_deployed_game_files_external_preserved": int(deployment_purge_stats.get("external_preserved", 0)),
         "vortex_deployment_manifest_removed": bool(deployment_manifest_removed),
         "mo2_game_category_removed": bool(is_mo2_game_category),
+        "mo2_default_profile_prepared": mo2_prepared,
         "mo2_mod_folders_removed": int(plan.get("mo2_game_category_mod_count", 0)) if is_mo2_game_category else 0,
         "mo2_profiles_removed": int(plan.get("mo2_game_category_profile_count", 0)) if is_mo2_game_category else 0,
         "verified": True,
     }
-    log.info("Cleanup finished: manager=%s game=%s mode=%s mod_records=%d archives_removed=%d paths_recycled=%d paths_permanently_deleted=%d files_permanently_deleted=%d paths_already_missing=%d profile_entries_removed=%d vortex_rows_deleted=%d vortex_markers_seen=%d empty_directories_seen=%d opaque_directory_trees_recycled=%d",
-             manager, game_id, mode or "gamefolder", result["mod_records"], result["archives_removed"],
+    log.info("Cleanup finished: manager=%s instance=%s game=%s mode=%s mod_records=%d archives_removed=%d paths_recycled=%d paths_permanently_deleted=%d files_permanently_deleted=%d paths_already_missing=%d profile_entries_removed=%d vortex_rows_deleted=%d vortex_markers_seen=%d empty_directories_seen=%d opaque_directory_trees_recycled=%d",
+             manager, root, game_id, mode or "gamefolder", result["mod_records"], result["archives_removed"],
              len(newly_recycled_paths), len(permanently_deleted_paths), result["permanently_deleted_files"], len(already_missing_paths),
              profile_entries_removed, db_rows_deleted, marker_count, empty_directory_count, opaque_directory_count)
     log.info(

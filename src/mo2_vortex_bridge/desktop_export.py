@@ -16,9 +16,10 @@ from .bundle import create_bundle, inspect_bundle
 from .companion import vortex_export_to_manifest
 from .selection import apply_export_selection
 from .vortex_files import VortexStateFile, vortex_state_to_export
-from .profile_data import (capture_vortex_profile_payload, detect_loot_userlist,
-                            validate_profile_payload_members, vortex_userlist_path,
-                            vortex_profile_userlist_path)
+from .profile_data import (
+    capture_vortex_profile_payload,
+    validate_profile_payload_members,
+)
 
 
 def export_vortex_profile(
@@ -27,7 +28,6 @@ def export_vortex_profile(
     game_id: str,
     profile_id: str,
     output: Path,
-    loot_userlist: Path | None,
     selection: dict[str, bool],
     logger: logging.Logger,
     readable_json: bool = True,
@@ -35,25 +35,36 @@ def export_vortex_profile(
     archive_paths_out: dict[str, Path] | None = None,
     archive_path_conflicts_out: set[str] | None = None,
     vortex_cli_active: bool = False,
-    include_nexus_mod_page_requirements: bool | None = None,
+    include_nexus_mod_page_requirements: bool = False,
     preserve_matching_identity: bool = False,
+    fomod_enrichment_callback: Any | None = None,
 ) -> dict[str, Any]:
     """Export one selected Vortex game/profile and only the requested data fields."""
     logger.info("Selected game=%s profile=%s", game_id, profile_id)
     include_fomod = bool(selection.get("fomod", True))
     verify_fomod_archive = include_fomod and bool(selection.get("fomod_archive_check", False))
+    reconstruct_incomplete_fomod = include_fomod and bool(selection.get("reconstruct_fomod", True))
+    convert_vortex_fomod_to_mo2_plus = (
+        include_fomod and bool(selection.get("vortex_fomod_to_mo2_plus", True))
+    )
     state_export_started = time.perf_counter()
     export_data = vortex_state_to_export(
         state, logger, game_id, profile_id, snapshot,
         include_fomod=include_fomod,
         include_dependencies=bool(selection.get("dependencies", True)),
         include_mod_rules=bool(selection.get("mod_rules", True)),
+        include_deactivated_mods=bool(selection.get("transfer_deactivated_mods", False)),
+        calculate_archive_file_hash=bool(selection.get("archive", True) and selection.get("calculate_archive_file_hash", False)),
+        calculate_archive_file_size=bool(selection.get("archive", True) and selection.get("calculate_archive_file_size", True)),
         verify_fomod_archive=verify_fomod_archive,
+        reconstruct_incomplete_fomod=reconstruct_incomplete_fomod,
+        convert_vortex_fomod_to_mo2_plus=convert_vortex_fomod_to_mo2_plus,
         progress_callback=progress_callback,
         archive_paths_out=archive_paths_out,
         archive_path_conflicts_out=archive_path_conflicts_out,
         vortex_cli_active=vortex_cli_active,
         include_nexus_mod_page_requirements=include_nexus_mod_page_requirements,
+        fomod_enrichment_callback=fomod_enrichment_callback,
     )
     logger.info(
         "Vortex source-state export completed: mods=%d elapsed=%.3fs",
@@ -65,41 +76,7 @@ def export_vortex_profile(
         preserve_matching_identity=preserve_matching_identity,
     )
 
-    include_loot = bool(selection.get("loot_userlist", True))
-    effective_loot = loot_userlist if include_loot else None
-    profile_features = export_data.get("profile", {}).get("features", {}) if isinstance(export_data.get("profile"), dict) else {}
-    source_has_local_loot = bool(profile_features.get("local_loot_rules")) if isinstance(profile_features, dict) else False
-    loot_source_scope = "profile" if source_has_local_loot else "game"
-    if include_loot and effective_loot is None:
-        if source_has_local_loot:
-            local_userlist = vortex_profile_userlist_path(snapshot.root, game_id, profile_id)
-            if local_userlist.is_file() and not local_userlist.is_symlink():
-                effective_loot = local_userlist
-                logger.info("Auto-detected selected Vortex profile's local LOOT rules/groups: %s", effective_loot)
-            else:
-                logger.warning(
-                    "Selected Vortex profile advertises local_loot_rules=true, but its profile-local userlist.yaml "
-                    "was not found: %s. The game-wide file will not be substituted for profile-local rules.",
-                    local_userlist,
-                )
-        else:
-            vortex_userlist = vortex_userlist_path(snapshot.root, game_id)
-            if vortex_userlist.is_file() and not vortex_userlist.is_symlink():
-                effective_loot = vortex_userlist
-                logger.info("Auto-detected Vortex game-wide LOOT user rules/groups: %s", effective_loot)
-            else:
-                effective_loot = detect_loot_userlist(game_id, export_data.get("game", {}).get("name"))
-                if effective_loot:
-                    logger.info("Auto-detected standalone LOOT user rules/groups: %s", effective_loot)
-                else:
-                    logger.warning(
-                        "LOOT rules are selected, but no selected-profile or game-wide Vortex/standalone LOOT userlist.yaml was detected."
-                    )
-
-    manifest, extra_files = vortex_export_to_manifest(export_data, effective_loot, logger)
-    loot_extension = manifest.get("extensions", {}).get("loot") if isinstance(manifest.get("extensions"), dict) else None
-    if isinstance(loot_extension, dict):
-        loot_extension["sourceScope"] = loot_source_scope
+    manifest, extra_files = vortex_export_to_manifest(export_data, logger)
     source_profile = export_data.get("profile") if isinstance(export_data.get("profile"), dict) else {}
     features = source_profile.get("features") if isinstance(source_profile.get("features"), dict) else {}
     profile_meta, profile_files = capture_vortex_profile_payload(
@@ -124,11 +101,21 @@ def export_vortex_profile(
     membership_stats = export_data.get("profileMembershipStats") if isinstance(export_data.get("profileMembershipStats"), dict) else {}
     manifest["extensions"]["desktopGui"] = {
         "application": "Mod Manager Toolkit",
-        "activeOnly": True,
+        "activeOnly": bool(export_data.get("activeOnly", True)),
         "profileMembershipOnly": False,
         "activeOnlyStats": active_stats,
         "profileMembershipStats": membership_stats,
         "selection": dict(selection),
+        "fomodPlusConversion": {
+            "requested": bool(convert_vortex_fomod_to_mo2_plus),
+            "convertedModCount": int((export_data.get("fomodArchiveCheckSummary") or {}).get("mo2FomodPlusConversionCount", 0))
+                if isinstance(export_data.get("fomodArchiveCheckSummary"), dict) else 0,
+        },
+        "fomodReconstruction": {
+            "requested": bool(reconstruct_incomplete_fomod),
+            "reconstructedModCount": int((export_data.get("fomodArchiveCheckSummary") or {}).get("reconstructedCount", 0))
+                if isinstance(export_data.get("fomodArchiveCheckSummary"), dict) else 0,
+        },
         "fomodSelections": {
             "requested": bool(selection.get("fomod", True)),
             "knownModCount": fomod_known if selection.get("fomod", True) else 0,

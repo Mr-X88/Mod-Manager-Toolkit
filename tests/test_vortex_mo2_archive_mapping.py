@@ -6,6 +6,7 @@ import hashlib
 import logging
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from mo2_vortex_bridge import vortex_direct
@@ -125,6 +126,33 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
             source_archives_omitted_from_package=source_archives_omitted_from_package,
         )
 
+    def test_fomod_matching_uses_explicit_target_user_data_root_not_undefined_local(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary))
+            fixture["manifest"]["mods"][0]["fomod"] = {
+                "selectionState": "known",
+                "selections": [{"stepName": "Main", "groupName": "Body", "selectedPlugins": ["Curvy"]}],
+            }
+            target_roots = []
+
+            def capture_target_root(state, target_user_data_root, game_id, mod_id, mod_record, downloads, logger, **kwargs):
+                target_roots.append(Path(target_user_data_root))
+                return {"selectionState": "known", "selections": []}
+
+            with mock.patch.object(
+                vortex_direct, "_vortex_target_fomod_for_matching", side_effect=capture_target_root,
+            ), mock.patch.object(
+                vortex_direct, "compare_fomod_selections", return_value=vortex_direct.FOMOD_MATCH,
+            ):
+                patch_data, report, temporary_folders, new_mods = self._prepare(fixture)
+
+            self.assertEqual(target_roots, [fixture["vortex_user_data"]])
+            self.assertEqual(report["modsReused"], 1)
+            self.assertEqual(report["modsCreated"], 0)
+            self.assertEqual(temporary_folders, [])
+            self.assertIn("existing-vortex-key", new_mods)
+            self.assertIn("persistent", patch_data)
+
     def test_download_only_catalog_is_opt_in_and_requires_archive_filename_row(self):
         rows = {
             "download-a": {
@@ -149,7 +177,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
 
         context.add_vortex_targets({}, rows, include_unlinked_downloads=True)
         self.assertEqual(context.target_count, 1)
-        matches = context.find_candidates_across_rows(source, allow_automatic_identity=False)
+        matches = context.find_candidates_across_rows(source)
         self.assertEqual([key for key, _record in matches], ["mvtb-download:download-a"])
         candidate = matches[0][1]
         self.assertEqual(candidate["archiveId"], "download-a")
@@ -160,7 +188,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
         # download-only record cannot match a row that omits Archive Filename.
         name_context = ModMatchingContext([["name", "version"]], LOGGER, game_id="skyrimse")
         name_context.add_vortex_targets({}, rows, include_unlinked_downloads=True)
-        self.assertEqual(name_context.find_candidates_across_rows(source, allow_automatic_identity=False), [])
+        self.assertEqual(name_context.find_candidates_across_rows(source), [])
         self.assertEqual(name_context.last_row_diagnostics[0]["downloadOnlyExcludedCandidateCount"], 1)
 
         all_fields_context = ModMatchingContext(
@@ -168,7 +196,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
         )
         all_fields_context.add_vortex_targets({}, rows, include_unlinked_downloads=True)
         all_field_matches = all_fields_context.find_candidates_across_rows(
-            source, allow_automatic_identity=False,
+            source,
         )
         self.assertEqual([key for key, _record in all_field_matches], ["mvtb-download:download-a"])
         self.assertEqual(all_fields_context.last_match_filters, ["name", "version", "archive_filename"])
@@ -179,7 +207,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
         mismatched_source["version"] = "1.0"
         self.assertEqual(
             all_fields_context.find_candidates_across_rows(
-                mismatched_source, allow_automatic_identity=False,
+                mismatched_source,
             ),
             [],
         )
@@ -235,7 +263,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
             include_unlinked_downloads=True,
         )
 
-        matches = context.find_candidates_across_rows(source, allow_automatic_identity=False)
+        matches = context.find_candidates_across_rows(source)
 
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0][0], "Open Animations 3P Plus-116829-1-12-1-Nex-1734273549.1")
@@ -293,7 +321,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
             include_unlinked_downloads=True,
         )
 
-        self.assertEqual(context.find_candidates_across_rows(source, allow_automatic_identity=False), [])
+        self.assertEqual(context.find_candidates_across_rows(source), [])
         self.assertTrue(context.last_ambiguous)
         self.assertEqual(context.last_outcome, "ambiguous_matching_result_across_configured_rows")
 
@@ -553,7 +581,7 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
             target_key = mapping["target"]["storageKey"]
             self.assertEqual(new_mods[target_key]["archiveId"], "filename-match-only")
 
-    def test_unlinked_download_is_not_adopted_when_archive_filename_is_not_configured(self):
+    def test_unlinked_download_selects_no_mod_but_its_row_is_shared_by_the_same_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self._fixture(Path(temporary))
             fixture["target_state"]["persistent"]["mods"]["skyrimse"] = {}
@@ -577,15 +605,14 @@ class VortexMo2ArchiveMappingTests(unittest.TestCase):
             self.assertFalse(mapping["matching"]["matchedArchiveFilename"])
             self.assertIsNone(mapping["matching"]["matchedDownloadArchiveId"])
             self.assertEqual(mapping["matching"]["outcome"], "no_configured_matching_row")
-            self.assertNotEqual(mapping["archiveMapping"].get("targetArchiveId"), "not-selected-by-current-row")
-            # The historical row remains untouched: it cannot match Name or
-            # Version because a download-only candidate exposes only the
-            # Archive Filename field to ModMatchingContext.
+            # The row cannot match Name or Version because a download-only candidate
+            # exposes only the Archive Filename field to ModMatchingContext. The
+            # new mod still uses it, because it describes the same verified file.
+            self.assertEqual(mapping["archiveMapping"].get("targetArchiveId"), "not-selected-by-current-row")
             self.assertIn("not-selected-by-current-row", fixture["target_state"]["persistent"]["downloads"]["files"])
             self.assertIsNone(fixture["target_state"]["persistent"]["downloads"]["files"]["not-selected-by-current-row"].get("installed"))
             rows = patch["persistent"]["downloads"]["files"]
-            self.assertEqual(len(rows), 1)
-            self.assertNotIn("not-selected-by-current-row", rows)
+            self.assertEqual(set(rows), {"not-selected-by-current-row"})
 
     def test_duplicate_unlinked_download_names_are_reported_ambiguous_by_mod_matching(self):
         with tempfile.TemporaryDirectory() as temporary:

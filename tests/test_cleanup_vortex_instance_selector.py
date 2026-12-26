@@ -39,16 +39,16 @@ class CleanupVortexInstanceSelectorTests(unittest.TestCase):
                 self.assertEqual(selected, (container / f"Instance{number}").resolve())
                 self.assertFalse(selected.exists(), "Selecting an instance must not create it")
 
-    def test_legacy_profile2_anchor_remains_the_instance2_cleanup_root(self):
+    def test_instance2_anchor_resolves_only_canonical_instance_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
-            legacy = Path(temporary) / "Vortex Data" / "profile2"
+            instance = Path(temporary) / "Vortex Data" / "Instance2"
             self.assertEqual(
-                cleanup_vortex_instance_user_data_path(2, anchor_paths=[legacy]),
-                legacy.resolve(),
+                cleanup_vortex_instance_user_data_path(2, anchor_paths=[instance]),
+                instance.resolve(),
             )
             self.assertEqual(
-                cleanup_vortex_instance_user_data_path(3, anchor_paths=[legacy]),
-                (legacy.parent / "Instance3").resolve(),
+                cleanup_vortex_instance_user_data_path(3, anchor_paths=[instance]),
+                (instance.parent / "Instance3").resolve(),
             )
 
     def test_instance_selection_uses_selected_vortex_executable_location(self):

@@ -75,9 +75,9 @@ class Mo2CategoryStore:
         categories_file = data_dir / "categories.dat"
         nexus_file = data_dir / "nexuscatmap.dat"
         categories: dict[int, Mo2Category] = {0: Mo2Category(0, "None", 0, [])}
-        # Nexus mappings are globally keyed by Nexus category ID. Start with
-        # legacy four-column categories.dat entries, then let the dedicated
-        # nexuscatmap.dat records override their placeholder names.
+        # Current MO2 writes Nexus mappings to nexuscatmap.dat, while existing
+        # installations may still contain Nexus IDs embedded in four-column rows.
+        # Load both; explicit nexuscatmap.dat rows override embedded placeholders.
         nexus_mapping_by_id: dict[int, tuple[int, str, int]] = {}
         categories_exists = categories_file.is_file()
         nexus_exists = nexus_file.is_file()
@@ -88,12 +88,11 @@ class Mo2CategoryStore:
                 if not line:
                     continue
                 cells = line.split("|")
+                nexus_ids: list[int] = []
                 if len(cells) == 3:
                     id_text, name, parent_text = cells
-                    nexus_ids: list[int] = []
                 elif len(cells) == 4:
                     id_text, name, nexus_text, parent_text = cells
-                    nexus_ids = []
                     for item in nexus_text.split(","):
                         try:
                             if item.strip():

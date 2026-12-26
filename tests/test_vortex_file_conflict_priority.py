@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
+import io
+import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mo2_vortex_bridge.mod_order import vortex_rules_to_mo2_order
 from mo2_vortex_bridge.companion import EXPORT_FORMAT, vortex_export_to_manifest
 from mo2_vortex_bridge.vortex_files import (
     VortexStateFile, discover_vortex_state_file, vortex_state_to_export,
+    _build_vortex_file_conflict_analysis,
 )
 from mo2_vortex_bridge.vortex_direct import (
     _vortex_source_file_conflict_pairs, _vortex_order_rule_edge_verification,
@@ -54,6 +58,41 @@ def _pair(left="vortex-a", right="vortex-b", **overrides):
 
 
 class VortexFileConflictPriorityTests(unittest.TestCase):
+    def test_file_inventory_logs_exact_shared_paths_only_at_debug(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            left = root / "left"
+            right = root / "right"
+            (left / "meshes").mkdir(parents=True)
+            (right / "meshes").mkdir(parents=True)
+            (left / "meshes" / "shared.nif").write_bytes(b"left")
+            (right / "meshes" / "shared.nif").write_bytes(b"right")
+            info_stream = io.StringIO()
+            debug_stream = io.StringIO()
+            logger = logging.Logger("test.vortex-file-inventory-logging", level=logging.DEBUG)
+            info_handler = logging.StreamHandler(info_stream)
+            info_handler.setLevel(logging.INFO)
+            debug_handler = logging.StreamHandler(debug_stream)
+            debug_handler.setLevel(logging.DEBUG)
+            logger.addHandler(info_handler)
+            logger.addHandler(debug_handler)
+            try:
+                result = _build_vortex_file_conflict_analysis({
+                    "left": {"folder": left, "name": "Left Mod", "modTypeId": "game",
+                             "fileOverrides": ["meshes/shared.nif"]},
+                    "right": {"folder": right, "name": "Right Mod", "modTypeId": "game",
+                              "fileOverrides": []},
+                }, logger)
+            finally:
+                logger.removeHandler(info_handler)
+                logger.removeHandler(debug_handler)
+                info_handler.close()
+                debug_handler.close()
+            self.assertEqual(result["pairs"][0]["sharedFileCount"], 1)
+            self.assertNotIn("meshes/shared.nif", info_stream.getvalue())
+            self.assertIn("meshes/shared.nif", debug_stream.getvalue())
+            self.assertNotIn("_sharedPaths", result["pairs"][0])
+
     def _source_record(self, source_ref, vortex_key):
         return {
             "id": source_ref,
@@ -94,6 +133,24 @@ class VortexFileConflictPriorityTests(unittest.TestCase):
         self.assertEqual(self._source_pairs(pair), set())
         pair = _pair(leftWinsCount=1, unresolvedCount=1)
         self.assertEqual(self._source_pairs(pair), set())
+
+    def test_vortex_source_uses_shared_classifier_for_overrides_when_manifest_has_no_pair_owners(self):
+        analysis = {
+            "status": "complete", "deploymentEvidenceAvailable": True,
+            "pairs": [_pair(
+                leftDeploymentWinsCount=0, rightDeploymentWinsCount=0,
+                deploymentUnresolvedCount=0,
+            )],
+        }
+        records = {
+            "left-ref": self._source_record("left-ref", "vortex-a"),
+            "right-ref": self._source_record("right-ref", "vortex-b"),
+        }
+        pairs = _vortex_source_file_conflict_pairs(
+            analysis, records, {"left-ref", "right-ref"},
+            {"left-ref": "target-left", "right-ref": "target-right"}, LOGGER,
+        )
+        self.assertEqual(pairs, {("left-ref", "right-ref")})
 
     def test_vortex_source_incomplete_inventory_is_not_used_for_global_edge(self):
         self.assertEqual(self._source_pairs(_pair(inventoryComplete=False)), set())
@@ -535,6 +592,148 @@ class VortexFileConflictPriorityTests(unittest.TestCase):
                 "A stale/non-active deployment must not decide global order",
             )
 
+    def _export_conflicts(self, root, mods, *, files=None, deployment=None, include_deactivated=False):
+        """Export a Vortex profile; ``mods`` maps key -> (type, enabled, overrides)."""
+        user_data, staging, game_root = root / "userdata", root / "staging", root / "game"
+        user_data.mkdir()
+        (game_root / "Data").mkdir(parents=True)
+        for key in mods:
+            for relative in (files or {}).get(key, ["meshes/shared.nif"]):
+                target = staging / key / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(key.encode())
+        if deployment is not None:
+            (game_root / "Data" / "vortex.deployment.json").write_text(json.dumps({"files": [
+                {"relPath": relative, "source": source} for relative, source in deployment.items()
+            ]}), encoding="utf-8")
+        records = {}
+        for key, (mod_type, _enabled, overrides) in mods.items():
+            records[key] = {"id": key, "installationPath": key, "state": "installed",
+                            "fileOverrides": overrides, "attributes": {"customFileName": key}}
+            if mod_type is not None:
+                records[key]["type"] = mod_type
+        state = {
+            "persistent": {
+                "mods": {"skyrimse": records},
+                "profiles": {"profile-id": {"name": "Active", "gameId": "skyrimse", "modState": {
+                    key: {"enabled": enabled} for key, (_type, enabled, _overrides) in mods.items()
+                }}},
+            },
+            "settings": {
+                "gameMode": {"current": "skyrimse", "discovered": {"skyrimse": {"path": str(game_root)}}},
+                "profiles": {"activeProfileId": "profile-id"},
+                "mods": {"installPath": {"skyrimse": str(staging)}},
+            },
+        }
+        snapshot = VortexStateFile(
+            path=user_data / "snapshot.json", root=user_data, kind="test",
+            modified_at=datetime.now(timezone.utc), age_seconds=0,
+        )
+        return vortex_state_to_export(
+            state, LOGGER, "skyrimse", "profile-id", snapshot, include_fomod=False,
+            include_dependencies=False, include_mod_rules=True,
+            include_deactivated_mods=include_deactivated,
+        )["fileConflictAnalysis"]
+
+    def _mo2_order(self, analysis, *keys):
+        """Return the resulting MO2 order; the last mod wins file conflicts."""
+        records = {f"{key}-ref": _mod(key, key) for key in keys}
+        ordered, stats = vortex_rules_to_mo2_order(
+            [{"modRef": f"{key}-ref", "targetName": key, "priority": index, "enabled": True}
+             for index, key in enumerate(keys)],
+            records, LOGGER, matching_rows=MATCHING_ROWS, active_profile_refs=set(records),
+            source_to_target={f"{key}-ref": key for key in keys},
+            file_conflict_analysis=analysis,
+        )
+        return [item["targetName"] for item in ordered], stats
+
+    def test_mods_of_the_default_type_are_compared_and_ordered(self):
+        # Vortex stores "" for every ordinary mod; that used to skip the check.
+        for mod_type in ("", None):
+            for winner in ("a", "b"):
+                with self.subTest(mod_type=mod_type, winner=winner), tempfile.TemporaryDirectory() as temp:
+                    analysis = self._export_conflicts(Path(temp), {
+                        key: (mod_type, True, ["meshes/shared.nif"] if key == winner else [])
+                        for key in ("a", "b")
+                    })
+                    self.assertEqual(analysis["status"], "complete")
+                    self.assertEqual(len(analysis["pairs"]), 1)
+                    order, stats = self._mo2_order(analysis, "a", "b")
+                    self.assertEqual(order[-1], winner)
+                    self.assertEqual(stats["fileConflictPairsApplied"], 1)
+
+    def test_deployed_winner_decides_the_mo2_order(self):
+        for winner in ("a", "b"):
+            with self.subTest(winner=winner), tempfile.TemporaryDirectory() as temp:
+                analysis = self._export_conflicts(
+                    Path(temp), {"a": ("", True, []), "b": ("", True, [])},
+                    deployment={"meshes/shared.nif": winner},
+                )
+                self.assertTrue(analysis["deploymentEvidenceAvailable"])
+                order, stats = self._mo2_order(analysis, "a", "b")
+                self.assertEqual(order[-1], winner)
+                self.assertEqual(stats["fileConflictPairsAppliedFromDeployment"], 1)
+
+    def test_contradictory_deployed_winners_never_become_a_global_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            shared = ["meshes/one.nif", "meshes/two.nif"]
+            analysis = self._export_conflicts(
+                Path(temp), {"a": ("", True, shared), "b": ("", True, [])},
+                files={"a": shared, "b": shared},
+                deployment={"meshes/one.nif": "a", "meshes/two.nif": "b"},
+            )
+        order, stats = self._mo2_order(analysis, "a", "b")
+        self.assertEqual(order, ["a", "b"])
+        self.assertEqual(stats["fileConflictPairsMixedWinners"], 1)
+        self.assertEqual(stats["fileConflictPairsApplied"], 0)
+
+    def test_one_special_mod_type_does_not_hide_default_type_conflicts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            analysis = self._export_conflicts(
+                Path(temp), {
+                    "a": ("", True, []), "b": ("", True, []),
+                    "x": ("dinput", True, []), "y": ("dinput", True, ["meshes/shared.nif"]),
+                },
+                deployment={"meshes/shared.nif": "a"},
+            )
+        # Different types go to different folders and are never compared.
+        self.assertEqual({(pair["leftVortexModId"], pair["rightVortexModId"]) for pair in analysis["pairs"]},
+                         {("a", "b"), ("x", "y")})
+        self.assertEqual(analysis["deployment"]["status"], "valid")
+        order, stats = self._mo2_order(analysis, "a", "b", "y", "x")
+        self.assertGreater(order.index("a"), order.index("b"))
+        # The default manifest says nothing about "dinput"; its override decides.
+        self.assertGreater(order.index("y"), order.index("x"))
+        self.assertEqual(stats["fileConflictPairsApplied"], 2)
+        self.assertEqual(stats["fileConflictPairsAppliedFromDeployment"], 1)
+
+    def test_disabled_mods_are_not_part_of_the_conflict_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            analysis = self._export_conflicts(
+                Path(temp), {"a": ("", True, []), "b": ("", False, [])}, include_deactivated=True,
+            )
+        self.assertEqual(analysis["scannedMods"], 1)
+        self.assertEqual(analysis["pairs"], [])
+
+    def test_profile_without_enabled_mods_reports_no_comparison(self):
+        with tempfile.TemporaryDirectory() as temp:
+            analysis = self._export_conflicts(Path(temp), {"a": ("", False, [])})
+        self.assertEqual(analysis["status"], "not_comparable_no_active_mods")
+
+    def test_common_files_do_not_use_up_the_pair_limit(self):
+        keys = [f"m{index}" for index in range(6)]
+        files = {key: ["fomod/info.xml"] for key in keys}
+        files["m4"] = files["m5"] = ["fomod/info.xml", "meshes/shared.nif"]
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("mo2_vortex_bridge.vortex_files._MAX_VORTEX_FILE_CONFLICT_PAIRS", 3):
+            analysis = self._export_conflicts(
+                Path(temp), {key: ("", True, []) for key in keys}, files=files,
+            )
+        self.assertTrue(analysis["pairLimitReached"])
+        self.assertIn(("m4", "m5"), {
+            (pair["leftVortexModId"], pair["rightVortexModId"]) for pair in analysis["pairs"]
+        })
+
     def test_file_conflict_analysis_survives_vortex_companion_conversion(self):
         analysis = {"status": "complete", "scannedMods": 2, "fileEntries": 3,
                     "pairs": [_pair()]}
@@ -543,12 +742,35 @@ class VortexFileConflictPriorityTests(unittest.TestCase):
             "game": {"id": "skyrimse", "name": "Skyrim Special Edition"},
             "profile": {"id": "profile", "name": "Active"},
             "activeOnly": True,
-            "mods": [{"id": "vortex-a", "name": "Mod A", "enabled": True,
-                      "archiveName": "Mod A.zip", "version": "1.0", "modTypeId": "unmanaged"}],
+            "mods": [{"id": key, "name": name, "enabled": True, "archiveName": f"{name}.zip",
+                      "version": "1.0", "modTypeId": ""}
+                     for key, name in (("vortex-a", "Mod A"), ("vortex-b", "Mod B"))],
             "fileConflictAnalysis": analysis,
-        }, None, LOGGER)
+        }, LOGGER)
+        converted = manifest["extensions"]["vortexExport"]["fileConflictAnalysis"]
+        records = {record["id"]: record for record in manifest["mods"]}
+        ref_a, ref_b = records
+        # Local Vortex keys never enter the package; the pair names package refs.
+        expected_pair = {**_pair(), "leftModRef": ref_a, "rightModRef": ref_b}
+        del expected_pair["leftVortexModId"], expected_pair["rightVortexModId"]
+        self.assertEqual(converted, {**analysis, "pairs": [expected_pair]})
+        self.assertNotIn("vortex-a", json.dumps(manifest))
+
+        # Both destinations must still find the two mods of the pair.
+        _ordered, stats = vortex_rules_to_mo2_order(
+            [{"modRef": ref, "targetName": record["name"], "priority": index, "enabled": True}
+             for index, (ref, record) in enumerate(records.items())],
+            records, LOGGER, matching_rows=MATCHING_ROWS, active_profile_refs=set(records),
+            source_to_target={ref: record["name"] for ref, record in records.items()},
+            file_conflict_analysis=converted,
+        )
+        self.assertEqual(stats["fileConflictPairsApplied"], 1)
+        self.assertEqual([item["modRef"] for item in _ordered], [ref_b, ref_a])
         self.assertEqual(
-            manifest["extensions"]["vortexExport"]["fileConflictAnalysis"], analysis,
+            _vortex_source_file_conflict_pairs(
+                converted, records, set(records), {ref_a: "target-a", ref_b: "target-b"}, LOGGER,
+            ),
+            {(ref_a, ref_b)},
         )
 
 

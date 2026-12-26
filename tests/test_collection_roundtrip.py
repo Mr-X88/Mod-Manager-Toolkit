@@ -151,6 +151,97 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         )
 
 
+    def test_collection_export_filters_native_requires_recommends_independently(self):
+        rules = [
+            {"type": "requires", "source": {"fileExpression": "required-mod", "versionMatch": "*"},
+             "reference": {"fileExpression": "Recommended Mod"}},
+            {"type": "recommends", "source": {"fileExpression": "required-mod", "versionMatch": "*"},
+             "reference": {"fileExpression": "Recommended Mod"}},
+            {"type": "before", "source": {"fileExpression": "required-mod", "versionMatch": "*"},
+             "reference": {"fileExpression": "Recommended Mod"}},
+            {"type": "conflicts", "source": {"fileExpression": "required-mod", "versionMatch": "*"},
+             "reference": {"fileExpression": "Recommended Mod"}},
+        ]
+        self.collection["attributes"]["collection"]["modRules"] = deepcopy(rules)
+        self.state["persistent"]["mods"]["skyrimse"]["vortex-mod-required"]["rules"] = deepcopy(rules)
+        manifest = _manifest_for_collection(
+            self.state, self.collection, {"requires_recommends": False}, self.logger,
+        )
+        collection_rules = manifest["extensions"]["vortexCollection"]["nativeModRules"]
+        self.assertEqual([item["type"] for item in collection_rules], ["before", "conflicts"])
+        required = next(item for item in manifest["mods"] if item["name"] == "Required Mod")
+        self.assertEqual(
+            [item["type"] for item in required["extensions"]["vortex"]["modRules"]],
+            ["before", "conflicts"],
+        )
+
+    def test_collection_json_preserves_existing_wabbajack_archive_hash(self):
+        from mo2_vortex_bridge.wabbajack import xxhash64_base64
+
+        expected = xxhash64_base64(b"archive bytes already hashed")
+        self.state["persistent"]["mods"]["skyrimse"]["vortex-mod-required"]["attributes"]["archiveHash"] = expected
+
+        manifest = _manifest_for_collection(self.state, self.collection, None, self.logger)
+        required = next(item for item in manifest["mods"] if item["name"] == "Required Mod")
+
+        self.assertEqual(required["archive"]["hash"], expected)
+        self.assertEqual(required["archive"]["hashAlgorithm"], "xxHash64")
+        self.assertEqual(required["archive"]["hashEncoding"], "base64")
+
+
+    def test_collection_json_saves_exact_archive_file_size_when_calculation_enabled(self):
+        from mo2_vortex_bridge import vortex_files
+
+        with tempfile.TemporaryDirectory() as temporary:
+            # Vortex metadata retains an old filename, while the actual
+            # resolved localPath points to a renamed download. The exported
+            # JSON must store the physical name and size as one paired identity.
+            archive_path = Path(temporary) / "required-mod-physical-name.zip"
+            archive_payload = b"physical required mod archive with exact size" * 41
+            archive_path.write_bytes(archive_payload)
+            original_resolver = vortex_files._resolve_vortex_download_archive
+            original_root_resolver = vortex_files.resolve_vortex_user_data_folder
+            try:
+                vortex_files.resolve_vortex_user_data_folder = lambda _path: Path(temporary)
+                vortex_files._resolve_vortex_download_archive = lambda *_args: (archive_path, {"reason": None})
+                manifest = _manifest_for_collection(
+                    self.state, self.collection, {"calculate_archive_file_size": True}, self.logger,
+                    source_root=temporary,
+                )
+            finally:
+                vortex_files._resolve_vortex_download_archive = original_resolver
+                vortex_files.resolve_vortex_user_data_folder = original_root_resolver
+
+            required = next(item for item in manifest["mods"] if item["name"] == "Required Mod")
+            self.assertEqual(required["archive"]["fileName"], archive_path.name)
+            self.assertEqual(required["archive"]["sizeBytes"], len(archive_payload))
+
+    def test_collection_json_calculates_archive_hash_only_when_selected(self):
+        from mo2_vortex_bridge import vortex_files
+        from mo2_vortex_bridge.wabbajack import xxhash64_base64
+
+        with tempfile.TemporaryDirectory() as temporary:
+            archive_path = Path(temporary) / "required-mod.zip"
+            archive_payload = b"physical required mod archive" * 100
+            archive_path.write_bytes(archive_payload)
+            original_resolver = vortex_files._resolve_vortex_download_archive
+            original_root_resolver = vortex_files.resolve_vortex_user_data_folder
+            try:
+                vortex_files.resolve_vortex_user_data_folder = lambda _path: Path(temporary)
+                vortex_files._resolve_vortex_download_archive = lambda *_args: (archive_path, {"reason": None})
+                manifest = _manifest_for_collection(
+                    self.state, self.collection,
+                    {"calculate_archive_file_hash": True}, self.logger,
+                    source_root=temporary,
+                )
+            finally:
+                vortex_files._resolve_vortex_download_archive = original_resolver
+                vortex_files.resolve_vortex_user_data_folder = original_root_resolver
+
+            required = next(item for item in manifest["mods"] if item["name"] == "Required Mod")
+            self.assertEqual(required["archive"]["hash"], xxhash64_base64(archive_payload))
+            self.assertEqual(required["archive"]["hashAlgorithm"], "xxHash64")
+
     def test_collection_export_preserves_per_mod_before_after_rules(self):
         mod_records = self.state["persistent"]["mods"]["skyrimse"]
         expected = [
@@ -162,10 +253,8 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             {"type": "after", "reference": {"id": "vortex-mod-required", "archiveId": "archive-required"}}
         ]
         manifest = _manifest_for_collection(self.state, self.collection, None, self.logger)
-        exported = next(item for item in manifest["mods"]
-                        if item["extensions"]["vortex"].get("vortexModKey") == "vortex-mod-required")
-        exported_reverse = next(item for item in manifest["mods"]
-                                if item["extensions"]["vortex"].get("vortexModKey") == "vortex-mod-recommended")
+        exported = next(item for item in manifest["mods"] if item["name"] == "Required Mod")
+        exported_reverse = next(item for item in manifest["mods"] if item["name"] == "Recommended Mod")
         exported_rules = exported["extensions"]["vortex"]["modRules"]
         self.assertEqual(len(exported_rules), len(expected))
         self.assertEqual([rule["type"] for rule in exported_rules], ["before", "after"])
@@ -175,7 +264,8 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             descriptor = reference["mvtbTargetDescriptor"]
             self.assertEqual(descriptor["identifiers"]["nexusModId"], 200)
             self.assertEqual(descriptor["identifiers"]["nexusFileId"], 201)
-            self.assertEqual(reference["id"], "vortex-mod-recommended")
+            self.assertEqual(reference["id"], exported_reverse["id"])
+            self.assertNotIn("vortexModKey", json.dumps(reference))
         reverse_rule = exported_reverse["extensions"]["vortex"]["modRules"][0]
         self.assertTrue(reverse_rule["reference"]["mvtbTargetProfileMember"])
         self.assertEqual(reverse_rule["reference"]["mvtbTargetDescriptor"]["identifiers"]["nexusModId"], 100)
@@ -379,7 +469,7 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             }
         }
         with tempfile.TemporaryDirectory(prefix="mvtb-collection-test-") as temporary:
-            output = Path(temporary) / "profile-collection.mvtb"
+            output = Path(temporary) / "profile-collection.json"
             export_vortex_profile_as_collection_bundle(
                 self.state, "skyrimse", "profile-1", output, self.logger,
             )
@@ -388,7 +478,12 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         exported_mod = manifest["mods"][0]
         vortex_ext = exported_mod["extensions"]["vortex"]
         self.assertNotIn("id", vortex_ext["collectionReference"])
-        self.assertEqual(vortex_ext["collectionReference"]["archiveId"], "archive-required")
+        self.assertNotIn("archiveId", vortex_ext)
+        self.assertNotIn("archiveId", vortex_ext["collectionReference"])
+        self.assertNotIn("collectionId", manifest["extensions"]["vortexCollection"])
+        self.assertNotIn("gameId", manifest["extensions"]["vortexCollection"])
+        self.assertEqual(manifest["profiles"][0]["id"], "profile-1")
+        self.assertNotIn("vortexCollection", manifest["profiles"][0].get("extensions", {}))
         self.assertIn("installerChoices", vortex_ext["installSpec"])
         self.assertIn("fileList", vortex_ext["installSpec"])
         self.assertIn("patches", vortex_ext["installSpec"])
@@ -417,16 +512,19 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
                 "ActiveMod.esp\nInactiveMod.esp\n", encoding="utf-8",
             )
 
-            bundle = root / "source-collection.mvtb"
+            bundle = root / "source-collection.json"
             export_vortex_profile_as_collection_bundle(
                 self.state, "skyrimse", "profile-1", bundle, self.logger,
-                {"plugin_order": True, "save_games": False, "game_settings": False,
-                 "loot_userlist": False},
+                {"plugin_order": True, "save_games": False, "game_settings": False},
                 source_root=vortex_root,
             )
             manifest, members = read_bundle_contents(bundle)
             profile = manifest["profiles"][0]
             profile_data = profile["extensions"]["transferBridge"]["profileData"]
+            for local_field in (
+                "sourceManager", "sourceProfile", "gameId", "gameName", "implicitPluginSource",
+            ):
+                self.assertNotIn(local_field, profile_data)
             self.assertEqual(
                 set(profile_data["pluginOrderFiles"]),
                 {"profile-data/plugin-order/plugins.txt", "profile-data/plugin-order/loadorder.txt"},
@@ -454,7 +552,6 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
                     "mod_status": True,
                     "plugin_order": True,
                     "requires_separators": False,
-                    "loot_userlist": False,
                     "save_games": False,
                     "game_settings": False,
                 },
@@ -521,7 +618,6 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             with self.assertLogs(self.logger.name, level="INFO") as captured:
                 result = export_vortex_profile_as_collection_bundle(
                     state, "skyrimse", "profile-no-downloads", output, self.logger,
-                    export_format="profile_data",
                 )
             manifest, _members = read_bundle_contents(output)
 
@@ -571,7 +667,7 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             }
         }
         with tempfile.TemporaryDirectory(prefix="mvtb-collection-no-downloads-") as temporary:
-            output = Path(temporary) / "profile-collection.mvtb"
+            output = Path(temporary) / "profile-collection.json"
             with self.assertLogs(self.logger.name, level="INFO") as captured:
                 result = export_vortex_profile_as_collection_bundle(
                     state, "skyrimse", "profile-no-downloads", output, self.logger,
@@ -593,7 +689,8 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         self.assertEqual(native["mods"][2]["source"]["type"], "manual")
         self.assertEqual(manifest["mods"][2]["source"]["kind"], "manual")
         self.assertIsNone(manifest["mods"][2]["archive"])
-        self.assertEqual(manifest["mods"][2]["extensions"]["vortex"]["vortexModKey"], "vortex-installed-mod-002")
+        self.assertNotIn("vortexModKey", json.dumps(manifest))
+        self.assertNotIn("vortex-installed-mod-002", json.dumps(manifest))
         collection_warning_text = "\n".join(captured.output)
         self.assertIn("232 enabled mod(s)", collection_warning_text)
         self.assertNotIn("no linked download record is available", collection_warning_text)
@@ -612,7 +709,7 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             }
         }
         with tempfile.TemporaryDirectory(prefix="mvtb-collection-missing-record-") as temporary:
-            output = Path(temporary) / "profile-collection.mvtb"
+            output = Path(temporary) / "profile-collection.json"
             with self.assertRaisesRegex(CollectionTransferError, "Vortex mod records are missing"):
                 export_vortex_profile_as_collection_bundle(
                     state, "skyrimse", "profile-stale", output, self.logger,

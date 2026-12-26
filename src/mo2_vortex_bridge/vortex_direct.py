@@ -1,17 +1,18 @@
-"""MO2 -> Vortex migration through two selectable storage methods.
+"""Shared part of every migration into Vortex.
 
-The CLI route stages mod files and asks Vortex.exe to apply a JSON state merge.
-The route reads and writes the Vortex state.v2 LevelDB directly using
-plyvel-next, with a separate rollback backup and a read-after-write check.
+Mod matching, rules, staging, backups and helper functions which do not depend
+on how records are written. The two write methods are separate modules:
+``vortex_database`` (LevelDB) and ``vortex_cli`` (Vortex.exe). This module must
+not import either of them.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
 import csv
+import filecmp
 import hashlib
 from copy import deepcopy
-import io
 import json
 import logging
 import os
@@ -19,7 +20,6 @@ import re
 import secrets
 import shutil
 import stat
-import subprocess
 import tempfile
 import time
 import uuid
@@ -30,39 +30,121 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .version import APP_VERSION, app_display_name
+from . import windows_native
+from .version import APP_VERSION
 from .worker_runtime import OperationCancelled
+from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file, move_folder
 from .game_identity import normalize_game_domain
 from .bundle import inspect_bundle, read_bundle_contents
 from .vortex_files import (
-    VortexStateFile, discover_vortex_state_file, load_vortex_state,
+    VortexStateFile, load_vortex_state,
     resolve_vortex_user_data_folder, _safe_vortex_file_overrides,
+    _normalize_installer_choices, _resolve_vortex_download_archive,
+    build_vortex_archive_hash_inventory, build_vortex_archive_size_inventory,
 )
+from .plugin_dependencies import resolve_vortex_mod_staging_folder
+from .fomod_matching import MATCH as FOMOD_MATCH, MISMATCH as FOMOD_MISMATCH, UNKNOWN as FOMOD_UNKNOWN, choose_equal_variant, compare_fomod_selections, normalize_fomod_for_comparison
 from .vortex_leveldb import (
     VortexLevelDB, VortexLevelDBError, copy_leveldb_snapshot,
-    load_vortex_leveldb_state, write_vortex_leveldb_patch, write_vortex_leveldb_cleanup,
+    load_vortex_leveldb_state, write_vortex_leveldb_patch,
 )
-from .transfer import resolve_mo2_instance, _safe_profile_name, _resolve_mo2_download_directory
-from .mo2_instance import mo2_instance_paths
-from .profile_data import (profile_data_metadata, write_profile_payload_to_vortex,
-                           selected_loot_userlist_member, load_selected_loot_userlist_document,
-                           loot_import_issue_message)
+from .transfer import _resolve_mo2_download_directory
+from .profile_data import own_profile_features, profile_data_metadata
+from .plugin_order_adapters import normalize_morrowind_entries
 from .requirement_resolver import resolve_profile_requirement_edges
+from .order_evidence import (
+    build_priority_overlap_evidence, log_order_pair_decision, log_order_scan_summary,
+    select_explicit_file_winner_evidence,
+)
+from .profile_rule_support import build_profile_rule_enforcement_status
+from .vortex_order_rules import (
+    ORDER_RULE_STORAGE_PROFILE, global_order_rule_notice, global_order_rule_warning, replace_global_order_rules,
+)
 from .mod_order import (
     build_vortex_rule_graph, build_vortex_rule_graphs, find_vortex_rule_cycles,
     graph_has_path, vortex_rule_file_scope, vortex_rule_graph_edge,
     vortex_rule_reference_id,
 )
 from .privacy import sanitize_collection_value, sanitize_diagnostic_value
+from .archive_preflight import installs_from_archive
 from .root_injector import is_root_mod, mo2_relative_to_vortex
 from .source_metadata import has_positive_nexus_id, is_nexus_url, normalize_source_kind
-from .selection import apply_manifest_selection, mod_status_selected, normalize_selection, source_manifest_is_trusted_active_only
+from .selection import (
+    apply_manifest_selection, is_deactivated_profile_member, mod_status_selected, normalize_selection,
+    source_manifest_is_trusted_active_only,
+)
 from .mod_matching import ModMatchingContext, strip_mod_name_version_suffix_fields
 from .versioning import version_key
 
 
+# Phase switch for native Vortex Before/After deployment rules.
+# False preserves current Vortex-compatible global rules. Set True only after
+# a future Vortex integration can consume profile-owned rules. At that point,
+# the integration MUST resolve/link both rule endpoints to the exact target
+# profile's mod records (not merely reuse source IDs or global mod keys).
+# Callers may pass order_rule_storage explicitly; this is only the default.
+USE_PROFILE_SCOPED_VORTEX_ORDER_RULES = False
+
+
 class DirectVortexMigrationError(RuntimeError):
     """Raised when the direct Vortex migration cannot be performed safely."""
+
+
+def _apply_vortex_profile_loadorder_restore(
+    patch: dict[str, Any], profile_id: str, profile_data_restore: dict[str, Any],
+    logger: logging.Logger,
+) -> list[dict[str, Any]] | None:
+    """Add a prepared manager-native load order to the exact target profile key."""
+    raw = profile_data_restore.get("vortexPersistentLoadOrder")
+    if raw is None:
+        return None
+    entries = normalize_morrowind_entries(raw, require_activation=True)
+    persistent = patch.setdefault("persistent", {})
+    if not isinstance(persistent, dict):
+        raise DirectVortexMigrationError("The prepared Vortex transfer patch has no mutable persistent hive.")
+    load_orders = persistent.setdefault("loadOrder", {})
+    if not isinstance(load_orders, dict):
+        raise DirectVortexMigrationError("The prepared Vortex persistent.loadOrder hive is not a dictionary.")
+    load_orders[profile_id] = deepcopy(entries)
+    logger.info(
+        "Added Morrowind manager-native profile order to Vortex state patch: profileId=%s entries=%d enabled=%d; no generic plugins.txt/loadorder.txt was written",
+        profile_id, len(entries), sum(1 for item in entries if item.get("enabled") is True),
+    )
+    return entries
+
+
+def _verify_vortex_profile_loadorder(
+    state: dict[str, Any], profile_id: str, expected: list[dict[str, Any]],
+) -> tuple[bool, list[str]]:
+    persistent = state.get("persistent") if isinstance(state, dict) and isinstance(state.get("persistent"), dict) else {}
+    load_orders = persistent.get("loadOrder") if isinstance(persistent.get("loadOrder"), dict) else {}
+    actual_raw = load_orders.get(profile_id)
+    # Vortex --get may flatten an indexed array into numeric child keys. Accept
+    # that read-only representation only when the indices are complete and
+    # contiguous; gaps or non-numeric objects remain unverifiable.
+    if isinstance(actual_raw, dict):
+        if actual_raw and all(str(key).isdigit() for key in actual_raw):
+            indexed = sorted(((int(key), value) for key, value in actual_raw.items()), key=lambda pair: pair[0])
+            if [index for index, _value in indexed] == list(range(len(indexed))):
+                actual_raw = [value for _index, value in indexed]
+    if not isinstance(actual_raw, list):
+        return False, ["persistent.loadOrder[profileId] missing or unreadable"]
+    try:
+        actual = normalize_morrowind_entries(actual_raw, require_activation=True)
+        wanted = normalize_morrowind_entries(expected, require_activation=True)
+    except ValueError as exc:
+        return False, [str(exc)]
+    if actual == wanted:
+        return True, []
+    mismatches: list[str] = []
+    if len(actual) != len(wanted):
+        mismatches.append(f"entry_count:{len(actual)}!={len(wanted)}")
+    for index, (left, right) in enumerate(zip(actual, wanted)):
+        if left != right:
+            mismatches.append(f"entry_{index + 1}:{right!r}!={left!r}")
+            if len(mismatches) >= 20:
+                break
+    return False, mismatches
 
 
 def ensure_vortex_profile_management_enabled(state: dict[str, Any]) -> None:
@@ -483,7 +565,6 @@ class DirectVortexPreflight:
 
 
 def find_running_mod_manager_processes(
-    runner: Callable[..., Any] = subprocess.run,
     *,
     platform_name: str | None = None,
 ) -> list[tuple[str, int]]:
@@ -491,73 +572,26 @@ def find_running_mod_manager_processes(
     if (platform_name or os.name) != "nt":
         return []
     try:
-        result = runner(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-            check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if getattr(result, "returncode", 1) != 0:
-            raise DirectVortexMigrationError(
-                "Windows could not query running mod-manager processes. Retry the check."
-            )
-        processes: list[tuple[str, int]] = []
-        for row in csv.reader(io.StringIO(str(getattr(result, "stdout", "") or ""))):
-            if not row:
-                continue
-            label = _MANAGER_PROCESS_NAMES.get(row[0].strip().strip('"').casefold())
-            if label:
-                try:
-                    pid = int(row[1].replace(",", "").strip())
-                except (IndexError, ValueError):
-                    pid = 0
-                item = (label, pid)
-                if item not in processes:
-                    processes.append(item)
-
-        # tasklist can omit processes from another elevation/session on some
-        # Windows configurations. Cross-check with CIM before declaring closed.
-        if not processes:
-            powershell = (
-                "$names = @('Vortex.exe','ModOrganizer.exe','ModOrganizer2.exe',"
-                "'ModOrganizerPortable.exe','ModOrganizer2Portable.exe'); "
-                "Get-CimInstance Win32_Process | Where-Object { $names -contains $_.Name } "
-                "| ForEach-Object { Write-Output ($_.Name + '|' + $_.ProcessId) }"
-            )
-            ps_result = runner(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", powershell],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if getattr(ps_result, "returncode", 1) == 0:
-                for raw_line in str(getattr(ps_result, "stdout", "") or "").splitlines():
-                    parts = raw_line.strip().split("|", 1)
-                    label = _MANAGER_PROCESS_NAMES.get(parts[0].strip().casefold()) if parts else None
-                    if not label:
-                        continue
-                    try:
-                        pid = int(parts[1].strip()) if len(parts) > 1 else 0
-                    except ValueError:
-                        pid = 0
-                    item = (label, pid)
-                    if item not in processes:
-                        processes.append(item)
-        return processes
-    except DirectVortexMigrationError:
-        raise
-    except (OSError, UnicodeError, csv.Error, subprocess.SubprocessError) as exc:
+        running = windows_native.list_processes()
+    except OSError as exc:
         raise DirectVortexMigrationError(
             "Could not query running mod-manager processes. Retry the check."
         ) from exc
+    processes: list[tuple[str, int]] = []
+    for name, pid in running:
+        label = _MANAGER_PROCESS_NAMES.get(name.casefold())
+        if label and (label, pid) not in processes:
+            processes.append((label, pid))
+    return processes
 
 
 def find_running_mod_managers(
-    runner: Callable[..., Any] = subprocess.run,
     *,
     platform_name: str | None = None,
 ) -> list[str]:
     """Return unique Vortex/MO2 process labels."""
     found: list[str] = []
-    for label, _pid in find_running_mod_manager_processes(runner, platform_name=platform_name):
+    for label, _pid in find_running_mod_manager_processes(platform_name=platform_name):
         if label not in found:
             found.append(label)
     return found
@@ -606,7 +640,6 @@ def _post_windows_close_to_pids(pids: set[int], logger: logging.Logger | None = 
 
 def close_running_mod_managers(
     *,
-    runner: Callable[..., Any] = subprocess.run,
     platform_name: str | None = None,
     manager_names: Iterable[str] | None = None,
     timeout: float = 25.0,
@@ -627,7 +660,7 @@ def close_running_mod_managers(
     def selected(items: list[tuple[str, int]]) -> list[tuple[str, int]]:
         return [item for item in items if not allowed or item[0].casefold() in allowed]
 
-    initial = selected(find_running_mod_manager_processes(runner, platform_name=platform_name))
+    initial = selected(find_running_mod_manager_processes(platform_name=platform_name))
     if not initial:
         return []
     pids = {pid for _label, pid in initial if pid > 0}
@@ -636,7 +669,7 @@ def close_running_mod_managers(
         _post_windows_close_to_pids(pids)
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
-        remaining = selected(find_running_mod_manager_processes(runner, platform_name=platform_name))
+        remaining = selected(find_running_mod_manager_processes(platform_name=platform_name))
         if not remaining:
             return []
         if pump is not None:
@@ -651,13 +684,12 @@ def close_running_mod_managers(
 
 
 def ensure_mod_managers_closed(
-    runner: Callable[..., Any] = subprocess.run,
     *,
     platform_name: str | None = None,
     manager_names: Iterable[str] | None = None,
 ) -> None:
     """Stop the workflow with a manager-specific message when a required app is open."""
-    running = find_running_mod_managers(runner, platform_name=platform_name)
+    running = find_running_mod_managers(platform_name=platform_name)
     if manager_names is not None:
         allowed = {str(name).strip().casefold() for name in manager_names if str(name).strip()}
         running = [name for name in running if name.casefold() in allowed]
@@ -677,7 +709,6 @@ def clear_stale_vortex_leveldb_lock(
     target_user_data: str | Path,
     logger: logging.Logger | None = None,
     *,
-    runner: Callable[..., Any] = subprocess.run,
     platform_name: str | None = None,
 ) -> bool:
     """Remove Vortex's stale LevelDB LOCK file only after proving Vortex is closed.
@@ -701,13 +732,10 @@ def clear_stale_vortex_leveldb_lock(
         if item.name.casefold() == "lock" and item.is_file() and not item.is_symlink()
     ]
 
-    # One full tasklist/CIM process enumeration is sufficient here. The old
-    # implementation queried once before looking for LOCK and again for every
-    # candidate; on a normal scan this needlessly launched PowerShell multiple
-    # times. Check immediately before lock handling. If Vortex starts after
-    # this check, Windows' open-file sharing lock prevents unlink and the
-    # sharing-violation handler below fails closed.
-    running = find_running_mod_managers(runner, platform_name=platform_name or os.name)
+    # Check immediately before lock handling. If Vortex starts after this check,
+    # Windows' open-file sharing lock prevents unlink and the sharing-violation
+    # handler below fails closed.
+    running = find_running_mod_managers(platform_name=platform_name or os.name)
     if "Vortex" in running:
         raise DirectVortexMigrationError(
             "Vortex is still running. Its state.v2\\LOCK file was left untouched. "
@@ -748,76 +776,67 @@ def clear_stale_vortex_leveldb_lock(
     return removed
 
 
-def create_bridge_vortex_cli_merge_preflight(
+def write_vortex_state_snapshot(
+    state: dict[str, Any], target_root: Path, snapshot_directory: str | Path, kind: str, logger: logging.Logger,
+) -> DirectVortexPreflight:
+    """Write a freshly read state as JSON and read it back before anyone relies on it."""
+    output_root = Path(snapshot_directory).expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    snapshot_path = output_root / f"Vortex_CLI_Merge_Base_{stamp}.json"
+    temporary_path = snapshot_path.with_suffix(".json.tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8", newline="") as handle:
+            json.dump(state, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, snapshot_path)
+        stat_result = snapshot_path.stat()
+        snapshot = VortexStateFile(
+            path=snapshot_path, root=target_root, kind=kind,
+            modified_at=datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc), age_seconds=0.0,
+        )
+        verified_state = load_vortex_state(snapshot, logger)
+        if (not isinstance(verified_state.get("persistent", {}).get("profiles"), dict)
+                or not isinstance(verified_state.get("settings"), dict)):
+            raise DirectVortexMigrationError("The exported Vortex state failed its verification.")
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        snapshot_path.unlink(missing_ok=True)
+        raise
+    logger.info(
+        "Saved and verified the current Vortex state: %s (kind=%s games=%d profiles=%d)",
+        snapshot_path, kind, len(verified_state["persistent"].get("mods", {})),
+        len(verified_state["persistent"]["profiles"]),
+    )
+    return DirectVortexPreflight(
+        target_root=target_root, snapshot=snapshot, state=verified_state, backup_mtime_ns=stat_result.st_mtime_ns,
+    )
+
+
+def create_vortex_database_snapshot(
     target_user_data: str | Path,
     snapshot_directory: str | Path,
     logger: logging.Logger,
     *,
     db_factory: Callable[..., Any] | None = None,
-    vortex_executable: str | Path | None = None,
-    runner: Callable[..., Any] = subprocess.run,
 ) -> DirectVortexPreflight | None:
-    """Create a fresh, complete JSON merge base from closed Vortex state.v2.
+    """Export a closed Vortex database (LevelDB folder) to JSON, read-only.
 
-    The user-facing .mvtbackup and this JSON merge base serve different
-    purposes. The former is the restorable manager backup; this file is the
-    complete, read-only LevelDB export required by Vortex ``--merge`` and by
-    the fresh pre-transfer Vortex JSON backup. A stale/manual JSON snapshot is
-    never accepted as a substitute for this current database export.
+    The live database is not opened: it is copied and only the copy is read. The
+    result is the safety backup and the planning state. ``None`` means it could
+    not be read; a stale JSON backup is never used instead.
     """
     target_root = resolve_vortex_user_data_folder(target_user_data)
     db_dir = target_root / "state.v2"
-    if db_dir.is_file():
-        try:
-            state = read_vortex_state_via_cli(
-                target_root, logger, executable=vortex_executable, runner=runner,
-            )
-        except (DirectVortexMigrationError, OSError) as exc:
-            logger.error(
-                "Could not export current DuckDB-backed Vortex state through the native CLI; "
-                "no older JSON backup will be substituted: %s", exc,
-            )
-            return None
-        read_stats = {"source": "Vortex --get persistent/settings", "format": "duckdb-file"}
-        output_root = Path(snapshot_directory).expanduser().resolve()
-        output_root.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        snapshot_path = output_root / f"Vortex_CLI_Merge_Base_{stamp}.json"
-        temporary_path = snapshot_path.with_suffix(".json.tmp")
-        try:
-            with temporary_path.open("w", encoding="utf-8", newline="") as handle:
-                json.dump(state, handle, ensure_ascii=False, separators=(",", ":"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, snapshot_path)
-            stat_result = snapshot_path.stat()
-            snapshot = VortexStateFile(
-                path=snapshot_path, root=target_root, kind="bridge-generated-vortex-cli-json",
-                modified_at=datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc), age_seconds=0.0,
-            )
-            verified_state = load_vortex_state(snapshot, logger)
-            if not isinstance(verified_state.get("persistent"), dict) or not isinstance(verified_state.get("settings"), dict):
-                raise DirectVortexMigrationError("The Vortex CLI export failed full-state JSON verification.")
-        except Exception:
-            temporary_path.unlink(missing_ok=True)
-            snapshot_path.unlink(missing_ok=True)
-            raise
-        logger.info(
-            "Created read-only Vortex state.v2 snapshot using Vortex CLI: database=%s format=duckdb-file snapshot=%s",
-            db_dir, snapshot_path,
-        )
-        return DirectVortexPreflight(
-            target_root=target_root, snapshot=snapshot, state=verified_state,
-            backup_mtime_ns=stat_result.st_mtime_ns,
-        )
     if not db_dir.is_dir():
-        logger.error("No Vortex state.v2 database is available for a fresh pre-transfer backup; no older JSON snapshot will be substituted")
+        logger.error("No Vortex state.v2 database is available for a snapshot")
         return None
     logger.info("Vortex state.v2 selected for read/write: path=%s format=leveldb-directory", db_dir)
     if db_factory is None and os.environ.get("MVTB_PLYVEL_NEXT_AVAILABLE") == "0":
         logger.error(
             "Fresh Vortex LevelDB export is unavailable because plyvel-next is not installed; "
-            "the transfer will stop before modifying Vortex rather than use an older JSON snapshot"
+            "an older JSON snapshot is not used instead"
         )
         return None
 
@@ -878,6 +897,11 @@ def create_bridge_vortex_cli_merge_preflight(
     if isinstance(persistent, dict) and "mods" not in persistent:
         persistent["mods"] = {}
         synthesized_empty_mods = True
+    # The same applies to the profiles, for example after the last managed game
+    # was removed. The transfer creates the profile it needs.
+    if isinstance(persistent, dict) and persistent and "profiles" not in persistent:
+        logger.info("This Vortex instance has no profile yet")
+        persistent["profiles"] = {}
     if (not isinstance(persistent, dict)
             or not isinstance(persistent.get("mods"), dict)
             or not isinstance(persistent.get("profiles"), dict)
@@ -892,8 +916,8 @@ def create_bridge_vortex_cli_merge_preflight(
         logger.warning(
             "Automatic Vortex CLI merge-base export was rejected: state.v2 snapshot diagnostics="
             "%s; persistent.profiles and settings must be readable dictionaries, and a present "
-            "persistent.mods value must be a dictionary. Missing persistent.mods is valid for an "
-            "empty Vortex mod catalog and is synthesized as {}. No state was written.",
+            "persistent.mods value must be a dictionary. Missing mods or profiles are valid for an "
+            "empty Vortex instance. No state was written.",
             json.dumps(read_stats, ensure_ascii=False, default=str, separators=(",", ":"))[:3000],
         )
         return None
@@ -915,51 +939,7 @@ def create_bridge_vortex_cli_merge_preflight(
         (read_stats.get("copy") or {}).get("copied_files"),
     )
 
-    output_root = Path(snapshot_directory).expanduser().resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    snapshot_path = output_root / f"Vortex_CLI_Merge_Base_{stamp}.json"
-    temporary_path = snapshot_path.with_suffix(".json.tmp")
-    try:
-        with temporary_path.open("w", encoding="utf-8", newline="") as handle:
-            json.dump(state, handle, ensure_ascii=False, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, snapshot_path)
-        # Re-open the completed file through the same state parser used by the
-        # merge path; never pass an unverified or truncated export to Vortex.
-        stat_result = snapshot_path.stat()
-        snapshot = VortexStateFile(
-            path=snapshot_path,
-            root=target_root,
-            kind="bridge-generated-leveldb-json",
-            modified_at=datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc),
-            age_seconds=0.0,
-        )
-        verified_state = load_vortex_state(snapshot, logger)
-        if (not isinstance(verified_state.get("persistent", {}).get("profiles"), dict)
-                or not isinstance(verified_state.get("settings"), dict)):
-            raise DirectVortexMigrationError(
-                "The automatically exported Vortex merge base failed its full-state verification."
-            )
-    except Exception:
-        temporary_path.unlink(missing_ok=True)
-        snapshot_path.unlink(missing_ok=True)
-        raise
-
-    logger.info(
-        "Created and verified a complete Bridge JSON merge base from closed Vortex state.v2: %s "
-        "(games=%d profiles=%d)",
-        snapshot_path,
-        len(verified_state.get("persistent", {}).get("mods", {})),
-        len(verified_state.get("persistent", {}).get("profiles", {})),
-    )
-    return DirectVortexPreflight(
-        target_root=target_root,
-        snapshot=snapshot,
-        state=verified_state,
-        backup_mtime_ns=stat_result.st_mtime_ns,
-    )
+    return write_vortex_state_snapshot(state, target_root, snapshot_directory, "bridge-generated-leveldb-json", logger)
 
 
 def persist_vortex_state_backups(
@@ -1076,86 +1056,6 @@ def persist_vortex_state_backups(
     }
 
 
-def validate_manual_vortex_backup(
-    target_user_data: str | Path,
-    logger: logging.Logger | None = None,
-    *,
-    max_snapshot_age_hours: float = 24.0,
-    vortex_executable: str | Path | None = None,
-    runner: Callable[..., Any] = subprocess.run,
-) -> DirectVortexPreflight:
-    """Validate a recent full-state Vortex JSON snapshot before any transfer work.
-
-    The bridge's own .mvtbackup archive protects the live Vortex database and
-    staging/download roots. The direct --merge operation additionally needs a
-    readable full-state JSON snapshot as its merge base; the newest valid
-    manual/startup/hourly full snapshot is accepted.
-    """
-    target_root = resolve_vortex_user_data_folder(target_user_data)
-    if not target_root.is_dir():
-        raise DirectVortexMigrationError(f"Vortex user-data folder does not exist: {target_root}")
-    db_dir = target_root / "state.v2"
-    if db_dir.is_file():
-        # File-backed Vortex builds (DuckDB) cannot be opened through Plyvel.
-        # Export the current state via Vortex itself and use that complete fresh
-        # JSON as the CLI merge base. Never substitute an older manual snapshot.
-        from .backup_manager import default_backup_directory
-        preflight = create_bridge_vortex_cli_merge_preflight(
-            target_root, default_backup_directory(), logger or logging.getLogger(__name__),
-            vortex_executable=vortex_executable, runner=runner,
-        )
-        if preflight is None:
-            raise DirectVortexMigrationError(
-                f"The file-backed Vortex database could not be exported through the native CLI: {db_dir}. "
-                "No older JSON backup will be substituted and no database was changed."
-            )
-        return preflight
-    if not db_dir.is_dir():
-        raise DirectVortexMigrationError(f"Vortex state.v2 database was not found: {db_dir}")
-
-    try:
-        snapshot = discover_vortex_state_file(vortex_dir=target_root, logger=logger)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise DirectVortexMigrationError(
-            "A readable full-state Vortex JSON snapshot is required as the --merge base. "
-            "The automatic .mvtbackup is a separate restorable manager backup and cannot be used as the JSON merge base. "
-            "This installation could not create a complete JSON snapshot from state.v2 automatically. "
-            "Create a full backup in Vortex via Home > Settings > Workarounds > Create backup and retry. "
-            f"Details: {exc}"
-        ) from exc
-    if snapshot.kind != "full-json-backup":
-        raise DirectVortexMigrationError(
-            "The selected Vortex JSON file is not a full-state backup. Create one in Vortex via "
-            "Home > Settings > Workarounds > Create backup."
-        )
-    if snapshot.age_seconds > max_snapshot_age_hours * 3600:
-        raise DirectVortexMigrationError(
-            f"The newest Vortex full-state JSON snapshot is {snapshot.age_seconds / 3600:.1f} hours old. "
-            "Create a fresh backup via Home > Settings > Workarounds > Create backup, "
-            "close Vortex again, and retry the transfer."
-        )
-    state = load_vortex_state(snapshot, logger or logging.getLogger(__name__))
-    if not isinstance(state.get("persistent"), dict) or not isinstance(state.get("settings"), dict):
-        raise DirectVortexMigrationError(
-            "The selected Vortex full backup is missing persistent/settings state sections. "
-            "Create a new backup using Home > Settings > Workarounds > Create backup."
-        )
-    if logger:
-        logger.info("Early Vortex full-state snapshot check passed: %s (kind=%s age_hours=%.2f)",
-                    snapshot.path, snapshot.kind, snapshot.age_seconds / 3600.0)
-    return DirectVortexPreflight(
-        target_root=target_root,
-        snapshot=snapshot,
-        state=state,
-        backup_mtime_ns=snapshot.path.stat().st_mtime_ns,
-    )
-
-
-def _is_vortex_running(runner: Callable[..., Any]) -> bool:
-    """Backward-compatible Vortex-only running check used by callers/tests."""
-    return "Vortex" in find_running_mod_managers(runner, platform_name="nt")
-
-
 def _extract_bundle_members(bundle_path: Path) -> dict[str, bytes]:
     """Read verified non-manifest bundle members for profile-local payload restore."""
     _manifest, members = read_bundle_contents(bundle_path)
@@ -1171,20 +1071,9 @@ def _extract_manifest(bundle_path: Path, logger: logging.Logger) -> dict[str, An
 
 
 def _profile_feature_values(profile: dict[str, Any]) -> dict[str, Any]:
-    """Return the canonical Vortex IProfile.features mapping.
-
-    Current Vortex stores profile features at the root of IProfile. Historical
-    Bridge payloads may contain values.features; it is accepted only as a
-    read-only compatibility fallback and is never emitted in new records.
-    """
-    if not isinstance(profile, dict):
-        return {}
-    features = profile.get("features")
-    if isinstance(features, dict):
-        return features
-    values = profile.get("values")
-    legacy = values.get("features") if isinstance(values, dict) else None
-    return legacy if isinstance(legacy, dict) else {}
+    """Return the current Vortex IProfile.features mapping."""
+    features = profile.get("features") if isinstance(profile, dict) else None
+    return features if isinstance(features, dict) else {}
 
 
 def _set_profile_feature(profile: dict[str, Any], feature_name: str, enabled: bool) -> None:
@@ -1194,12 +1083,6 @@ def _set_profile_feature(profile: dict[str, Any], feature_name: str, enabled: bo
         features = {}
         profile["features"] = features
     features[feature_name] = bool(enabled)
-    # Remove the obsolete Bridge-only shape so it cannot survive a rewrite.
-    values = profile.get("values")
-    if isinstance(values, dict):
-        values.pop("features", None)
-        if not values:
-            profile.pop("values", None)
 
 
 def _find_game_profiles(state: dict[str, Any], game_id: str) -> dict[str, dict[str, Any]]:
@@ -1441,7 +1324,7 @@ def _validate_staging_folder_outside_vortex_installation(
             "application and the managed game directory before transferring. "
             f"Protected directory: {protected_root}. A sibling path such as "
             r"Vortex Data\InstanceN\<game-id>\mods is suitable. Keep the staging folder on the same "
-            "drive as the game; it should also share a drive with the MO2 source when hardlinks are used. "
+            "drive as the game. Mod files are copied into independent destination files. "
             "No mod files or Vortex database records have been changed."
         )
     if logger is not None:
@@ -1450,6 +1333,15 @@ def _validate_staging_folder_outside_vortex_installation(
             staging_path, install_root, str(game_directory or "not supplied"), str(vortex_user_data or "not supplied"),
         )
     return staging_path
+
+
+def _profile_source_manager(manifest: dict[str, Any], default: str) -> str:
+    """Return the manager of the source profile; a Wabbajack list contains an MO2 profile."""
+    manager = str((manifest.get("source") or {}).get("manager") or default).casefold()
+    if manager != "wabbajack":
+        return manager
+    profile = next((item for item in manifest.get("profiles") or [] if isinstance(item, dict)), {})
+    return str(profile.get("manager") or "mo2").casefold()
 
 
 def _resolve_staging_folder(state: dict[str, Any], target_root: Path, game_id: str) -> Path:
@@ -1484,34 +1376,6 @@ def _resolve_staging_folder(state: dict[str, Any], target_root: Path, game_id: s
     return candidate.resolve()
 
 
-def _filesystem_device_for_path(path: str | Path) -> int | None:
-    """Return the device id of a path or its nearest existing directory.
-
-    Vortex staging folders may not exist yet during preflight. Looking upward
-    lets us compare the destination volume without creating the staging tree.
-    On Windows, st_dev distinguishes volumes for hard-link eligibility.
-    """
-    candidate = Path(path).expanduser()
-    while True:
-        try:
-            info = candidate.stat()
-            if stat.S_ISDIR(info.st_mode):
-                return int(info.st_dev)
-        except OSError:
-            pass
-        parent = candidate.parent
-        if parent == candidate:
-            return None
-        candidate = parent
-
-
-def _paths_share_filesystem(source: str | Path, destination: str | Path) -> bool:
-    """Whether files below source can be hard-linked into destination."""
-    source_device = _filesystem_device_for_path(source)
-    destination_device = _filesystem_device_for_path(destination)
-    return source_device is not None and destination_device is not None and source_device == destination_device
-
-
 def _is_reparse_or_symlink(path: Path) -> bool:
     try:
         info = path.lstat()
@@ -1519,7 +1383,6 @@ def _is_reparse_or_symlink(path: Path) -> bool:
         return True
     if stat.S_ISLNK(info.st_mode):
         return True
-    # Windows junctions/reparse points must not be traversed during a link/copy pass.
     attributes = getattr(info, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return bool(attributes & reparse_flag)
@@ -1574,7 +1437,7 @@ def _iter_mod_files(source_mod: Path, logger: logging.Logger) -> tuple[list[tupl
                 logger.warning("Skipping non-regular mod entry during Vortex staging: %s", candidate)
                 continue
             filename = entry.name
-            if filename.casefold() == "meta.ini":
+            if is_mo2_metadata_file(filename):
                 continue  # MO2-only metadata must never be deployed into the game.
             if filename.casefold().endswith(".mohidden"):
                 skipped_hidden += 1
@@ -1586,65 +1449,54 @@ def _iter_mod_files(source_mod: Path, logger: logging.Logger) -> tuple[list[tupl
     return files, skipped_links, skipped_hidden
 
 
-def _copy_or_link_mod(source_mod: Path, target_temp: Path, use_hardlinks: bool,
-                      logger: logging.Logger, root_injector: bool = False,
-                      has_root_folder: bool = False,
-                      file_inventory: tuple[list[tuple[Path, str, int]], int, int] | None = None,
-                      progress_callback: Callable[[int, int, str, str], None] | None = None,
-                      cancel_check: Callable[[], None] | None = None) -> dict[str, int]:
+def _have_same_files(first: Path, second: Path, logger: logging.Logger) -> bool:
+    """True if both mod folders hold the same files with the same content."""
+    inventories = []
+    for folder in (first, second):
+        files, skipped_links, _hidden = _iter_mod_files(folder, logger)
+        if skipped_links:
+            return False
+        inventories.append({relative.casefold(): (path, size) for path, relative, size in files})
+    left, right = inventories
+    if not left or {key: size for key, (_path, size) in left.items()} != {
+            key: size for key, (_path, size) in right.items()}:
+        return False
+    try:
+        return all(filecmp.cmp(left[key][0], right[key][0], shallow=False) for key in left)
+    except OSError:
+        return False
+
+
+def _copy_mod_files(source_mod: Path, target_temp: Path,
+                    logger: logging.Logger, root_injector: bool = False,
+                    has_root_folder: bool = False,
+                    file_inventory: tuple[list[tuple[Path, str, int]], int, int] | None = None,
+                    progress_callback: Callable[[int, int, str, str], None] | None = None,
+                    cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
+    """Copy a mod into independent target files; hardlinks are never created.
+
+    Plain folder trees use Robocopy /MT on Windows. Root Injector layouts need
+    per-file path conversion and therefore use the bounded explicit-file worker.
+    """
     files, skipped_links, skipped_hidden = file_inventory or _iter_mod_files(source_mod, logger)
-    copied = linked = bytes_total = 0
-    total_payload_bytes = max(1, sum(size for _path, _relative, size in files))
-    copied_payload_bytes = 0
-    for source_file, relative, size in files:
-        if cancel_check is not None:
-            cancel_check()
-        if root_injector:
-            relative = mo2_relative_to_vortex(relative, has_root_folder)
-            if not relative:
-                continue
-        destination = target_temp.joinpath(*relative.split("/"))
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        made_link = False
-        if use_hardlinks:
-            try:
-                os.link(source_file, destination)
-                linked += 1
-                made_link = True
-            except OSError as exc:
-                logger.debug("Hardlink unavailable; copy fallback for %s: %s", source_file, exc)
-        if not made_link:
-            with source_file.open("rb") as source_stream, destination.open("wb") as destination_stream:
-                while True:
-                    if cancel_check is not None:
-                        cancel_check()
-                    chunk = source_stream.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    destination_stream.write(chunk)
-                    copied_payload_bytes += len(chunk)
-                    if progress_callback is not None:
-                        progress_callback(
-                            min(copied_payload_bytes, total_payload_bytes), total_payload_bytes,
-                            f"Staging Vortex mod file: {source_file.name}", "mod_file_copy",
-                        )
-            shutil.copystat(source_file, destination)
-            copied += 1
-        else:
-            copied_payload_bytes += int(size)
-            if progress_callback is not None:
-                progress_callback(
-                    min(copied_payload_bytes, total_payload_bytes), total_payload_bytes,
-                    f"Linking Vortex mod file: {source_file.name}", "mod_file_copy",
-                )
-        bytes_total += size
-    return {
-        "filesLinked": linked,
-        "filesCopied": copied,
-        "bytes": bytes_total,
+
+    def transform_relative(relative: str) -> str | None:
+        return mo2_relative_to_vortex(relative, has_root_folder) if root_injector else relative
+
+    stats = copy_mod_file_inventory(
+        source_mod, target_temp, files, logger,
+        allow_robocopy=(not root_injector and skipped_links == 0),
+        relative_transform=transform_relative if root_injector else None,
+        skipped_reparse_points=skipped_links,
+        cancel_check=cancel_check,
+        progress_callback=progress_callback,
+    )
+    stats.update({
+        "filesLinked": 0,
         "skippedLinks": skipped_links,
         "skippedMoHidden": skipped_hidden,
-    }
+    })
+    return stats
 
 
 def _ensure_vortex_category_path(
@@ -1717,16 +1569,6 @@ def _record_with_target_categories(record: dict[str, Any], mapped_categories: li
     updated = deepcopy(record)
     updated["categories"] = deepcopy(mapped_categories)
     return updated
-
-
-def _record_with_target_category(record: dict[str, Any], target_category_id: str | None) -> dict[str, Any]:
-    """Compatibility wrapper for one category."""
-    if not target_category_id:
-        return record
-    categories = record.get("categories") if isinstance(record.get("categories"), list) else []
-    original = deepcopy(categories[0]) if categories and isinstance(categories[0], dict) else {}
-    original["id"] = target_category_id
-    return _record_with_target_categories(record, [original])
 
 
 def _vortex_source_metadata(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1954,11 +1796,17 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
     # extension state, transient tokens, or an old installation's storage ID.
     allowed_metadata = {
         "author", "bugMessage", "description", "enableallplugins", "fileMD5",
-        "fileSize", "newestFileId", "pictureUrl", "uploadedTimestamp",
-        "updatedTimestamp", "installerChoices", "mvtbVortexDependencyMetadata",
+        "newestFileId", "pictureUrl", "uploadedTimestamp",
+        "updatedTimestamp", "mvtbVortexDependencyMetadata",
         "mvtbNexusFileRequirements", "mvtbNexusModPageRequirements",
     }
     attributes: dict[str, Any] = {key: metadata[key] for key in allowed_metadata if key in metadata}
+    include_archive_size = not isinstance(transfer_selection, dict) or (
+        transfer_selection.get("archive", True)
+        and transfer_selection.get("calculate_archive_file_size", True)
+    )
+    if include_archive_size and "fileSize" in metadata:
+        attributes["fileSize"] = metadata["fileSize"]
     # Preserve existing MO2 priority snapshots even during Vortex -> Vortex.
     raw_priority_snapshots = metadata.get("mvtbMo2PrioritySnapshots")
     priority_snapshots: dict[str, dict[str, Any]] = {}
@@ -1985,10 +1833,6 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
     source_folder_name = mo2_extension.get("sourceFolderName")
     source_order_index = mo2_extension.get("sourceOrderIndex")
     pane_order_index = mo2_extension.get("paneOrderIndex")
-    # Old exported bundles stored the raw file index only in priorityFromProfile.
-    if (source_order_index is None and isinstance(mo2_extension.get("priorityFromProfile"), int)
-            and not isinstance(mo2_extension.get("priorityFromProfile"), bool)):
-        source_order_index = mo2_extension.get("priorityFromProfile")
     if (isinstance(transfer_selection, dict) and transfer_selection.get("profile_membership", True)
             and isinstance(snapshot_id, str) and re.fullmatch(r"[0-9a-f]{64}", snapshot_id)
             and isinstance(source_folder_name, str) and source_folder_name.strip()
@@ -2125,6 +1969,8 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
         if not transfer_selection.get("archive", True):
             for field in ("fileName", "fileMD5", "fileSize"):
                 attributes.pop(field, None)
+        elif not transfer_selection.get("calculate_archive_file_size", True):
+            attributes.pop("fileSize", None)
         if not (transfer_selection.get("mod_name", True) or transfer_selection.get("archive", True)):
             attributes.pop("logicalFileName", None)
         if not transfer_selection.get("identifiers", True):
@@ -2143,9 +1989,15 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
     # MO2 archives are not necessarily present in the downloads folder, but their
     # hash/size metadata can still be preserved when it was recorded in meta.ini.
     archive_selected = not isinstance(transfer_selection, dict) or transfer_selection.get("archive", True)
+    archive_size_selected = (
+        archive_selected and (
+            not isinstance(transfer_selection, dict)
+            or transfer_selection.get("calculate_archive_file_size", True)
+        )
+    )
     if archive_selected and archive.get("fileMD5") and not attributes.get("fileMD5"):
         attributes["fileMD5"] = str(archive["fileMD5"])
-    if archive_selected and archive.get("sizeBytes") and not attributes.get("fileSize"):
+    if archive_size_selected and archive.get("sizeBytes") and not attributes.get("fileSize"):
         attributes["fileSize"] = int(archive["sizeBytes"])
     return attributes
 
@@ -2221,8 +2073,7 @@ def _vortex_mod_storage_fingerprint(record: dict[str, Any]) -> str:
     mo2 = extensions.get("mo2") if isinstance(extensions.get("mo2"), dict) else {}
     vortex = extensions.get("vortex") if isinstance(extensions.get("vortex"), dict) else {}
     provenance = vortex.get("provenance") if isinstance(vortex.get("provenance"), dict) else {}
-    source_folder = (mo2.get("sourceFolderName") or provenance.get("sourceInstallationPath")
-                     or provenance.get("vortexModKey") or "")
+    source_folder = (mo2.get("sourceFolderName") or provenance.get("sourceInstallationPath") or "")
     identity = {
         "name": str(record.get("name") or "").strip().casefold(),
         "version": str(record.get("version") or "").strip().casefold(),
@@ -2243,7 +2094,7 @@ def _allocate_vortex_mod_storage_key(
     existing_mods: dict[str, Any],
     new_mods: dict[str, Any],
     reserved_keys: set[str] | None = None,
-) -> tuple[str, str | None, None]:
+) -> tuple[str, str | None]:
     """Allocate a free Vortex storage key without identifying/reusing a mod.
 
     The configured Mod Matching rules are the only authority for reusing an
@@ -2251,15 +2102,14 @@ def _allocate_vortex_mod_storage_key(
     A deterministic fingerprint may be included in a newly allocated key, but
     is never compared with an existing record and never grants reuse permission.
 
-    Returns ``(key, collision_fingerprint, None)``.  The third tuple member is
-    retained as ``None`` for compatibility with the earlier private helper API.
+    Returns ``(key, collision_fingerprint)``.
     """
     occupied = {
         str(key).casefold()
         for key in (*existing_mods.keys(), *new_mods.keys(), *(reserved_keys or set()))
     }
     if base_key.casefold() not in occupied:
-        return base_key, None, None
+        return base_key, None
 
     fingerprint = _vortex_mod_storage_fingerprint(record)
     identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
@@ -2286,7 +2136,7 @@ def _allocate_vortex_mod_storage_key(
 
     for candidate in candidates:
         if candidate.casefold() not in occupied:
-            return candidate, fingerprint, None
+            return candidate, fingerprint
 
     raise DirectVortexMigrationError(
         f"Could not allocate a unique Vortex storage key for {record.get('name')!r} "
@@ -2363,9 +2213,13 @@ def _merge_selected_vortex_metadata(
     if "mvtbMo2PrioritySnapshots" in incoming and transfer_selection.get("profile_membership", True):
         metadata_fields.append("mvtbMo2PrioritySnapshots")
     if transfer_selection.get("archive", True):
-        metadata_fields.extend(("fileMD5", "fileSize"))
-    if transfer_selection.get("fomod", True):
-        metadata_fields.append("installerChoices")
+        metadata_fields.append("fileMD5")
+        if transfer_selection.get("calculate_archive_file_size", True):
+            metadata_fields.append("fileSize")
+    # installerChoices is intentionally excluded here. Its numeric indexes are
+    # bound to the exact target ModuleConfig.xml and must be regenerated only
+    # after the destination archive has been located and verified. Copying the
+    # source Vortex payload here would silently reuse stale source indexes.
     for field in metadata_fields:
         if field in incoming and incoming[field] not in (None, ""):
             if field == "mvtbMo2PrioritySnapshots":
@@ -2405,11 +2259,194 @@ def _merge_selected_vortex_metadata(
         # MO2 mod cannot leave a stale custom type on a reused Vortex record.
         updated["type"] = incoming_mod_type_id
     elif not isinstance(updated.get("type"), str):
-        # Repair legacy Bridge-created records with JSON null or any other
-        # non-string value. Vortex's native default type is the empty-string ID;
-        # leave all valid existing string IDs alone.
+        # Vortex's native default type ID is the empty string. Repair malformed
+        # records even when type transfer is disabled, but preserve valid IDs.
         updated["type"] = ""
     return updated
+
+
+def _apply_vortex_native_fomod_choices_for_verified_archive(
+    source_record: dict[str, Any],
+    target_record: dict[str, Any],
+    archive_mapping: dict[str, Any],
+    logger: logging.Logger,
+    *,
+    convert_vortex_fomod_to_mo2_plus: bool = False,
+) -> dict[str, Any]:
+    """Write Vortex-native choices only after the destination archive is verified.
+
+    ``installerChoices`` contains numeric indexes into the destination archive's
+    ModuleConfig.xml. The source payload is therefore never copied verbatim.
+    Instead, the existing name-based converter resolves the complete source
+    selection against the exact destination archive and derives fresh indexes.
+    Any missing, partial, ambiguous, or unverified input leaves the target's
+    existing installerChoices untouched.
+    """
+    source_fomod = source_record.get("fomod") if isinstance(source_record.get("fomod"), dict) else None
+    if source_fomod is None:
+        return {"status": "skipped", "reason": "source_fomod_metadata_unavailable"}
+    state = str(source_fomod.get("selectionState") or "").strip().casefold()
+    if state not in {"known", "complete"}:
+        return {"status": "skipped", "reason": "source_fomod_selection_not_complete", "sourceSelectionState": state or "unknown"}
+
+    raw_target_path = archive_mapping.get("targetPath")
+    if not isinstance(raw_target_path, str) or not raw_target_path.strip():
+        return {"status": "skipped", "reason": "verified_destination_archive_path_unavailable"}
+    target_archive = Path(raw_target_path).expanduser()
+    try:
+        if target_archive.is_symlink():
+            return {"status": "skipped", "reason": "destination_archive_is_symlink"}
+        target_archive = target_archive.resolve(strict=True)
+        if not target_archive.is_file():
+            return {"status": "skipped", "reason": "destination_archive_not_regular_file"}
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "skipped", "reason": "destination_archive_unavailable"}
+
+    try:
+        from .fomod_reconstruction import read_fomod_module_config_identity
+        target_identity = read_fomod_module_config_identity(target_archive, logger)
+    except Exception as exc:
+        logger.warning("Could not identify destination FOMOD configuration for %s: %s", target_archive, exc)
+        return {"status": "skipped", "reason": "destination_module_config_identity_check_failed"}
+    if target_identity.get("moduleConfigIdentityState") != "verified":
+        return {
+            "status": "skipped",
+            "reason": str(target_identity.get("moduleConfigIdentityReason") or "destination_module_config_unverified"),
+            "destinationModuleConfigIdentityState": target_identity.get("moduleConfigIdentityState"),
+        }
+
+    source_sha = str(source_fomod.get("moduleConfigSha256") or "").strip().casefold()
+    target_sha = str(target_identity.get("moduleConfigSha256") or "").strip().casefold()
+    if source_sha and re.fullmatch(r"[0-9a-f]{64}", source_sha) and source_sha != target_sha:
+        return {
+            "status": "skipped",
+            "reason": "source_and_destination_module_config_identity_mismatch",
+            "sourceModuleConfigSha256": source_sha,
+            "destinationModuleConfigSha256": target_sha,
+        }
+
+    try:
+        from .vortex_archive_installer import build_vortex_native_fomod_choices
+        native_choices, reason = build_vortex_native_fomod_choices(source_fomod, target_archive, logger)
+    except Exception as exc:
+        native_choices, reason = None, f"native_fomod_conversion_failed:{type(exc).__name__}"
+        logger.warning("Could not convert saved FOMOD selections for Vortex archive %s: %s", target_archive, exc)
+    if native_choices is None:
+        return {
+            "status": "skipped",
+            "reason": str(reason or "native_fomod_conversion_unresolved"),
+            "destinationModuleConfigSha256": target_sha,
+        }
+
+    attributes = target_record.get("attributes") if isinstance(target_record.get("attributes"), dict) else {}
+    target_record["attributes"] = attributes
+    attributes["installerChoices"] = deepcopy(native_choices)
+
+    # Keep an idempotent MO2 FOMOD Plus representation next to the native
+    # Vortex installerChoices. This is MMT-owned metadata, not a Vortex-native
+    # installer field; it is bound to the exact verified destination archive.
+    plus_payload = source_fomod.get("rawMO2Selection")
+    plus_source = str(source_fomod.get("selectionSource") or "").casefold()
+    plus_report: dict[str, Any] | None = None
+    current_raw_vortex_choices = source_fomod.get("rawVortexChoices")
+    if (isinstance(plus_payload, dict) and isinstance(plus_payload.get("steps"), list)
+            and isinstance(current_raw_vortex_choices, dict)):
+        # Compare the choices themselves: data which came from MO2 or was kept
+        # from an earlier transfer has no fingerprint of the Vortex choices.
+        from .fomod_matching import plus_data_is_outdated
+        if plus_data_is_outdated(plus_payload, current_raw_vortex_choices, target_archive):
+            logger.warning(
+                "Ignoring stale MO2 FOMOD Plus conversion because the source Vortex installerChoices changed: mod=%s",
+                source_record.get("name") or source_record.get("id") or "unknown",
+            )
+            plus_payload = None
+            plus_source = ""
+    plus_status = "already_present" if isinstance(plus_payload, dict) and isinstance(plus_payload.get("steps"), list) else "not_available"
+    if plus_status != "already_present" and convert_vortex_fomod_to_mo2_plus:
+        raw_vortex = source_fomod.get("rawVortexChoices")
+        try:
+            if isinstance(raw_vortex, dict):
+                from .fomod_conversion import convert_vortex_choices_to_mo2_fomod_plus
+                plus_payload, plus_report = convert_vortex_choices_to_mo2_fomod_plus(
+                    raw_vortex, target_archive, logger,
+                )
+            else:
+                from .companion import _native_fomod_plus_payload
+                plus_payload = _native_fomod_plus_payload(source_fomod)
+                plus_report = {
+                    "status": "converted" if isinstance(plus_payload, dict) else "skipped",
+                    "source": "normalized_or_reconstructed_fomod_selection",
+                    "moduleConfigSha256": target_sha,
+                    **({} if isinstance(plus_payload, dict) else {"reason": "normalized_fomod_plus_payload_unavailable"}),
+                }
+            plus_status = str((plus_report or {}).get("status") or "skipped")
+            if plus_status == "converted":
+                plus_source = (
+                    "vortex_fomod_plus_conversion" if isinstance(raw_vortex, dict)
+                    else "reconstructed_fomod_plus"
+                )
+        except (OSError, RuntimeError, ValueError, TypeError) as conversion_exc:
+            plus_status = "skipped"
+            plus_report = {"status": "skipped", "reason": str(conversion_exc) or type(conversion_exc).__name__}
+    if isinstance(plus_payload, dict) and isinstance(plus_payload.get("steps"), list):
+        source_module_sha = str(source_fomod.get("moduleConfigSha256") or "").casefold()
+        source_archive = source_record.get("archive") if isinstance(source_record.get("archive"), dict) else {}
+        source_archive_name = Path(str(source_archive.get("fileName") or "").replace("\\", "/")).name.casefold()
+        source_archive_size = source_archive.get("sizeBytes")
+        archive_provenance_matches = bool(
+            source_module_sha and source_module_sha == target_sha
+        ) or bool(
+            source_archive_name and source_archive_name == target_archive.name.casefold()
+            and isinstance(source_archive_size, int) and not isinstance(source_archive_size, bool)
+            and source_archive_size == target_archive.stat().st_size
+        )
+        if plus_source == "vortex_fomod_plus_conversion" and not archive_provenance_matches:
+            logger.warning(
+                "Did not persist converted Vortex FOMOD Plus data because the source archive identity could not be tied to the verified target archive: mod=%s",
+                source_record.get("name") or source_record.get("id") or "unknown",
+            )
+            plus_payload = None
+            plus_status = "skipped"
+        if plus_payload is None:
+            pass
+        else:
+            existing_plus = attributes.get("mvtbFomodPlusData")
+            existing_payload = (existing_plus.get("payload") if isinstance(existing_plus, dict) else None)
+            existing_sha = str(existing_plus.get("moduleConfigSha256") or "").casefold() if isinstance(existing_plus, dict) else ""
+            if (isinstance(existing_payload, dict) and existing_payload.get("steps")
+                    and existing_sha == target_sha and existing_payload == plus_payload):
+                plus_status = "already_present"
+            else:
+                attributes["mvtbFomodPlusData"] = {
+                    "schemaVersion": 1,
+                    "format": "mo2-fomod-plus",
+                    "payload": deepcopy(plus_payload),
+                    "moduleConfigSha256": target_sha,
+                    "moduleConfigPath": target_identity.get("moduleConfigPath"),
+                    "archiveFileName": target_archive.name,
+                    "archiveSizeBytes": target_archive.stat().st_size,
+                    "source": ("vortex-fomod-conversion" if plus_source not in {"fomod_plus_meta_ini", "reconstructed_fomod_plus"}
+                               else plus_source),
+                }
+                plus_status = "written"
+    logger.info(
+        "Vortex native installerChoices written with MO2 FOMOD Plus preservation status=%s: mod=%s",
+        plus_status, source_record.get("name") or source_record.get("id") or "unknown",
+    )
+    logger.info(
+        "Generated Vortex-native installerChoices from the normalized FOMOD selection using the verified destination ModuleConfig.xml: mod=%s archive=%s moduleConfigSha256=%s",
+        source_record.get("name") or source_record.get("id") or "unknown",
+        target_archive.name, target_sha,
+    )
+    return {
+        "status": "written",
+        "targetArchivePath": str(target_archive),
+        "destinationModuleConfigSha256": target_sha,
+        "sourceModuleConfigIdentityCompared": bool(source_sha and re.fullmatch(r"[0-9a-f]{64}", source_sha)),
+        "installerChoices": deepcopy(native_choices),
+        "mo2FomodPlusDataStatus": plus_status,
+        "mo2FomodPlusConversion": deepcopy(plus_report),
+    }
 
 
 def _vortex_archive_id(existing_ids: set[str]) -> str:
@@ -2494,6 +2531,103 @@ def _vortex_expected_value_matches(expected: Any, actual: Any) -> bool:
                 return False
         return True
     return expected == actual
+
+
+def _vortex_target_archive(
+    state: dict[str, Any], game_id: str, mod_record: dict[str, Any], downloads: dict[str, Any],
+) -> tuple[Path | None, dict[str, Any]]:
+    """Find the download archive an installed Vortex mod was made from."""
+    attributes = mod_record.get("attributes") if isinstance(mod_record.get("attributes"), dict) else {}
+    archive_id = (
+        mod_record.get("archiveId") or mod_record.get("downloadId")
+        or attributes.get("archiveId") or attributes.get("downloadId")
+    )
+    download = downloads.get(str(archive_id)) if archive_id not in (None, "") else None
+    return _resolve_vortex_download_archive(
+        state, mod_record, download if isinstance(download, dict) else {}, None, game_id,
+    )
+
+
+def _vortex_target_fomod_for_matching(
+    state: dict[str, Any], target_user_data_root: Path, game_id: str,
+    mod_id: str, mod_record: dict[str, Any], downloads: dict[str, Any],
+    logger: logging.Logger, *, require_module_config_identity: bool = False,
+) -> dict[str, Any] | None:
+    """Read a target Vortex FOMOD choice or conservatively reconstruct it.
+
+    Prefer Vortex's persisted installerChoices. If they are absent or partial,
+    resolve the mod's own staging folder and linked original download archive.
+    Reconstruction is read-only and only becomes authoritative when it returns
+    a complete known selection or proves the archive has no FOMOD installer.
+    """
+    attributes = mod_record.get("attributes") if isinstance(mod_record.get("attributes"), dict) else {}
+    raw_choices = attributes.get("installerChoices")
+    if isinstance(raw_choices, str):
+        try:
+            raw_choices = json.loads(raw_choices)
+        except (TypeError, ValueError):
+            raw_choices = None
+    try:
+        saved = _normalize_installer_choices(raw_choices, None)
+    except Exception as exc:
+        logger.debug("Could not normalize saved Vortex FOMOD choices for %s: %s", mod_id, exc)
+        saved = None
+    saved_is_complete = (
+        isinstance(saved, dict)
+        and str(saved.get("selectionState") or "").casefold() in {"known", "complete"}
+    )
+    if saved_is_complete and not require_module_config_identity:
+        return saved
+
+    archive_path, archive_diagnostics = _vortex_target_archive(state, game_id, mod_record, downloads)
+    installation_path = attributes.get("installationPath") or mod_record.get("installationPath") or mod_record.get("id") or mod_id
+    staging_folder = resolve_vortex_mod_staging_folder(
+        state, target_user_data_root, game_id, str(installation_path),
+    )
+    if archive_path is None:
+        logger.debug(
+            "Vortex target FOMOD archive unavailable: mod=%s archive_reason=%s",
+            mod_id, archive_diagnostics.get("reason"),
+        )
+        return saved
+    if saved_is_complete and require_module_config_identity:
+        try:
+            from .fomod_reconstruction import read_fomod_module_config_identity
+            enriched = deepcopy(saved)
+            enriched.update(read_fomod_module_config_identity(archive_path, logger))
+            return enriched
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+            logger.warning("Could not verify target Vortex ModuleConfig.xml identity for %s: %s", mod_id, exc)
+            return saved
+    if staging_folder is None:
+        logger.debug(
+            "Vortex target FOMOD reconstruction unavailable: mod=%s archive_reason=%s staging_resolved=%s",
+            mod_id, archive_diagnostics.get("reason"), False,
+        )
+        return saved
+    try:
+        from .fomod_reconstruction import reconstruct_fomod_from_installed_files
+        from .fomod_runtime_context import make_vortex_runtime_context_provider
+        profile_settings = state.get("settings", {}).get("profiles", {}) if isinstance(state.get("settings"), dict) else {}
+        selected_profile_id = str(profile_settings.get("activeProfileId") or "").strip() or None
+        runtime_context_provider = make_vortex_runtime_context_provider(
+            state, target_user_data_root, game_id, logger,
+            profile_id=selected_profile_id,
+        )
+        reconstructed = reconstruct_fomod_from_installed_files(
+            staging_folder, archive_path, logger,
+            runtime_context_provider=runtime_context_provider,
+        )
+    except OperationCancelled:
+        raise
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+        logger.warning("Could not reconstruct Vortex target FOMOD selection for %s from %s: %s",
+                       mod_id, archive_path.name, exc)
+        return saved
+    state_value = str(reconstructed.get("selectionState") or "").casefold()
+    if state_value in {"known", "not_applicable"}:
+        return reconstructed
+    return saved if saved is not None else reconstructed
 
 
 def _resolve_vortex_download_root(
@@ -2654,6 +2788,95 @@ def _find_vortex_download_archive(
             return None, "ambiguous_case_insensitive_archive_filename"
     return None, "source_archive_file_not_found"
 
+
+
+def _resolve_source_archive_for_native_install(
+    record: dict[str, Any],
+    source_manager: str,
+    downloads_directory: Path | None,
+    game_id: str,
+    logger: logging.Logger,
+) -> tuple[Path | None, dict[str, Any]]:
+    """Resolve one source archive using the source record's IDs and filename.
+
+    This is archive enrichment after the configured Mod Matching decision; it
+    never creates or changes a destination mod identity.
+    """
+    archive_record = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+    identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+    attributes, download_metadata = _vortex_source_metadata(record)
+    mod_info = download_metadata.get("modInfo") if isinstance(download_metadata.get("modInfo"), dict) else {}
+    meta = mod_info.get("meta") if isinstance(mod_info.get("meta"), dict) else {}
+    details = meta.get("details") if isinstance(meta.get("details"), dict) else {}
+
+    mod_id = str(
+        identifiers.get("nexusModId") or archive_record.get("modId")
+        or details.get("modId") or meta.get("modId") or attributes.get("modId") or ""
+    ).strip()
+    file_id = str(
+        identifiers.get("nexusFileId") or archive_record.get("fileId")
+        or details.get("fileId") or meta.get("fileId") or attributes.get("fileId") or ""
+    ).strip()
+    filename = (
+        archive_record.get("fileName") or archive_record.get("filename")
+        or download_metadata.get("localPath") or attributes.get("fileName")
+        or meta.get("fileName")
+    )
+    filename = Path(str(filename or "").replace("\\", "/")).name if filename else ""
+    details_out: dict[str, Any] = {
+        "sourceFileName": filename or None,
+        "nexusModId": mod_id or None,
+        "nexusFileId": file_id or None,
+        "lookupDirectory": str(downloads_directory) if downloads_directory else None,
+        "sourceManager": source_manager,
+    }
+    if not filename:
+        details_out["lookupStatus"] = "archive_filename_missing"
+        return None, details_out
+
+    if source_manager == "mo2":
+        try:
+            from .mo2_archive_installer import find_mo2_download_archive
+            archive_lookup_record = deepcopy(record)
+            archive_lookup_record["archive"] = {**archive_record, "fileName": filename}
+            archive_path = find_mo2_download_archive(downloads_directory, archive_lookup_record, logger)
+        except Exception as exc:
+            logger.warning("MO2 source archive lookup failed for %s: %s", record.get("name") or filename, exc)
+            archive_path = None
+        details_out["lookupStatus"] = "mo2_meta_ids_and_filename" if archive_path else "mo2_archive_missing_or_identity_mismatch"
+    else:
+        # The preserved Vortex download metadata may carry the ID pair. When it
+        # does, reject disagreement before accepting the exact physical filename.
+        download_mod_id = str(details.get("modId") or meta.get("modId") or "").strip()
+        download_file_id = str(details.get("fileId") or meta.get("fileId") or "").strip()
+        if mod_id and download_mod_id and mod_id != download_mod_id:
+            details_out["lookupStatus"] = "vortex_download_mod_id_mismatch"
+            return None, details_out
+        if file_id and download_file_id and file_id != download_file_id:
+            details_out["lookupStatus"] = "vortex_download_file_id_mismatch"
+            return None, details_out
+        archive_path, status = _find_vortex_download_archive(
+            downloads_directory, {**archive_record, "fileName": filename},
+            download_metadata, game_id,
+        )
+        details_out["lookupStatus"] = status
+        if archive_path and mod_id and file_id and (download_mod_id or download_file_id):
+            details_out["lookupStatus"] = status + "_ids_consistent"
+    if archive_path is None:
+        return None, details_out
+    try:
+        candidate_path = archive_path.expanduser()
+        if candidate_path.is_symlink():
+            raise OSError("Archive path is a symbolic link")
+        resolved = candidate_path.resolve(strict=True)
+        if not resolved.is_file():
+            raise OSError("Archive is not a regular file")
+    except (OSError, RuntimeError, ValueError) as exc:
+        details_out["lookupStatus"] = "archive_path_not_safe"
+        details_out["lookupError"] = str(exc)
+        return None, details_out
+    details_out["archivePath"] = str(resolved)
+    return resolved, details_out
 
 def _materialize_source_archive_for_vortex(
     source_root: Path, target_download_root: Path | None, game_id: str,
@@ -3126,6 +3349,44 @@ def _updated_existing_download_version(
     return updated
 
 
+def _row_of_same_download(
+    rows: dict[str, Any], mod_key: str, game_id: str, download: dict[str, Any],
+) -> str | None:
+    """Return the ID of a row which already describes the file of this new row.
+
+    Vortex keeps one row per file; all variants of a mod share it. Several rows
+    for one file show the same version several times in its mod list. A queued
+    row has no file yet, so it is shared with a queued row only.
+    """
+    def file_name(row: dict[str, Any]) -> str:
+        return str(row.get("localPath") or "").replace("\\", "/").strip("/").casefold()
+
+    def rank(archive_id: str) -> tuple[bool, bool, str]:
+        row = rows[archive_id]
+        owner = row.get("installed") if isinstance(row.get("installed"), dict) else {}
+        info = row.get("modInfo") if isinstance(row.get("modInfo"), dict) else {}
+        nexus = info.get("nexus") if isinstance(info.get("nexus"), dict) else {}
+        ids = nexus.get("ids") if isinstance(nexus.get("ids"), dict) else {}
+        return str(owner.get("modId") or "") != mod_key, not ids.get("fileId"), archive_id
+
+    queued = download["state"] == "queued"
+    same = [
+        archive_id for archive_id, row in rows.items()
+        if isinstance(row, dict) and file_name(row) and file_name(row) == file_name(download)
+        and isinstance(row.get("game"), list) and row["game"] and str(row["game"][0]) == game_id
+        and (row.get("state") == "queued" or not queued)
+    ]
+    return min(same, key=rank) if same else None
+
+
+def _fill_missing(target: dict[str, Any], source: dict[str, Any]) -> None:
+    for key, value in source.items():
+        if target.get(key) in (None, "", {}):
+            target[key] = deepcopy(value)
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            _fill_missing(target[key], value)
+
+
 def _attach_download_metadata(record: dict[str, Any], mod_key: str, game_id: str,
                               timestamp_ms: int, existing_downloads: dict[str, Any],
                               new_downloads: dict[str, Any], used_ids: set[str],
@@ -3207,15 +3468,32 @@ def _attach_download_metadata(record: dict[str, Any], mod_key: str, game_id: str
             archive_id, mod_key,
         )
         archive_id = ""
-    if not archive_id or archive_id in used_ids:
-        archive_id = _vortex_archive_id(used_ids)
-    else:
-        used_ids.add(archive_id)
-    new_downloads[archive_id] = _build_vortex_download_record(
+    download = _build_vortex_download_record(
         record, mod_key, game_id, timestamp_ms, archive_id, transfer_selection,
         archive_materialization=archive_materialization,
         archive_placeholder=archive_placeholder,
     )
+    if archive_placeholder or archive_materialization is not None:
+        rows = {**existing_downloads, **(updated_downloads or {}), **new_downloads}
+        shared_id = _row_of_same_download(rows, mod_key, game_id, download)
+        if shared_id is not None:
+            shared = _associate_preselected_vortex_download_row(rows[shared_id], mod_key, game_id)
+            _fill_missing(shared, download)
+            if archive_materialization is not None:
+                shared = _finalize_existing_vortex_download_row(
+                    shared, Path(archive_materialization["targetPath"]), archive_materialization)
+            if shared_id in new_downloads:
+                new_downloads[shared_id] = shared
+            elif updated_downloads is not None:
+                updated_downloads[shared_id] = shared
+            logger.info("Reused the Vortex download row of the same file: mod=%s archiveId=%s file=%s",
+                        mod_key, shared_id, shared.get("localPath"))
+            return shared_id
+    if not archive_id or archive_id in used_ids:
+        archive_id = _vortex_archive_id(used_ids)
+    else:
+        used_ids.add(archive_id)
+    new_downloads[archive_id] = download
     return archive_id
 
 
@@ -3230,10 +3508,8 @@ def _preserved_rule_vortex_key(record: dict[str, Any]) -> str | None:
     provenance = vortex.get("provenance") if isinstance(vortex.get("provenance"), dict) else {}
     identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
     other = identifiers.get("other") if isinstance(identifiers.get("other"), dict) else {}
-    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     value = (vortex.get("vortexModKey") or provenance.get("vortexModKey")
-             or other.get("vortexModKey") or identifiers.get("vortexModKey")
-             or metadata.get("vortexModKey"))
+             or other.get("vortexModKey") or other.get("modId"))
     text = str(value or "").strip()
     return text or None
 
@@ -3250,8 +3526,9 @@ def _vortex_source_file_conflict_pairs(
     ``fileConflictAnalysis`` is calculated from active staged-file inventories.
     When a current deployment manifest is available for the selected active
     profile, its per-file source owner is preferred. Otherwise only complete,
-    consistent explicit ``fileOverrides`` can establish a global order. Never
-    infer a direction from alphabetical order or mere file overlap.
+    consistent explicit ``fileOverrides`` can establish a global order. The
+    shared explicit-file-winner evidence classifier validates the pair counts.
+    Never infer a direction from alphabetical order or mere file overlap.
 
     Each returned tuple is ``(winner_source_ref, loser_source_ref)``. Source
     Vortex keys are used only to resolve the source records in this bundle;
@@ -3289,67 +3566,31 @@ def _vortex_source_file_conflict_pairs(
         if item.get("inventoryComplete") is not True:
             skipped_incomplete += 1
             continue
-        try:
-            shared = int(item.get("sharedFileCount", 0) or 0)
-            left_wins = int(item.get("leftWinsCount", 0) or 0)
-            right_wins = int(item.get("rightWinsCount", 0) or 0)
-            both = int(item.get("bothOverrideCount", 0) or 0)
-            unresolved = int(item.get("unresolvedCount", 0) or 0)
-            left_deployed = int(item.get("leftDeploymentWinsCount", 0) or 0)
-            right_deployed = int(item.get("rightDeploymentWinsCount", 0) or 0)
-            deployment_unresolved = int(item.get("deploymentUnresolvedCount", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
+        # Prefer per-file deployment ownership only for the selected, currently
+        # deployed profile. Otherwise require a complete, consistent set of
+        # explicit fileOverrides. Both proof paths are classified by the same
+        # manager-neutral evidence contract used by the Vortex -> MO2 sorter.
+        winner_evidence, evidence_source = select_explicit_file_winner_evidence(
+            item, deployment_evidence_available=file_conflict_analysis.get("deploymentEvidenceAvailable") is True,
+        )
+        if winner_evidence.get("status") != "resolved":
             skipped_mixed += 1
             continue
-        if shared <= 0:
-            continue
-
-        # When the selected source profile is the currently deployed profile,
-        # vortex.deployment.json is stronger evidence than fileOverrides: it
-        # records which source actually supplied every deployed relative path.
-        # Use it only when every shared path belongs to exactly one endpoint.
-        # A mixed/third-party/merged winner must never be flattened to a global
-        # order, even if the remaining explicit overrides happen to look tidy.
-        if file_conflict_analysis.get("deploymentEvidenceAvailable") is True:
-            if left_deployed == shared and right_deployed == 0 and deployment_unresolved == 0:
-                winner_key = str(item.get("leftVortexModId") or "").strip()
-                loser_key = str(item.get("rightVortexModId") or "").strip()
-                deployment_winner_pairs += 1
-            elif right_deployed == shared and left_deployed == 0 and deployment_unresolved == 0:
-                winner_key = str(item.get("rightVortexModId") or "").strip()
-                loser_key = str(item.get("leftVortexModId") or "").strip()
-                deployment_winner_pairs += 1
-            elif left_deployed or right_deployed or deployment_unresolved:
-                skipped_mixed += 1
-                continue
-            elif left_wins == shared and right_wins == 0 and both == 0 and unresolved == 0:
-                # Manifest has no owner data for this pair; explicit and
-                # complete per-file user overrides remain valid evidence.
-                winner_key = str(item.get("leftVortexModId") or "").strip()
-                loser_key = str(item.get("rightVortexModId") or "").strip()
-                override_winner_pairs += 1
-            elif right_wins == shared and left_wins == 0 and both == 0 and unresolved == 0:
-                winner_key = str(item.get("rightVortexModId") or "").strip()
-                loser_key = str(item.get("leftVortexModId") or "").strip()
-                override_winner_pairs += 1
-            else:
-                skipped_mixed += 1
-                continue
-        elif left_wins == shared and right_wins == 0 and both == 0 and unresolved == 0:
-            winner_key = str(item.get("leftVortexModId") or "").strip()
-            loser_key = str(item.get("rightVortexModId") or "").strip()
-            override_winner_pairs += 1
-        elif right_wins == shared and left_wins == 0 and both == 0 and unresolved == 0:
-            winner_key = str(item.get("rightVortexModId") or "").strip()
-            loser_key = str(item.get("leftVortexModId") or "").strip()
-            override_winner_pairs += 1
+        if evidence_source == "deployment":
+            deployment_winner_pairs += 1
         else:
-            # Mixed winners, ties and unresolved files cannot be compressed
-            # into one global before/after relationship.
-            skipped_mixed += 1
-            continue
-        winner_refs = refs_by_vortex_key.get(winner_key, [])
-        loser_refs = refs_by_vortex_key.get(loser_key, [])
+            override_winner_pairs += 1
+
+        def side_refs(side: str) -> list[str]:
+            # Transfer packages name package refs; direct state data uses Vortex keys.
+            source_ref = str(item.get(f"{side}ModRef") or "").strip()
+            if source_ref:
+                return [source_ref] if source_ref in active_mapped else []
+            return refs_by_vortex_key.get(str(item.get(f"{side}VortexModId") or "").strip(), [])
+
+        winner_side = winner_evidence.get("winnerSide")
+        winner_refs = side_refs("left" if winner_side == "left" else "right")
+        loser_refs = side_refs("right" if winner_side == "left" else "left")
         if len(winner_refs) != 1 or len(loser_refs) != 1:
             if not winner_refs or not loser_refs:
                 skipped_unmapped += 1
@@ -3539,7 +3780,7 @@ def _build_mo2_overwrite_analysis(
                         "targetMappingStatus": mapping_status,
                         "relationship": "winner_overwrites_loser",
                         "vortexRuleStatus": (
-                            "pending" if mapping_status == "mapped" else
+                            "pending_target_staging_scan" if mapping_status == "mapped" else
                             "same_target_mapping" if mapping_status == "both_sources_map_to_same_target" else
                             "unresolved_target_mapping"
                         ),
@@ -3642,10 +3883,9 @@ def _build_mo2_overwrite_analysis(
         "priorityStatus": "ambiguous" if ambiguous_files else "complete",
         "orderingAuthority": "MO2 numeric left-pane priority",
         "interpretation": (
-            "For every same-path collision, the mod with the larger numeric MO2 priority is the winner. "
-            "The report records the full shared relative path, all source mods and whether each matched Vortex staging folder was reused unchanged or staged from MO2 in this run. "
-            "Pairs with missing or duplicate priorities are reported but do not create Vortex ordering rules. "
-            "Where an existing Vortex folder was reused unchanged, overwrite evidence describes MO2 source content and is not a byte-for-byte verification of that existing Vortex folder."
+            "This source-side scan is diagnostic evidence only. The larger numeric MO2 priority is the proposed winner for a same-path source collision, but no Vortex ordering rule is created from this scan. "
+            "Final Variant-2 relationships are generated only after installation by independently scanning the actual destination Vortex staging folders, and are stored in the selected profile's MMT relationship feature. "
+            "Pairs with missing or duplicate priorities remain ineligible; incomplete or ambiguous destination staging inventories fail closed."
         ),
         "scannedMods": int(stats.get("scannedMods", len(ordered_entries))),
         "modsWithoutSourceFolder": list(stats.get("modsWithoutSourceFolder") or []),
@@ -3982,11 +4222,7 @@ def _preserved_rule_reference_pointers(rule: dict[str, Any]) -> list[str]:
         reference = {"id": reference}
     reference = reference if isinstance(reference, dict) else {}
     pointers: list[str] = []
-    for container, fields in (
-        (reference, ("idHint", "id", "modId", "modRef", "referenceId")),
-        (payload, ("idHint", "referenceId", "modId", "modRef")),
-        (rule, ("idHint", "referenceId", "modId", "modRef")),
-    ):
+    for container, fields in ((reference, ("idHint", "id")),):
         for field in fields:
             value = container.get(field)
             candidate = str(value).strip() if isinstance(value, (str, int)) else ""
@@ -4038,7 +4274,6 @@ def _manifest_record_rule_target_descriptor(record: dict[str, Any]) -> dict[str,
             "archive_filename": "MO2 manifest.archive.fileName / extensions.vortex.downloadMetadata",
             "nexus_mod_id": "MO2 manifest.identifiers.nexusModId / Vortex modAttributes.modId",
             "file_id": "MO2 manifest.identifiers.nexusFileId / Vortex modAttributes.fileId",
-            "vortex_mod_id": "preserved Vortex provenance / identifiers.other.vortexModKey",
         },
     }
 
@@ -4068,7 +4303,7 @@ def _enrich_rule_with_source_record_fallback(
 
 
 def _rewrite_preserved_rule_reference_id(rule: dict[str, Any], destination_id: str) -> None:
-    """Write the new Vortex key and keep any legacy pointer aliases in sync."""
+    """Write the destination Vortex key to the native reference fields."""
     payload = rule.get("rule") if isinstance(rule.get("rule"), dict) else rule
     reference = payload.get("reference") if isinstance(payload, dict) else None
     if isinstance(reference, (str, int)):
@@ -4078,14 +4313,10 @@ def _rewrite_preserved_rule_reference_id(rule: dict[str, Any], destination_id: s
         reference = {}
         payload["reference"] = reference
     reference["id"] = str(destination_id)
-    for field in ("idHint", "modId", "modRef", "referenceId"):
-        if field in reference:
-            reference[field] = str(destination_id)
-    for container in (payload, rule):
-        if isinstance(container, dict):
-            for field in ("idHint", "modId", "modRef", "referenceId"):
-                if field in container:
-                    container[field] = str(destination_id)
+    if "idHint" in reference:
+        reference["idHint"] = str(destination_id)
+    if "modRef" in reference:
+        reference["modRef"] = str(destination_id)
     # Bridge-only fields must never leak into Vortex's native modRules records.
     reference.pop("mvtbTargetDescriptor", None)
     reference.pop("mvtbTargetProfileMember", None)
@@ -4100,19 +4331,22 @@ def _set_preserved_rule_type(rule: dict[str, Any], value: str) -> None:
 
 
 def _map_preserved_vortex_rules(
-    records_by_ref: dict[str, dict[str, Any]], mod_id_by_ref: dict[str, str],
+    records_by_ref: dict[str, dict[str, Any]],
     new_mods: dict[str, Any], existing_mods: dict[str, Any],
     include_mod_rules: bool, logger: logging.Logger,
     active_source_refs: set[str],
     matching_context: ModMatchingContext,
+    *,
+    mod_mapping_by_ref: dict[str, dict[str, Any]],
     target_profile_mod_ids: set[str] | None = None,
     include_dependencies: bool = True,
-    include_requires_recommends: bool | None = None,
+    include_requires_recommends: bool = False,
     mo2_overwrite_edges: dict[tuple[str, str], set[str]] | None = None,
     mo2_overwrite_rule_conflicts: list[dict[str, Any]] | None = None,
-    mod_mapping_by_ref: dict[str, dict[str, Any]] | None = None,
     rule_rebuild_diagnostics: dict[str, Any] | None = None,
     restore_source_rules: bool = True,
+    preserve_existing_profile_scoped_rules: bool = False,
+    preserve_profile_scoped_conflict_rules: bool = False,
 ) -> tuple[int, int]:
     """Restore preserved Vortex relationships through the central target map.
 
@@ -4127,31 +4361,18 @@ def _map_preserved_vortex_rules(
     Original Vortex keys are never treated as destination keys and are never
     required to exist in the destination database.
     """
-    if include_requires_recommends is None:
-        # Compatibility for older helper callers. The production MO2 -> Vortex
-        # The production MO2 -> Vortex path supplies the user-selected value explicitly.
-        include_requires_recommends = bool(include_dependencies)
     if not include_mod_rules and not include_dependencies and not include_requires_recommends:
         return 0, 0
 
     added = skipped = 0
     rows = matching_context.rows
     active_refs = {str(value).strip() for value in active_source_refs if str(value).strip()}
-    if mod_mapping_by_ref is not None:
-        owner_mapping_items = []
-        for source_ref, mapping_entry in mod_mapping_by_ref.items():
-            target_value = mapping_entry.get("target") if isinstance(mapping_entry, dict) else None
-            target_key = str(target_value.get("storageKey") or "").strip() if isinstance(target_value, dict) else ""
-            if str(source_ref).strip() in active_refs and target_key:
-                owner_mapping_items.append((str(source_ref).strip(), target_key))
-    else:
-        # Compatibility for older direct helper callers. Production profile
-        # preparation always supplies the authoritative central mapping table.
-        owner_mapping_items = [
-            (str(ref).strip(), str(mod_id_by_ref.get(ref) or "").strip())
-            for ref in mod_id_by_ref
-            if str(ref).strip() in active_refs and str(mod_id_by_ref.get(ref) or "").strip()
-        ]
+    owner_mapping_items = []
+    for source_ref, mapping_entry in mod_mapping_by_ref.items():
+        target_value = mapping_entry.get("target") if isinstance(mapping_entry, dict) else None
+        target_key = str(target_value.get("storageKey") or "").strip() if isinstance(target_value, dict) else ""
+        if str(source_ref).strip() in active_refs and target_key:
+            owner_mapping_items.append((str(source_ref).strip(), target_key))
     mapped_source_refs = {source_ref for source_ref, _target_key in owner_mapping_items}
     endpoint_resolution_counts = {
         "resolvedByOriginalSourcePointer": 0,
@@ -4191,9 +4412,8 @@ def _map_preserved_vortex_rules(
                 active_vortex_key_refs.setdefault(vortex_key, set()).add(source_ref)
 
     def resolve_source_pointer(rule_value: dict[str, Any]) -> tuple[str | None, set[str], set[str]]:
-        # Use the same native-pointer precedence as Vortex -> MO2: idHint, then
-        # id, then legacy aliases. This pointer is only an index into the saved
-        # MO2 source manifest; it is not compared with destination Vortex keys.
+        # Use the native Vortex pointer precedence: idHint, then id. This
+        # pointer indexes the saved MO2 source manifest, never the destination.
         pointers = _preserved_rule_reference_pointers(rule_value)
         for pointer in pointers:
             active_matches = (
@@ -4401,6 +4621,7 @@ def _map_preserved_vortex_rules(
     }
 
     def mapped_target_for_existing_rule(rule_value: Any) -> str | None:
+        nonlocal historical_vortex_identity_resolutions
         if not isinstance(rule_value, dict):
             return None
         for pointer in _preserved_rule_reference_pointers(rule_value):
@@ -4410,6 +4631,8 @@ def _map_preserved_vortex_rules(
                 source_matches = {pointer}
             elif pointer in active_vortex_key_refs:
                 source_matches = set(active_vortex_key_refs.get(pointer, set()))
+                if len(source_matches) == 1:
+                    historical_vortex_identity_resolutions += 1
             elif pointer in all_source_refs or pointer in all_vortex_key_refs:
                 # A known but inactive/ambiguous historical identity is
                 # terminal, matching the same safe precedence used by the
@@ -4431,7 +4654,7 @@ def _map_preserved_vortex_rules(
 
     cleared_order_rules = 0
     cleared_dependency_rules = 0
-    cleared_legacy_identity_rules = 0
+    historical_vortex_identity_resolutions = 0
     for target_key in mapped_target_keys:
         target_record = new_mods.get(target_key)
         if not isinstance(target_record, dict):
@@ -4448,18 +4671,21 @@ def _map_preserved_vortex_rules(
             if mapped_reference_target is None:
                 kept_rules.append(existing_rule)
                 continue
-            is_legacy_alias = mapped_reference_target not in _preserved_rule_reference_pointers(existing_rule)
             if include_mod_rules and existing_type in (order_before_types | order_after_types):
-                cleared_order_rules += 1
-                if is_legacy_alias:
-                    cleared_legacy_identity_rules += 1
+                if preserve_existing_profile_scoped_rules:
+                    kept_rules.append(existing_rule)
+                else:
+                    cleared_order_rules += 1
+                continue
+            if preserve_existing_profile_scoped_rules and preserve_profile_scoped_conflict_rules and existing_type in {
+                "conflict", "conflicts", "incompatible",
+            }:
+                kept_rules.append(existing_rule)
                 continue
             if (existing_type in requires_recommends_types and include_requires_recommends) or (
                 existing_type in other_native_dependency_types and include_dependencies
             ):
                 cleared_dependency_rules += 1
-                if is_legacy_alias:
-                    cleared_legacy_identity_rules += 1
                 continue
             kept_rules.append(existing_rule)
         target_record["rules"] = kept_rules
@@ -4467,13 +4693,13 @@ def _map_preserved_vortex_rules(
         rule_rebuild_diagnostics.update({
             "oldTargetOrderRulesReplaced": cleared_order_rules,
             "oldTargetDependencyRulesReplaced": cleared_dependency_rules,
-            "oldTargetRulesResolvedThroughHistoricalVortexIdentity": cleared_legacy_identity_rules,
+            "oldTargetRulesResolvedThroughHistoricalVortexIdentity": historical_vortex_identity_resolutions,
             "mappedTargetModsRebuilt": len(mapped_target_keys),
         })
     if cleared_order_rules or cleared_dependency_rules:
         logger.info(
-            "Rebuilt selected Vortex rule families only for relationships whose owner and endpoint resolve into the central mapping table: removed_old_order_rules=%d removed_old_dependency_rules=%d resolved_via_historical_vortex_identity=%d mapped_target_mods=%d; external endpoints, unrelated rule types and unmapped mod records were retained",
-            cleared_order_rules, cleared_dependency_rules, cleared_legacy_identity_rules, len(mapped_target_keys),
+            "Rebuilt selected Vortex rule families only for relationships whose owner and endpoint resolve into the central mapping table: removed_old_order_rules=%d removed_old_dependency_rules=%d mapped_target_mods=%d; external endpoints, unrelated rule types and unmapped mod records were retained",
+            cleared_order_rules, cleared_dependency_rules, len(mapped_target_keys),
         )
 
     # Recreate the graph after targeted cleanup. Existing cycles logged above
@@ -4549,9 +4775,10 @@ def _map_preserved_vortex_rules(
             restore_source_dependencies,
         )
     if rule_rebuild_diagnostics is not None:
-        # Keep the legacy keys for consumers that used them to mean historical
-        # order-rule restoration; add explicit per-family fields so reports no
-        # longer imply that all source dependencies were discarded.
+        # Keep the older aggregate diagnostic key used by transfer summaries
+        # and callers, while exposing the more precise ordering-only field.
+        # Native dependency relations may still be restored for MO2 -> Vortex
+        # even when historical source ordering rules are intentionally ignored.
         rule_rebuild_diagnostics["sourceVortexRulesRestored"] = bool(restore_source_rules)
         rule_rebuild_diagnostics["sourceVortexRulesIgnoredByDirection"] = not bool(restore_source_rules)
         rule_rebuild_diagnostics["sourceVortexOrderRulesRestored"] = bool(restore_source_rules)
@@ -4599,6 +4826,12 @@ def _map_preserved_vortex_rules(
             rule = deepcopy(raw_rule)
             rule_type = _vortex_rule_type(rule)
             is_native_dependency = rule_type in native_dependency_types
+            if preserve_profile_scoped_conflict_rules and rule_type in {"conflict", "conflicts", "incompatible"}:
+                # These are retained in the MMT profile relationship layer for
+                # this imported profile. Writing them to persistent.mods[].rules
+                # would affect every Vortex profile that uses either mod.
+                skipped += 1
+                continue
             if rule_type in requires_recommends_types:
                 if not include_requires_recommends:
                     skipped += 1
@@ -4668,14 +4901,9 @@ def _map_preserved_vortex_rules(
                 # MO2 -> Vortex mapping. No second Mod Matching pass is needed.
                 matched_source_ref = pointer_source_ref
                 endpoint_resolution_counts["resolvedByOriginalSourcePointer"] += 1
-                mapping_entry = (mod_mapping_by_ref or {}).get(matched_source_ref)
-                if mapping_entry is not None:
-                    mapping_target = mapping_entry.get("target") if isinstance(mapping_entry.get("target"), dict) else {}
-                    mapped_target_key = str(mapping_target.get("storageKey") or "").strip()
-                else:
-                    # Backward compatibility for callers/tests that still pass
-                    # only the legacy projection and no central mapping table.
-                    mapped_target_key = str(mod_id_by_ref.get(matched_source_ref) or "").strip()
+                mapping_entry = mod_mapping_by_ref.get(matched_source_ref)
+                mapping_target = mapping_entry.get("target") if isinstance(mapping_entry, dict) and isinstance(mapping_entry.get("target"), dict) else {}
+                mapped_target_key = str(mapping_target.get("storageKey") or "").strip()
                 matching_context.log_dependency_rule_trace(
                         logger, direction="MO2 -> Vortex", owner=record.get("name") or mod_ref,
                         owner_target=target_key, rule_type=rule_type,
@@ -4741,14 +4969,9 @@ def _map_preserved_vortex_rules(
                     continue
 
                 matched_source_ref = str(candidates[0][0])
-                if mod_mapping_by_ref is not None:
-                    mapping_entry = mod_mapping_by_ref.get(matched_source_ref)
-                    mapping_target = mapping_entry.get("target") if isinstance(mapping_entry, dict) and isinstance(mapping_entry.get("target"), dict) else {}
-                    mapped_target_key = str(mapping_target.get("storageKey") or "").strip()
-                else:
-                    # Compatibility for older helper callers without the central
-                    # table; production never uses this legacy projection.
-                    mapped_target_key = str(mod_id_by_ref.get(matched_source_ref) or "").strip()
+                mapping_entry = mod_mapping_by_ref.get(matched_source_ref)
+                mapping_target = mapping_entry.get("target") if isinstance(mapping_entry, dict) and isinstance(mapping_entry.get("target"), dict) else {}
+                mapped_target_key = str(mapping_target.get("storageKey") or "").strip()
                 if mapped_target_key:
                     endpoint_resolution_counts["resolvedByDescriptorIntoCentralMap"] += 1
                 else:
@@ -4807,8 +5030,7 @@ def _map_preserved_vortex_rules(
                 skipped += 1
                 continue
 
-            # Keep all native/legacy pointer fields consistent with the new
-            # destination key so a later export cannot prefer an obsolete idHint.
+            # Keep the native pointer fields consistent with the destination key.
             _rewrite_preserved_rule_reference_id(rule, output_reference_key)
             target_rules = output_record.setdefault("rules", [])
 
@@ -5261,6 +5483,10 @@ def _build_dependency_source_audit(
             "blockedByOppositeRulePath": as_int(stats.get("blockedByOppositeRulePath")),
             "notInTargetProfile": as_int(stats.get("notInTargetProfile")),
             "unrepresented": as_int(stats.get("unrepresented")),
+            "profileScopedPendingPairs": as_int(stats.get("profileScopedPendingPairs")),
+            "profileScopedVariant2Created": as_int(stats.get("profileScopedVariant2Created")),
+            "variant1PairsSuppressed": as_int(stats.get("variant1PairsSuppressed")),
+            "notVerifiedInDestinationStaging": as_int(stats.get("notVerifiedInDestinationStaging")),
         },
         "pairs": deepcopy(pairs),
         "ambiguousFiles": deepcopy(overwrite.get("ambiguousFiles", [])) if isinstance(overwrite.get("ambiguousFiles"), list) else [],
@@ -5877,9 +6103,6 @@ def _vortex_mod_type_id(record: dict[str, Any]) -> str:
     explicit_type_id = vortex_extension.get("modTypeId")
     if isinstance(explicit_type_id, str) and explicit_type_id.strip():
         return explicit_type_id.strip()
-    legacy_type = record.get("modType")
-    if isinstance(legacy_type, str) and legacy_type.strip().casefold() == "dinput":
-        return "dinput"
     return ""
 
 
@@ -5914,6 +6137,9 @@ def _target_mod_version(record: dict[str, Any]) -> str | None:
 def _versions_differ_for_local_import(source_record: dict[str, Any], target_record: dict[str, Any]) -> bool:
     """Only report a mismatch when both managers provide comparable versions."""
     from .versioning import version_key
+    source_file = str((source_record.get("identifiers") or {}).get("nexusFileId") or "")
+    if source_file and source_file == str((target_record.get("attributes") or {}).get("fileId") or ""):
+        return False  # the same Nexus file; only the noted version is outdated
     source_version = _source_mod_version(source_record)
     target_version = _target_mod_version(target_record)
     source_key = version_key(source_version)
@@ -5945,6 +6171,41 @@ def _build_new_vortex_mod_record(
     }
 
 
+def _vortex_mod_label(key: Any, record: dict[str, Any]) -> str:
+    attributes = record.get("attributes") if isinstance(record.get("attributes"), dict) else {}
+    return str(attributes.get("customFileName") or attributes.get("logicalFileName") or attributes.get("name") or key)
+
+
+def _compare_planned_vortex_fomod(
+    record: dict[str, Any], candidates: list[tuple[str, Any]], state: dict[str, Any],
+    user_data: Path, game_id: str, downloads: dict[str, Any], logger: logging.Logger,
+) -> tuple[tuple[str, Any] | None, bool | None]:
+    """Compare the FOMOD choices like the import does.
+
+    Returns the installed mod and True (same choice), False (every candidate
+    has another choice) or None (unknown, or the mod has no FOMOD data).
+    """
+    source = record.get("fomod") if isinstance(record.get("fomod"), dict) else None
+    if source is None or normalize_fomod_for_comparison(source) is None:
+        return None, None
+    installed = [
+        item for item in candidates
+        if isinstance(item[1], dict) and item[1].get("mvtbTargetType") != "download_only"
+    ]
+    results: list[str] = []
+    for key, target in installed:
+        result = compare_fomod_selections(source, _vortex_target_fomod_for_matching(
+            state, user_data, game_id, str(key), target, downloads, logger,
+            require_module_config_identity=bool(source.get("moduleConfigSha256")),
+        ), lambda: _vortex_target_archive(state, game_id, target, downloads)[0])
+        if result == FOMOD_MATCH:
+            return (key, target), True
+        results.append(result)
+    if results and len(results) == len(candidates) and all(result == FOMOD_MISMATCH for result in results):
+        return installed[0], False
+    return None, None
+
+
 def plan_collection_vortex_mod_file_refs(
     manifest: dict[str, Any], collection_entries: list[dict[str, Any]],
     user_data: str | Path, game_id: str, logger: logging.Logger, *,
@@ -5952,8 +6213,16 @@ def plan_collection_vortex_mod_file_refs(
     db_factory: Callable[..., Any] | None = None,
     platform_name: str | None = None,
     selection: dict[str, Any] | None = None,
+    fomod_version_matching: bool = True,
+    matches: dict[str, dict[str, Any]] | None = None,
+    target_choices: dict[str, str | None] | None = None,
 ) -> set[str]:
     """Read-only preflight for the sidecar folders actually needed by Vortex.
+
+    ``matches`` receives the installed mod found for each ref: its name, its
+    folder, whether it has the same FOMOD choice, and all mods that matched.
+    Without a clear result the folder is None. ``target_choices`` holds decisions
+    made before: the mod to use for a ref, or None for a separate variant.
 
     This mirrors the strict ModMatchingContext decision used by
     ``_prepare_mod_entries``. Existing, uniquely matched Vortex installations
@@ -6003,20 +6272,45 @@ def plan_collection_vortex_mod_file_refs(
     downloads_root = persistent.get("downloads") if isinstance(persistent.get("downloads"), dict) else {}
     existing_downloads = downloads_root.get("files") if isinstance(downloads_root.get("files"), dict) else {}
     context = ModMatchingContext(
-        matching_rows or [["name", "version"], ["archive_filename"]], logger,
+        matching_rows or [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]], logger,
         game_id=target_game,
     )
-    context.add_vortex_targets(existing_mods, existing_downloads, include_unlinked_downloads=True)
+    target_archive_hashes = (
+        build_vortex_archive_hash_inventory(state, existing_mods, existing_downloads, target_game, root, logger)
+        if any("archive_hash" in row for row in context.rows) else {}
+    )
+    target_archive_sizes = (
+        build_vortex_archive_size_inventory(state, existing_mods, existing_downloads, target_game, root, logger)
+        if any("archive_file_size" in row for row in context.rows) else {}
+    )
+    context.add_vortex_targets(
+        existing_mods, existing_downloads, include_unlinked_downloads=True,
+        archive_hashes=target_archive_hashes, archive_sizes=target_archive_sizes,
+    )
 
     records = manifest.get("mods") if isinstance(manifest.get("mods"), list) else []
     records_by_ref = {
         str(item.get("id")): item for item in records
         if isinstance(item, dict) and item.get("id") not in (None, "")
     }
-    source_manager = str((manifest.get("source") or {}).get("manager") or "vortex").casefold()
+    source_manager = _profile_source_manager(manifest, "vortex")
     needed: set[str] = set()
     matched_reused = missing_or_new = version_replacements = ambiguous = download_only = 0
     staging_resolved = staging_root.resolve()
+
+    def installed_mods(values: Iterable[tuple[Any, Any]]) -> list[tuple[str, str, Path | None]]:
+        result: list[tuple[str, str, Path | None]] = []
+        for key, value in values:
+            if not isinstance(value, dict) or value.get("mvtbTargetType") == "download_only":
+                continue
+            relative = Path(str(value.get("installationPath") or key))
+            safe = not relative.is_absolute() and ".." not in relative.parts
+            folder = staging_root / relative
+            result.append((
+                str(key), _vortex_mod_label(key, value),
+                folder if safe and folder.is_dir() and not _is_reparse_or_symlink(folder) else None))
+        return result
+
     for entry in collection_entries:
         if not isinstance(entry, dict):
             continue
@@ -6028,14 +6322,41 @@ def plan_collection_vortex_mod_file_refs(
             needed.add(source_ref)
             missing_or_new += 1
             continue
+        if target_choices and source_ref in target_choices:
+            if target_choices[source_ref] is None:
+                needed.add(source_ref)
+                missing_or_new += 1
+            else:
+                matched_reused += 1
+            continue
         match_record = deepcopy(source_record)
         strip_mod_name_version_suffix_fields(match_record)
         candidates = context.find_candidates_across_rows(
             match_record, logger=logger, target_label="Vortex Collection destination",
-            allow_automatic_identity=False,
+            defer_ambiguity_warning=True,  # the import compares the FOMOD choices and warns then
         )
-        if context.last_ambiguous:
+        same_choice: bool | None = None
+        found = list(context.last_ambiguous_candidates if context.last_ambiguous else candidates)
+        if fomod_version_matching:
+            installed, same_choice = _compare_planned_vortex_fomod(
+                source_record, found, state, root, target_game, existing_downloads, logger,
+            )
+            if same_choice is False:
+                needed.add(source_ref)
+                missing_or_new += 1
+                if matches is not None:
+                    matches[source_ref] = {
+                        "name": _vortex_mod_label(*installed), "folder": None, "same_choice": False,
+                        "candidates": installed_mods([installed])}
+                continue
+            if same_choice:
+                candidates = [installed]
+        if context.last_ambiguous and not same_choice:
             ambiguous += 1
+            several = installed_mods(found)
+            if matches is not None and several:
+                matches[source_ref] = {
+                    "name": several[0][1], "folder": None, "same_choice": None, "candidates": several}
             continue
         if len(candidates) != 1:
             needed.add(source_ref)
@@ -6072,6 +6393,12 @@ def plan_collection_vortex_mod_file_refs(
             missing_or_new += 1
         else:
             matched_reused += 1
+            if matches is not None:
+                matches[source_ref] = {
+                    "name": _vortex_mod_label(target_key, target_record),
+                    "folder": existing_folder, "same_choice": same_choice,
+                    "candidates": installed_mods([(target_key, target_record)]),
+                }
 
     logger.info(
         "Collections -> Vortex pre-extraction Mod Matching completed: members=%d installed_targets=%d matched_reused=%d files_needed=%d version_replacements=%d download_only=%d ambiguous_skipped=%d rows=%s",
@@ -6079,6 +6406,95 @@ def plan_collection_vortex_mod_file_refs(
         matched_reused, len(needed), version_replacements, download_only, ambiguous, context.rows,
     )
     return needed
+
+
+def _metadata_selection_for_native_fomod(
+    transfer_selection: dict[str, Any],
+    source_mod_ref: str,
+    preserve_native_fomod_refs: set[str] | None,
+) -> dict[str, Any]:
+    """Avoid replacing native Vortex FOMOD selections after successful installs."""
+    if str(source_mod_ref) not in (preserve_native_fomod_refs or set()):
+        return transfer_selection
+    selected = dict(transfer_selection)
+    selected["fomod"] = False
+    return selected
+
+
+def build_post_install_mod_matching_scope(
+    initial_result: dict[str, Any], queue_result: dict[str, Any],
+) -> dict[str, list[str]]:
+    """Build the second-pass candidate scope by merging first-pass matches
+    with only successfully installed Vortex targets.
+
+    Existing matches remain authoritative from the initial Mod Matching pass.
+    A queued source mod receives a new candidate only when Vortex reports a
+    completed installation with a registered installedModId. Failed, cancelled,
+    or unresolved jobs get an empty scope so the second pass cannot accidentally
+    bind them to an unrelated pre-existing mod. The actual configured matching
+    rows are evaluated again against a fresh Vortex state in _prepare_mod_entries.
+    """
+    initial_report = initial_result.get("report") if isinstance(initial_result, dict) else None
+    if not isinstance(initial_report, dict):
+        initial_report = {}
+    table = initial_report.get("modMappingTable")
+    if not isinstance(table, list):
+        table = []
+    scope: dict[str, set[str]] = {}
+    for item in table:
+        if not isinstance(item, dict):
+            continue
+        source_ref = str(item.get("sourceRef") or "").strip()
+        if not source_ref:
+            continue
+        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+        target_key = str(target.get("storageKey") or "").strip()
+        scope[source_ref] = {target_key} if target_key else set()
+
+    jobs = queue_result.get("jobs") if isinstance(queue_result, dict) else []
+    for job in jobs if isinstance(jobs, list) else []:
+        if not isinstance(job, dict):
+            continue
+        source_ref = str(job.get("sourceModRef") or "").strip()
+        if not source_ref:
+            continue
+        installed_id = str(job.get("installedModId") or "").strip()
+        if str(job.get("status") or "").casefold() == "completed" and installed_id:
+            scope[source_ref] = {installed_id}
+        else:
+            scope[source_ref] = set()
+    return {key: sorted(values) for key, values in scope.items()}
+
+
+def build_post_install_vortex_matching_context(
+    matching_rows: Any,
+    logger: logging.Logger | None,
+    game_id: str,
+    existing_mods: dict[str, Any],
+    existing_downloads: dict[str, Any] | None,
+    allowed_target_keys: Iterable[str],
+) -> ModMatchingContext:
+    """Create a strict second-pass matcher for one source mod's allowed targets.
+
+    ``mapped_target_keys`` on a full catalog only filters the returned candidate
+    after ambiguity is calculated. That is not safe for post-install merging:
+    an old FOMOD-mismatched variant could make the fresh installed variant look
+    ambiguous even though the first-pass decision explicitly excluded the old
+    target. Build a physically scoped index instead. Only installed mod records
+    are included; downloads are read solely as linked metadata for those mods.
+    """
+    allowed = {str(value).strip() for value in allowed_target_keys if str(value).strip()}
+    scoped_mods = {
+        str(key): value for key, value in (existing_mods or {}).items()
+        if str(key) in allowed and isinstance(value, dict)
+    }
+    context = ModMatchingContext(matching_rows, logger, game_id=game_id)
+    context.add_vortex_targets(
+        scoped_mods,
+        existing_downloads if isinstance(existing_downloads, dict) else {},
+        include_unlinked_downloads=False,
+    )
+    return context
 
 
 def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_state: dict[str, Any],
@@ -6092,26 +6508,38 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                          overwrite_existing_profile: bool = False,
                          source_mods_root_override: str | Path | None = None,
                          matching_rows: list[list[str]] | None = None,
-                         loot_userlist_document: dict[str, Any] | None = None,
                          target_user_data_root: str | Path | None = None,
                          source_download_directory: str | Path | None = None,
                          include_mo2_file_conflict_rules: bool | None = None,
                          cancel_check: Callable[[], None] | None = None,
                          source_folder_overrides_by_ref: dict[str, str | Path] | None = None,
-                         source_archives_omitted_from_package: bool = False) -> tuple[dict[str, Any], dict[str, Any], list[Path], dict[str, Any]]:
+                         source_archives_omitted_from_package: bool = False,
+                         fomod_version_matching: bool = True,
+                         archive_file_installer: bool = False,
+                         fomod_archive_file_installer_mode: bool = True,
+                         preserve_native_fomod_refs: set[str] | None = None,
+                         post_install_matching_scope_by_ref: dict[str, Iterable[str]] | None = None,
+                         target_choices: dict[str, str | None] | None = None) -> tuple[dict[str, Any], dict[str, Any], list[Path], dict[str, Any]]:
     """Prepare one exported MO2/Vortex profile for Vortex without overwriting staging folders.
+
+    ``target_choices`` holds decisions made before: the installed mod to use for
+    a ref, or None for a separate variant.
 
     ``include_mod_files=False`` is metadata-only mode: only mods found through
     the configured Mod Matching rules are attached to the new profile. Unmatched
     mods and unregistered staging folders are never adopted by name. When enabled,
-    unmatched mods are copied or hard-linked from the source bundle into a newly
-    allocated, collision-free staging folder, depending on filesystem compatibility.
+    unmatched mod files are copied into independent files in a newly allocated,
+    collision-free staging folder. Hardlinks are never used for mod payloads;
+    the legacy ``use_hardlinks`` argument is retained only for API compatibility
+    and is ignored.
     """
+    if use_hardlinks:
+        logger.info("Legacy hardlink request ignored: independent mod-file copies are mandatory.")
     profiles = manifest.get("profiles")
     if not isinstance(profiles, list) or not profiles:
         raise ValueError("The MO2 export does not contain a profile record.")
     source_profile = profiles[0]
-    source_manager = str((manifest.get("source") or {}).get("manager") or "mo2").casefold()
+    source_manager = _profile_source_manager(manifest, "mo2")
     source_archive_download_directory: Path | None = None
     source_archives_omitted_from_package = source_archives_omitted_from_package is True
     source_archive_directory_explicit = source_download_directory not in (None, "")
@@ -6169,6 +6597,15 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     profile_entries = source_profile.get("mods") if isinstance(source_profile.get("mods"), list) else []
     raw_transfer_selection = manifest.get("extensions", {}).get("transferSelection", {})
     transfer_selection = normalize_selection(raw_transfer_selection if isinstance(raw_transfer_selection, dict) else {})
+    preserve_native_fomod_refs = {
+        str(ref) for ref in (preserve_native_fomod_refs or set()) if str(ref).strip()
+    }
+
+    def metadata_selection_for_ref(mod_ref: str) -> dict[str, Any]:
+        return _metadata_selection_for_native_fomod(
+            transfer_selection, str(mod_ref), preserve_native_fomod_refs,
+        )
+
     if include_mo2_file_conflict_rules is None:
         include_mo2_file_conflict_rules = transfer_selection.get("mod_rules", True) is True
     else:
@@ -6181,21 +6618,27 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     # example, the user selected membership but deselected copying status).
     trusted_active_only = source_manifest_is_trusted_active_only(manifest, source_profile)
     membership_entries = profile_entries if transfer_profile_membership else []
+
+    def is_active_source(item: dict[str, Any]) -> bool:
+        if item.get("enabled") is None:
+            # The activation status was left out; the source state may still be known.
+            known = item.get("sourceEnabled")
+            return known if isinstance(known, bool) else trusted_active_only
+        return item.get("enabled") is True
+
     ordered_entries = sorted(
         (item for item in membership_entries if isinstance(item, dict) and (
-            item.get("enabled") is True
-            or (trusted_active_only and item.get("enabled") is None)
+            is_active_source(item)
+            or (transfer_selection["transfer_deactivated_mods"] and is_deactivated_profile_member(item))
         )),
         key=_mo2_profile_priority_sort_key,
     )
-    excluded_disabled_source = sum(
-        1 for item in membership_entries if isinstance(item, dict) and not (
-            item.get("enabled") is True
-            or (trusted_active_only and item.get("enabled") is None)
-        )
-    )
+    excluded_disabled_source = sum(1 for item in membership_entries if isinstance(item, dict)) - len(ordered_entries)
     excluded_malformed_source = sum(1 for item in membership_entries if not isinstance(item, dict))
-    source_active_ordered_entries = list(ordered_entries)
+    selected_source_entries = list(ordered_entries)
+    # Deactivated mods are transferred as deactivated: they do not overwrite files.
+    source_active_ordered_entries = [item for item in ordered_entries if is_active_source(item)]
+    active_member_refs = {str(item.get("modRef") or "").strip() for item in source_active_ordered_entries}
     records = manifest.get("mods") if isinstance(manifest.get("mods"), list) else []
     # A [v...] tag is a local MO2 side-by-side folder discriminator, not part
     # of the logical mod name that Vortex should receive. Clean only known mod
@@ -6209,8 +6652,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     if transfer_trace_sample is not None:
         transfer_trace_sample["sourceProfile"] = str(source_profile.get("name") or "")
     logger.info(
-        "Source active-only profile selection for Vortex target: membership_included=%s enabled_source_members=%d disabled_or_unverified_source_members_excluded=%d malformed_entries=%d activation_status_included=%s trusted_active_only_provenance=%s",
-        transfer_profile_membership, len(ordered_entries), excluded_disabled_source,
+        "Source profile selection for Vortex target: membership_included=%s source_members=%d deactivated_members_included=%d disabled_or_unverified_source_members_excluded=%d malformed_entries=%d activation_status_included=%s trusted_active_only_provenance=%s",
+        transfer_profile_membership, len(ordered_entries),
+        len(ordered_entries) - len(source_active_ordered_entries), excluded_disabled_source,
         excluded_malformed_source, transfer_mod_status, trusted_active_only,
     )
     if not ordered_entries:
@@ -6237,14 +6681,27 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     existing_profile_id = existing_profile[0] if existing_profile else None
     matching_index_started = time.perf_counter()
     matching_context = ModMatchingContext(
-        matching_rows or [["name", "version"], ["archive_filename"]], logger,
+        matching_rows or [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]], logger,
         game_id=game_id,
+    )
+    target_archive_hashes = (
+        build_vortex_archive_hash_inventory(
+            target_state, existing_mods, existing_downloads, game_id, target_user_data_root, logger,
+        ) if any("archive_hash" in row for row in matching_context.rows) else {}
+    )
+    target_archive_sizes = (
+        build_vortex_archive_size_inventory(
+            target_state, existing_mods, existing_downloads, game_id, target_user_data_root, logger,
+        ) if any("archive_file_size" in row for row in matching_context.rows) else {}
     )
     # Index installed Vortex mods and unlinked Vortex downloads in the SAME
     # ModMatchingContext. A download-only candidate is never treated as an
     # installed mod; it can only supply an existing archiveId after the
     # configured Mod Matching rows select it.
-    matching_context.add_vortex_targets(existing_mods, existing_downloads, include_unlinked_downloads=True)
+    matching_context.add_vortex_targets(
+        existing_mods, existing_downloads, include_unlinked_downloads=True,
+        archive_hashes=target_archive_hashes, archive_sizes=target_archive_sizes,
+    )
     logger.info(
         "MO2 -> Vortex Mod Matching destination catalog indexed: installed_mods=%d total_targets_including_unlinked_downloads=%d elapsed=%.3fs",
         sum(1 for value in existing_mods.values() if isinstance(value, dict)),
@@ -6259,6 +6716,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         "Mod Matching six-field destination coverage MO2 -> Vortex (all installed targets): %s",
         json.dumps(matching_context.target_catalog_field_coverage(), ensure_ascii=False, sort_keys=True),
     )
+    if post_install_matching_scope_by_ref is not None:
+        logger.info(
+            "Starting second post-install Mod Matching pass: fresh_installed_targets=%d source_refs_in_merged_scope=%d; existing first-pass matches are retained and only completed native installs are added; FOMOD Version Matching is not rerun",
+            matching_context.target_count, len(post_install_matching_scope_by_ref),
+        )
     new_downloads: dict[str, Any] = {}
     updated_downloads: dict[str, Any] = {}
     # No automatic record consolidation/deletion is performed. Vortex target
@@ -6266,10 +6728,6 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     used_archive_ids = {str(value) for value in existing_downloads}
 
     now_ms = int(timestamp_ms or datetime.now(tz=timezone.utc).timestamp() * 1000)
-    # The Profile Transfer checkbox controls Vortex's profile-local LOOT feature.
-    # The optional userlist.yaml payload is separate: a selected option must remain
-    # enabled even when the source has no custom userlist to import.
-    local_loot_rules = bool(transfer_selection.get("loot_userlist", True))
     categories_root = persistent.get("categories") if isinstance(persistent.get("categories"), dict) else {}
     existing_categories = categories_root.get(game_id) if isinstance(categories_root.get(game_id), dict) else {}
     category_catalog = deepcopy(existing_categories)
@@ -6321,6 +6779,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     # staging files or preparing any destination record. This is also the single
     # source of truth used later by the write loop.
     preflight_matches_by_ref: dict[str, dict[str, Any]] = {}
+    matching_context_by_ref: dict[str, ModMatchingContext] = {}
     source_folder_by_ref: dict[str, Path] = {}
     target_file_materialization_by_ref: dict[str, dict[str, Any]] = {}
     # The same source tree can be needed for staging and later conflict/rule
@@ -6356,6 +6815,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     stage_destinations: dict[str, str] = {}
     stage_replacements: dict[str, bool] = {}
     effective_entries: list[dict[str, Any]] = []
+    archive_install_jobs: list[dict[str, Any]] = []
     copy_stats = {
         "modsCreated": 0, "modsReused": 0, "modsUpdated": 0,
         "modsSkippedNoFileTransfer": 0, "modsSkippedAmbiguousMatching": 0,
@@ -6420,14 +6880,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         source_mo2_extension = source_extensions.get("mo2") if isinstance(source_extensions.get("mo2"), dict) else {}
         source_vortex_extension = source_extensions.get("vortex") if isinstance(source_extensions.get("vortex"), dict) else {}
         source_archive = source_record.get("archive") if isinstance(source_record.get("archive"), dict) else {}
-        source_other_ids = source_identifiers.get("other") if isinstance(source_identifiers.get("other"), dict) else {}
         source_vortex_provenance = source_vortex_extension.get("provenance") if isinstance(source_vortex_extension.get("provenance"), dict) else {}
         source_vortex_attributes = source_vortex_extension.get("modAttributes") if isinstance(source_vortex_extension.get("modAttributes"), dict) else {}
         source_vortex_mod_key = (
             source_vortex_extension.get("vortexModKey")
             or source_vortex_provenance.get("vortexModKey")
-            or source_other_ids.get("vortexModKey")
-            or source_identifiers.get("vortexModKey")
         )
         source_game_id = (
             source_record.get("gameId")
@@ -6460,6 +6917,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             source_identity["preservedVortexProvenance"] = deepcopy(source_vortex_provenance)
         candidate_values = list(candidates or [])
         match_snapshot = preflight_matches_by_ref.get(str(source_ref), {})
+        source_matching_context = matching_context_by_ref.get(str(source_ref), matching_context)
         target_identity = _trace_record_identity(target_record, record_key=target_key) if isinstance(target_record, dict) else None
         target_attributes = target_record.get("attributes") if isinstance(target_record, dict) and isinstance(target_record.get("attributes"), dict) else {}
         target_identifiers = target_record.get("identifiers") if isinstance(target_record, dict) and isinstance(target_record.get("identifiers"), dict) else {}
@@ -6501,21 +6959,25 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                 "profileEnabled": source_entry.get("enabled"),
             },
             "matching": {
-                "method": "configured_mod_matching_once_per_mo2_source_mod",
+                "method": (
+                    "configured_mod_matching_post_install_merge"
+                    if post_install_matching_scope_by_ref is not None
+                    else "configured_mod_matching_once_per_mo2_source_mod"
+                ),
                 "identityStrategy": ["configured_mod_matching_rows_only"],
-                "rows": deepcopy(matching_context.rows),
+                "rows": deepcopy(source_matching_context.rows),
                 "status": str(status),
-                "outcome": str(match_snapshot.get("outcome") or matching_context.last_outcome),
-                "matchedRow": match_snapshot.get("matchedRow", matching_context.last_match_row),
-                "matchedFilters": deepcopy(match_snapshot.get("matchedFilters", matching_context.last_match_filters)),
-                "ambiguous": bool(match_snapshot.get("ambiguous", matching_context.last_ambiguous)),
+                "outcome": str(match_snapshot.get("outcome") or source_matching_context.last_outcome),
+                "matchedRow": match_snapshot.get("matchedRow", source_matching_context.last_match_row),
+                "matchedFilters": deepcopy(match_snapshot.get("matchedFilters", source_matching_context.last_match_filters)),
+                "ambiguous": bool(match_snapshot.get("ambiguous", source_matching_context.last_ambiguous)),
                 "candidateCount": len(candidate_values),
                 "candidateStorageKeys": [str(key) for key, _value in candidate_values],
                 "candidateIdentities": candidate_identities,
-                "identityResolution": match_snapshot.get("identityResolution") or matching_context.last_identity_resolution,
-                "identityDisambiguation": deepcopy(match_snapshot.get("identityDisambiguation", matching_context.last_identity_disambiguation)),
-                "rowDiagnostics": deepcopy(match_snapshot.get("rowDiagnostics", matching_context.last_row_diagnostics)),
-                "sourceMatchingFields": deepcopy(match_snapshot.get("sourceMatchingFields", matching_context.last_source_matching_fields)),
+                "identityResolution": match_snapshot.get("identityResolution") or source_matching_context.last_identity_resolution,
+                "identityDisambiguation": deepcopy(match_snapshot.get("identityDisambiguation", source_matching_context.last_identity_disambiguation)),
+                "rowDiagnostics": deepcopy(match_snapshot.get("rowDiagnostics", source_matching_context.last_row_diagnostics)),
+                "sourceMatchingFields": deepcopy(match_snapshot.get("sourceMatchingFields", source_matching_context.last_source_matching_fields)),
                 "candidateDetails": deepcopy(match_snapshot.get("candidateDetails", candidate_identities)),
                 "matchedArchiveFilename": bool(match_snapshot.get("matchedArchiveFilename")),
                 "matchedArchiveId": match_snapshot.get("matchedArchiveId"),
@@ -6549,18 +7011,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         source_archive = source_record.get("archive") if isinstance(source_record.get("archive"), dict) else {}
         source_ids = source_record.get("identifiers") if isinstance(source_record.get("identifiers"), dict) else {}
         source_other_ids = source_ids.get("other") if isinstance(source_ids.get("other"), dict) else {}
-        source_match_context.add_target(
-            source_ref, source_record,
-            name_aliases=[source_record.get("name")],
-            version=source_record.get("version"),
-            archive_file_name=source_archive.get("fileName"),
-            archive_format=source_archive.get("format"),
-            nexus_mod_id=source_ids.get("nexusModId"),
-            file_id=source_ids.get("nexusFileId"),
-            file_md5=source_archive.get("fileMD5"),
-            vortex_mod_id=(source_ids.get("vortexModKey") or source_other_ids.get("vortexModKey")),
-            game_id=source_record.get("gameId") or game_id,
-        )
+        source_match_context.add_target(source_ref, source_record, name_aliases=[source_record.get('name')], version=source_record.get('version'), archive_file_metadata={'fileName': source_archive.get('fileName'), 'format': source_archive.get('format'), 'sizeBytes': source_archive.get('sizeBytes')}, nexus_mod_id=source_ids.get('nexusModId'), file_id=source_ids.get('nexusFileId'), file_md5=source_archive.get('fileMD5'), game_id=source_record.get('gameId') or game_id)
     source_duplicate_refs_by_ref: dict[str, set[str]] = {}
     for source_entry in ordered_entries:
         source_ref = str(source_entry.get("modRef") or "")
@@ -6593,17 +7044,65 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     # fallback outside those rows. A row is AND, rows are OR. MO2 display names
     # are always compared as stored; category-looking text is part of the name.
     target_claims: dict[str, list[str]] = {}
+    fomod_matching_stats = {
+        "enabled": bool(fomod_version_matching), "checked": 0,
+        "matched": 0, "mismatched": 0, "unknown": 0,
+    }
+    target_fomod_by_mod_id: dict[str, dict[str, Any] | None] = {}
+    enabled_mods_by_profile = {
+        key: _enabled_mod_state_keys(value.get("modState")) for key, value in profiles_map.items()}
     for source_entry in ordered_entries:
         source_ref = str(source_entry.get("modRef") or "")
         source_record = records_by_ref.get(source_ref)
         if not isinstance(source_record, dict):
             continue
-        matched_targets = matching_context.find_candidates_across_rows(
-            source_record, logger=logger, target_label="Vortex destination",
-            allow_automatic_identity=False,
+        source_matching_context = matching_context
+        if post_install_matching_scope_by_ref is not None:
+            # Run the second pass only against the merged target list for this
+            # source: its original first-pass target (if any) plus a successfully
+            # installed native Vortex mod. Failed jobs have an empty scope.
+            # Physically limiting the matcher avoids an excluded old FOMOD
+            # variant from contributing to ambiguity.
+            scoped_keys = {
+                str(value).strip()
+                for value in post_install_matching_scope_by_ref.get(source_ref, [])
+                if str(value).strip()
+            }
+            source_matching_context = build_post_install_vortex_matching_context(
+                matching_context.rows, logger, game_id, existing_mods,
+                existing_downloads, scoped_keys,
+            )
+            matching_context_by_ref[source_ref] = source_matching_context
+            matched_targets = source_matching_context.find_candidates_across_rows(
+                source_record, logger=logger, target_label="Vortex post-install destination",
+                defer_ambiguity_warning=True,
+                )
+            logger.info(
+                "Second Mod Matching pass evaluated source=%s scoped_targets=%s indexed_targets=%d matched=%s ambiguous=%s",
+                source_ref, sorted(scoped_keys), source_matching_context.target_count,
+                [str(key) for key, _value in matched_targets],
+                bool(source_matching_context.last_ambiguous),
+            )
+        else:
+            matched_targets = source_matching_context.find_candidates_across_rows(
+                source_record, logger=logger, target_label="Vortex destination",
+                defer_ambiguity_warning=True,
+                )
+        ambiguous = bool(source_matching_context.last_ambiguous)
+        candidate_values = list(
+            source_matching_context.last_ambiguous_candidates if ambiguous else matched_targets
         )
-        ambiguous = bool(matching_context.last_ambiguous)
-        candidate_values = list(matching_context.last_ambiguous_candidates if ambiguous else matched_targets)
+        # Phase 1 archive enrichment: resolve the physical source archive as
+        # soon as the configured Mod Matching rows have been evaluated, before
+        # FOMOD Version Matching decides whether an additional variant is needed.
+        # This lookup never adds/removes a target candidate or overrides the
+        # user's Mod Matching result.
+        archive_path_preflight: Path | None = None
+        archive_lookup_preflight: dict[str, Any] | None = None
+        if installs_from_archive(archive_file_installer, source_ref, source_record):
+            archive_path_preflight, archive_lookup_preflight = _resolve_source_archive_for_native_install(
+                source_record, source_manager, source_archive_download_directory, game_id, logger,
+            )
         candidate_details: list[dict[str, Any]] = []
         row_matches: dict[str, list[int]] = {}
         candidate_roles: dict[str, str] = {
@@ -6618,7 +7117,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             for key, candidate_record in candidate_values
         }
         diagnostic_candidate_keys: list[str] = []
-        for row_diag in matching_context.last_row_diagnostics:
+        for row_diag in source_matching_context.last_row_diagnostics:
             if not isinstance(row_diag, dict):
                 continue
             for key in row_diag.get("candidateKeys", []):
@@ -6642,7 +7141,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         }
         for candidate_key in diagnostic_candidate_keys:
             if candidate_key not in candidate_records_by_key:
-                target_entry = matching_context._targets.get(candidate_key, {})
+                target_entry = source_matching_context._targets.get(candidate_key, {})
                 candidate_records_by_key[candidate_key] = target_entry.get("payload")
         for candidate_key, candidate_record in candidate_records_by_key.items():
             if not isinstance(candidate_record, dict):
@@ -6672,23 +7171,174 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         # Identity-conflict results deliberately return no usable candidate,
         # but their conflicting destination records are still valuable audit
         # evidence and must be preserved in the mapping file.
-        if not candidate_details and matching_context.last_candidate_diagnostics:
-            candidate_details = deepcopy(matching_context.last_candidate_diagnostics)
+        if not candidate_details and source_matching_context.last_candidate_diagnostics:
+            candidate_details = deepcopy(source_matching_context.last_candidate_diagnostics)
+
+        fomod_assessment = "not_checked"
+        fomod_candidate_assessments: list[dict[str, Any]] = []
+        source_fomod = source_record.get("fomod") if isinstance(source_record.get("fomod"), dict) else None
+        source_fomod_state = str(source_fomod.get("selectionState") or "").casefold() if isinstance(source_fomod, dict) else "missing"
+        source_conversion = source_fomod.get("fomodPlusConversion") if isinstance(source_fomod, dict) else None
+        needs_source_reconstruction = (
+            source_fomod_state not in {"known", "complete"}
+            or (isinstance(source_conversion, dict) and source_conversion.get("status") == "skipped")
+        )
+        from .fomod_install_check import skipped_for_wrong_files
+        if (transfer_selection.get("reconstruct_fomod", True) and needs_source_reconstruction
+                and not skipped_for_wrong_files(source_fomod)
+                and candidate_values and target_user_data_root is not None):
+            source_archive = source_record.get("archive") if isinstance(source_record.get("archive"), dict) else {}
+            source_archive_name = Path(str(source_archive.get("fileName") or "").replace("\\", "/")).name.casefold()
+            source_archive_size = source_archive.get("sizeBytes")
+            for candidate_key, candidate_record in candidate_values:
+                if not isinstance(candidate_record, dict) or candidate_record.get("mvtbTargetType") == "download_only":
+                    continue
+                candidate_attrs = candidate_record.get("attributes") if isinstance(candidate_record.get("attributes"), dict) else {}
+                target_archive_name = str(candidate_attrs.get("fileName") or "").strip().casefold()
+                target_archive_size = candidate_attrs.get("fileSize", candidate_attrs.get("modSize"))
+                source_module_sha = str(source_fomod.get("moduleConfigSha256") or "").casefold() if isinstance(source_fomod, dict) else ""
+                archive_metadata_matches = bool(source_module_sha) or bool(
+                    source_archive_name and target_archive_name and source_archive_name == target_archive_name
+                    and isinstance(source_archive_size, int) and not isinstance(source_archive_size, bool)
+                    and isinstance(target_archive_size, int) and not isinstance(target_archive_size, bool)
+                    and source_archive_size == target_archive_size
+                )
+                if not archive_metadata_matches:
+                    continue
+                candidate_id = str(candidate_key)
+                if candidate_id not in target_fomod_by_mod_id:
+                    try:
+                        target_fomod_by_mod_id[candidate_id] = _vortex_target_fomod_for_matching(
+                            target_state, Path(target_user_data_root).expanduser(),
+                            game_id, candidate_id, candidate_record, existing_downloads, logger,
+                            require_module_config_identity=bool(source_fomod and source_fomod.get("moduleConfigSha256")),
+                        )
+                    except (OSError, RuntimeError, ValueError, TypeError) as reconstruction_exc:
+                        target_fomod_by_mod_id[candidate_id] = None
+                        logger.warning(
+                            "Could not reconstruct missing Collection/transfer FOMOD selection from the installed Vortex target: mod=%s error=%s",
+                            source_record.get("name") or source_ref, reconstruction_exc,
+                        )
+                reconstructed_source = target_fomod_by_mod_id.get(candidate_id)
+                if isinstance(reconstructed_source, dict) and reconstructed_source.get("selectionState") == "known":
+                    if (source_fomod and source_fomod.get("moduleConfigSha256")
+                            and str(source_fomod.get("moduleConfigSha256")).casefold()
+                            != str(reconstructed_source.get("moduleConfigSha256") or "").casefold()):
+                        continue
+                    reconstructed_source = deepcopy(reconstructed_source)
+                    reconstructed_source["selectionSource"] = "reconstructed_from_installed_vortex_target"
+                    reconstructed_source["reconstructionEvidence"] = {
+                        "sourceArchiveFileName": source_archive.get("fileName"),
+                        "sourceArchiveSizeBytes": source_archive_size,
+                        "targetArchiveFileName": candidate_attrs.get("fileName"),
+                        "targetArchiveSizeBytes": target_archive_size,
+                        "targetModKey": candidate_id,
+                    }
+                    source_record["fomod"] = reconstructed_source
+                    source_fomod = reconstructed_source
+                    logger.info(
+                        "Reconstructed missing/invalid FOMOD selection from verified installed Vortex target files: source=%s target=%s groups=%d",
+                        source_ref, candidate_id, len(reconstructed_source.get("selections") or []),
+                    )
+                    break
+        if fomod_version_matching and source_fomod is not None and candidate_values:
+            fomod_matching_stats["checked"] += 1
+            for candidate_key, candidate_record in candidate_values:
+                candidate_attrs = candidate_record.get("attributes") if isinstance(candidate_record, dict) and isinstance(candidate_record.get("attributes"), dict) else {}
+                target_fomod = None
+                candidate_id = str(candidate_key)
+                if isinstance(candidate_record, dict) and candidate_record.get("mvtbTargetType") != "download_only":
+                    if candidate_id not in target_fomod_by_mod_id:
+                        if target_user_data_root is None:
+                            logger.warning(
+                                "Vortex target FOMOD comparison could not inspect staged files because "
+                                "the target user-data root was not supplied; saved installer choices "
+                                "remain unavailable for archive/staging reconstruction: mod=%s",
+                                candidate_id,
+                            )
+                            target_fomod_by_mod_id[candidate_id] = None
+                        else:
+                            target_fomod_by_mod_id[candidate_id] = _vortex_target_fomod_for_matching(
+                                target_state, Path(target_user_data_root).expanduser(),
+                                game_id, candidate_id, candidate_record, existing_downloads, logger,
+                                require_module_config_identity=bool(source_fomod.get("moduleConfigSha256")),
+                            )
+                    target_fomod = target_fomod_by_mod_id[candidate_id]
+                assessment = compare_fomod_selections(
+                    source_fomod, target_fomod,
+                    lambda: _vortex_target_archive(target_state, game_id, candidate_record, existing_downloads)[0])
+                fomod_candidate_assessments.append({"storageKey": str(candidate_key), "result": assessment})
+                for detail in candidate_details:
+                    if str(detail.get("storageKey")) == str(candidate_key):
+                        detail["fomodVersionMatching"] = assessment
+                        break
+            matches = [item for item in fomod_candidate_assessments if item["result"] == FOMOD_MATCH]
+            mismatches = [item for item in fomod_candidate_assessments if item["result"] == FOMOD_MISMATCH]
+            unknowns = [item for item in fomod_candidate_assessments if item["result"] == FOMOD_UNKNOWN]
+            if len(matches) == 1:
+                matched_key = matches[0]["storageKey"]
+                candidate_values = [item for item in candidate_values if str(item[0]) == matched_key]
+                ambiguous = False
+                fomod_assessment = "matched"
+                fomod_matching_stats["matched"] += 1
+            elif len(matches) > 1:
+                # The choice is installed more than once: reuse one variant and copy no files.
+                matched_key = choose_equal_variant(
+                    [item["storageKey"] for item in matches], enabled_mods_by_profile, existing_profile_id)
+                candidate_values = [item for item in candidate_values if str(item[0]) == matched_key]
+                ambiguous = False
+                fomod_assessment = "matched"
+                fomod_matching_stats["matched"] += 1
+                logger.info(
+                    "Several Vortex variants have the same FOMOD choice; reused one without copying files: source=%s target=%s variants=%s",
+                    source_record.get("name") or source_ref, matched_key, [item["storageKey"] for item in matches],
+                )
+            elif fomod_candidate_assessments and len(mismatches) == len(fomod_candidate_assessments):
+                # A definite FOMOD mismatch excludes even a single normal
+                # Mod Matching hit, so the caller creates a separate target
+                # variant from the source's actual installed files.
+                candidate_values = []
+                ambiguous = False
+                fomod_assessment = "mismatched"
+                fomod_matching_stats["mismatched"] += 1
+            else:
+                # Unknown historical choices must not be interpreted as a
+                # mismatch. Keep a unique ordinary match, but retain an
+                # ambiguous normal match as ambiguous.
+                fomod_assessment = "unknown"
+                fomod_matching_stats["unknown"] += 1
+        if target_choices and source_ref in target_choices:
+            decided = target_choices[source_ref]
+            if decided is None:
+                candidate_values, ambiguous, fomod_assessment = [], False, "mismatched"
+            elif isinstance(existing_mods.get(decided), dict):
+                candidate_values, ambiguous = [(decided, existing_mods[decided])], False
+                fomod_assessment = "matched"
+            logger.info("Used the decision of the list check: source=%s target=%s",
+                        source_record.get("name") or source_ref, decided or "separate variant")
+
+        source_matching_context.settle_ambiguity(
+            not ambiguous, str(candidate_values[0][0]) if candidate_values else None)
         match_trace = {
-            "matchingFunction": "ModMatchingContext.find_candidates_across_rows(record, allow_automatic_identity=False)",
-            "matchingRows": deepcopy(matching_context.rows),
-            "sourceFields": deepcopy(matching_context.last_source_matching_fields),
-            "rowDiagnostics": deepcopy(matching_context.last_row_diagnostics),
-            "outcome": matching_context.last_outcome,
-            "matchedRow": matching_context.last_match_row,
-            "matchedFilters": deepcopy(matching_context.last_match_filters),
-            "identityResolution": matching_context.last_identity_resolution,
+            "matchingFunction": "ModMatchingContext.find_candidates_across_rows(record)",
+            "matchingRows": deepcopy(source_matching_context.rows),
+            "sourceFields": deepcopy(source_matching_context.last_source_matching_fields),
+            "rowDiagnostics": deepcopy(source_matching_context.last_row_diagnostics),
+            "outcome": source_matching_context.last_outcome,
+            "matchedRow": source_matching_context.last_match_row,
+            "matchedFilters": deepcopy(source_matching_context.last_match_filters),
+            "identityResolution": source_matching_context.last_identity_resolution,
             "ambiguous": ambiguous,
+            "fomodVersionMatching": {
+                "enabled": bool(fomod_version_matching),
+                "result": fomod_assessment,
+                "candidates": fomod_candidate_assessments,
+            },
         }
         source_duplicate_refs = sorted(source_duplicate_refs_by_ref.get(source_ref, set()))
         archive_filename_candidate_keys = {
             str(candidate_key)
-            for row_diag in matching_context.last_row_diagnostics
+            for row_diag in source_matching_context.last_row_diagnostics
             if isinstance(row_diag, dict)
             and "archive_filename" in (row_diag.get("filters") or [])
             for candidate_key in (row_diag.get("candidateKeys") or [])
@@ -6715,19 +7365,27 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             "matchedDownloadCandidateKey": (unique_candidate_key if matched_download_archive_id else None),
             "sourceDuplicateRefs": source_duplicate_refs,
             "candidateDetails": candidate_details,
-            "rowDiagnostics": deepcopy(matching_context.last_row_diagnostics),
-            "sourceMatchingFields": deepcopy(matching_context.last_source_matching_fields),
-            "outcome": matching_context.last_outcome,
-            "matchedRow": matching_context.last_match_row,
-            "matchedFilters": deepcopy(matching_context.last_match_filters),
-            "identityResolution": matching_context.last_identity_resolution,
-            "identityDisambiguation": deepcopy(matching_context.last_identity_disambiguation),
+            "rowDiagnostics": deepcopy(source_matching_context.last_row_diagnostics),
+            "sourceMatchingFields": deepcopy(source_matching_context.last_source_matching_fields),
+            "outcome": source_matching_context.last_outcome,
+            "matchedRow": source_matching_context.last_match_row,
+            "matchedFilters": deepcopy(source_matching_context.last_match_filters),
+            "identityResolution": source_matching_context.last_identity_resolution,
+            "identityDisambiguation": deepcopy(source_matching_context.last_identity_disambiguation),
             "ambiguous": ambiguous,
+            "fomodVersionMatching": {
+                "enabled": bool(fomod_version_matching),
+                "result": fomod_assessment,
+                "candidates": fomod_candidate_assessments,
+            },
             "status": (
                 "duplicate_mo2_sources_by_configured_matching_rows" if source_duplicate_refs
                 else "ambiguous_multiple_vortex_targets" if ambiguous
+                else "fomod_version_mismatch" if fomod_assessment == "mismatched"
                 else "matched" if len(candidate_values) == 1 else "unmatched"
             ),
+            "archivePath": str(archive_path_preflight) if archive_path_preflight is not None else None,
+            "archiveLookupDuringModMatching": deepcopy(archive_lookup_preflight),
             "trace": match_trace,
         }
         if len(candidate_values) == 1 and not ambiguous:
@@ -6761,6 +7419,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     # Source folders are needed for copying, and for MO2 file-level conflict
     # analysis. Vortex-origin bundles use their verified relative staging path.
     from .root_injector import source_folder_for_record
+    # A list without mod files (JSON) has no source folder at all; that is not a problem.
+    has_source_files = include_mod_files or (source_mods_root.is_dir() and any(source_mods_root.iterdir()))
+    if not has_source_files:
+        logger.info("The source contains no mod files; only mods that Vortex already has can be used")
     for entry in ordered_entries:
         mod_ref = str(entry.get("modRef") or "")
         record = records_by_ref.get(mod_ref)
@@ -6784,7 +7446,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         needs_source_folder = include_mod_files or (
             record_source_manager == "mo2" and needs_mo2_conflict_source_folder
         )
-        if not needs_source_folder:
+        if not needs_source_folder or not has_source_files:
             continue
         if record_source_manager == "vortex":
             source_folder = source_folder_for_record(record, "vortex", source_mods_root)
@@ -6803,8 +7465,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         source_folder = source_mods_root / name
         if not source_folder.is_dir() or _is_reparse_or_symlink(source_folder):
             # A matching Vortex installation may still be reused; copying is
-            # required only for a genuinely missing target mod.
-            logger.warning(
+            # required only for a genuinely missing target mod, which is reported
+            # later. A Collection import does not unpack the mods it can reuse.
+            logger.info(
                 "Source MO2 mod folder is unavailable during pre-scan; an existing Vortex target can still be reused: %s",
                 source_folder,
             )
@@ -6862,8 +7525,8 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         f"Staging {record.get('name') or 'mod'}: {file_label}", progress_kind,
                     )
 
-            stats = _copy_or_link_mod(
-                source_folder, temporary, use_hardlinks, logger,
+            stats = _copy_mod_files(
+                source_folder, temporary, logger,
                 root_injector=root_injector, has_root_folder=has_root_folder,
                 file_inventory=inventory,
                 progress_callback=report_staging_copy_progress,
@@ -6879,9 +7542,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             target_key = "bytesStaged" if key == "bytes" else key
             copy_stats[target_key] += int(stats[key])
         logger.info(
-            "Prepared missing Vortex mod files: %s -> %s (%d files; hardlinks=%d copies=%d; root_injector=%s)",
-            record.get("name"), final_folder, stats["filesLinked"] + stats["filesCopied"],
-            stats["filesLinked"], stats["filesCopied"], root_injector,
+            "Prepared independent Vortex mod-file copies: %s -> %s (files=%d bytes=%d method=%s threads=%d elapsed=%.3fs throughput=%.2f MiB/s root_injector=%s)",
+            record.get("name"), final_folder,
+            stats["filesCopied"], stats["bytesCopied"], stats.get("copyMethod"),
+            int(stats.get("copyThreads", 1)), float(stats.get("elapsedSeconds", 0.0)),
+            float(stats.get("throughputMiBs", 0.0)), root_injector,
         )
         return stats
 
@@ -6894,6 +7559,132 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             raise
         except Exception:
             logger.debug("Transfer progress callback rejected initial update", exc_info=True)
+
+    def report_step(step: str, current: int = 0, total: int = 0, label: str = "") -> None:
+        """Show an operation that follows after the last mod."""
+        # With queued archives this is only the first pass; the second one reports.
+        if progress_callback is None or archive_install_jobs:
+            return
+        try:
+            progress_callback(current, total, label, step)
+        except OperationCancelled:
+            for temporary_folder in stage_folders:
+                shutil.rmtree(temporary_folder, ignore_errors=True)
+            raise
+        except Exception:
+            logger.debug("Transfer progress callback failed for %s", step, exc_info=True)
+
+    def queue_native_archive_install(
+        mod_ref: str, record: dict[str, Any], entry: dict[str, Any],
+        preflight_match: dict[str, Any], *, replaced_target_key: str | None = None,
+    ) -> bool:
+        if not archive_file_installer:
+            return False
+        # Reuse the archive that was resolved during the Mod Matching pass;
+        # revalidate it at enqueue time in case the source file changed meanwhile.
+        archive_details = deepcopy(preflight_match.get("archiveLookupDuringModMatching")) if isinstance(preflight_match.get("archiveLookupDuringModMatching"), dict) else {}
+        raw_archive_path = preflight_match.get("archivePath")
+        archive_path: Path | None = None
+        if raw_archive_path:
+            try:
+                candidate = Path(str(raw_archive_path)).expanduser()
+                if candidate.is_symlink():
+                    raise OSError("Archive path is a symbolic link")
+                resolved = candidate.resolve(strict=True)
+                if resolved.is_file():
+                    archive_path = resolved
+                else:
+                    raise OSError("Archive is not a regular file")
+            except (OSError, RuntimeError, ValueError) as exc:
+                archive_details["lookupStatus"] = "archive_path_changed_after_mod_matching"
+                archive_details["lookupError"] = str(exc)
+        mapping_entry = mod_mapping_by_ref.get(str(mod_ref))
+        try:
+            nexus_mod_id = int(archive_details.get("nexusModId") or 0)
+            nexus_file_id = int(archive_details.get("nexusFileId") or 0)
+        except (TypeError, ValueError):
+            nexus_mod_id = nexus_file_id = 0
+        download_required = archive_path is None
+        if download_required and (nexus_mod_id <= 0 or nexus_file_id <= 0):
+            if mapping_entry is not None:
+                mapping_entry["archiveLookupDuringModMatching"] = deepcopy(archive_details)
+            logger.warning(
+                "Archive file Installer cannot queue a Vortex job without a locally verified archive or an exact Nexus mod/file ID pair: mod=%s status=%s filename=%s mod_id=%s file_id=%s",
+                record.get("name") or mod_ref, archive_details.get("lookupStatus"),
+                archive_details.get("sourceFileName"), archive_details.get("nexusModId"),
+                archive_details.get("nexusFileId"),
+            )
+            return False
+        if mapping_entry is None:
+            register_mod_mapping(
+                mod_ref, record, entry,
+                status="queued_native_vortex_archive_installation",
+                candidates=list(preflight_match.get("candidates") or []),
+            )
+            mapping_entry = mod_mapping_by_ref.get(str(mod_ref))
+        if mapping_entry is not None:
+            mapping_entry["archiveLookupDuringModMatching"] = deepcopy(archive_details)
+        fomod_snapshot = preflight_match.get("fomodVersionMatching") if isinstance(preflight_match.get("fomodVersionMatching"), dict) else {}
+        fomod_choices: dict[str, Any] | None = None
+        fomod_preset_reason: str | None = None
+        if fomod_archive_file_installer_mode and isinstance(record.get("fomod"), dict):
+            if archive_path is None:
+                # The downloaded archive is not available during preflight, so
+                # the preset cannot be checked against ModuleConfig.xml yet.
+                # Fall back to Vortex's native interactive FOMOD installer.
+                fomod_preset_reason = "fomod_choice_preset_requires_archive_download"
+            else:
+                try:
+                    from .vortex_archive_installer import build_vortex_native_fomod_choices
+                    fomod_choices, fomod_preset_reason = build_vortex_native_fomod_choices(
+                        record.get("fomod"), archive_path, logger,
+                    )
+                except Exception as exc:
+                    fomod_preset_reason = f"fomod_choice_conversion_failed:{type(exc).__name__}"
+                    logger.warning(
+                        "Saved FOMOD choices could not be passed to Vortex; native installer will remain interactive: mod=%s reason=%s",
+                        record.get("name") or mod_ref, fomod_preset_reason,
+                    )
+        elif fomod_archive_file_installer_mode:
+            fomod_preset_reason = "source_fomod_metadata_unavailable"
+        archive_record = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+        job = {
+            "jobId": f"mvtb-vortex-{len(archive_install_jobs) + 1:04d}",
+            "archivePath": str(archive_path) if archive_path is not None else None,
+            "downloadSource": "nexus" if download_required else None,
+            "downloadRequired": bool(download_required),
+            "expectedFileSize": archive_record.get("fileSizeBytes") or archive_record.get("fileSize") or archive_record.get("sizeBytes"),
+            "expectedFileMD5": str(archive_record.get("fileMD5") or "").strip().casefold() or None,
+            "sourceModRef": str(mod_ref),
+            "modName": str(record.get("name") or (archive_path.stem if archive_path is not None else archive_details.get("sourceFileName") or mod_ref)),
+            "sourceModName": str(record.get("name") or (archive_path.stem if archive_path is not None else mod_ref)),
+            "sourceVersion": _source_mod_version(record),
+            "sourceArchiveFileName": archive_details.get("sourceFileName"),
+            "nexusModId": nexus_mod_id or None,
+            "nexusFileId": nexus_file_id or None,
+            "matchingStatus": preflight_match.get("status"),
+            "matchingRows": deepcopy(matching_context.rows),
+            "fomodVersionMatching": deepcopy(fomod_snapshot),
+            "fomodArchiveInstallerMode": bool(fomod_archive_file_installer_mode),
+            "fomodChoices": deepcopy(fomod_choices) if fomod_choices is not None else None,
+            "fomodPresetUnavailableReason": fomod_preset_reason,
+            "sourceProfile": str(source_profile.get("name") or ""),
+            "replacedTargetKey": replaced_target_key,
+            "status": "queued",
+        }
+        archive_install_jobs.append(job)
+        if mapping_entry is not None:
+            mapping_entry.update({
+                "status": "queued_native_vortex_archive_installation",
+                "transfer": {"status": "deferred_until_native_installation", "matchedEntry": None},
+                "archiveInstallJobId": job["jobId"],
+            })
+        logger.info(
+            "Queued Vortex native archive installation during the configured Mod Matching pass: source_ref=%s mod=%s archive=%s mod_id=%s file_id=%s matching_status=%s fomod=%s",
+            mod_ref, job["modName"], archive_path, job["nexusModId"], job["nexusFileId"],
+            job["matchingStatus"], fomod_snapshot.get("result"),
+        )
+        return True
 
     try:
         for progress_index, entry in enumerate(ordered_entries, start=1):
@@ -6911,7 +7702,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     transfer_trace_sample["matchingRows"] = deepcopy(matching_context.rows)
                     transfer_trace_sample["matchingResult"] = deepcopy(preflight_match.get("trace") or {})
                     transfer_trace_sample["matchingResult"].update({
-                        "function": "ModMatchingContext.find_candidates_across_rows(record, allow_automatic_identity=False)",
+                        "function": "ModMatchingContext.find_candidates_across_rows(record)",
                         "returnVariable": "preflight_matches_by_ref[mod_ref]",
                         "matchingTargetCatalogCount": matching_context.target_count,
                         "candidateCount": len(candidates),
@@ -7006,6 +7797,34 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         source_version = _source_mod_version(record)
                         target_version = _target_mod_version(existing_record)
                         version_mismatch = (source_manager == "mo2" and _versions_differ_for_local_import(record, existing_record))
+                        reuse_selection = metadata_selection_for_ref(mod_ref)
+                        if version_mismatch and source_folder is not None and _have_same_files(
+                                source_folder, existing_folder, logger):
+                            # Only the version text differs. Vortex keeps its files and its version.
+                            version_mismatch = False
+                            reuse_selection = {**reuse_selection, "version": False}
+                            logger.info(
+                                "MO2 and Vortex versions differ, but all files are identical; no files copied: "
+                                "name=%s id=%s mo2_version=%s vortex_version=%s",
+                                record.get("name"), existing_id, source_version, target_version,
+                            )
+                        if version_mismatch and installs_from_archive(archive_file_installer, mod_ref, record):
+                            if queue_native_archive_install(
+                                mod_ref, record, entry, preflight_match, replaced_target_key=str(existing_id),
+                            ):
+                                continue
+                            register_mod_mapping(
+                                mod_ref, record, entry,
+                                status="archive_manual_resolution_required_for_version_replacement",
+                                target_key=existing_id, target_record=existing_record, candidates=candidates,
+                            )
+                            copy_stats["modsSkippedNoFileTransfer"] += 1
+                            logger.warning(
+                                "Archive file Installer could not safely resolve the source archive for a Vortex version replacement; "
+                                "the currently installed target version was preserved without folder-copy fallback: source=%s target=%s",
+                                record.get("name") or mod_ref, existing_id,
+                            )
+                            continue
                         if version_mismatch and include_mod_files:
                             if source_folder is None:
                                 raise DirectVortexMigrationError(
@@ -7027,7 +7846,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                                 "replacementDeferredUntilCommit": True,
                             }
                             updated_existing = _merge_selected_vortex_metadata(
-                                existing_record, record, game_id, now_ms, existing_id, transfer_selection,
+                                existing_record, record, game_id, now_ms, existing_id, metadata_selection_for_ref(mod_ref),
                             )
                             new_mods[existing_id] = updated_existing
                             register_mod_mapping(
@@ -7080,7 +7899,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             "note": "The existing Vortex staging files were reused unchanged; overwrite evidence is based on the MO2 source folder.",
                         }
                         updated_existing = _merge_selected_vortex_metadata(
-                            existing_record, record, game_id, now_ms, existing_id, transfer_selection,
+                            existing_record, record, game_id, now_ms, existing_id, reuse_selection,
                         )
                         if is_root_mod(record) and str(existing_record.get("type") or "").casefold() != "dinput":
                             logger.warning(
@@ -7126,7 +7945,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         "targetModFolder": str(existing_folder),
                     }
                     updated_existing = _merge_selected_vortex_metadata(
-                        existing_record, record, game_id, now_ms, existing_id, transfer_selection,
+                        existing_record, record, game_id, now_ms, existing_id, metadata_selection_for_ref(mod_ref),
                     )
                     new_mods[existing_id] = updated_existing
                     register_mod_mapping(
@@ -7145,12 +7964,18 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                 # and keys allocated by this run are added below. The final
                 # lexists guard still catches an external race without rescanning
                 # the entire staging directory for every source mod.
-                mod_key, collision_fingerprint, _ = _allocate_vortex_mod_storage_key(
+                mod_key, collision_fingerprint = _allocate_vortex_mod_storage_key(
                     record, base_mod_key, existing_mods, new_mods,
                     reserved_keys=reserved_staging_keys,
                 )
-                if collision_fingerprint:
-                    logger.warning(
+                fomod_result = preflight_match.get("fomodVersionMatching")
+                if collision_fingerprint and isinstance(fomod_result, dict) and fomod_result.get("result") == "mismatched":
+                    logger.info(
+                        "Vortex has this mod only with another FOMOD choice; a separate variant is created: "
+                        "source_mod=%r existing=%r new=%r", record.get("name"), base_mod_key, mod_key,
+                    )
+                elif collision_fingerprint:
+                    logger.info(
                         "Vortex storage-key collision was resolved by allocating a new free key; "
                         "the fingerprint is used only as a deterministic key suffix, never for mod matching: "
                         "source_mod=%r original_key=%r allocated_key=%r fingerprint=%s",
@@ -7174,12 +7999,37 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     copy_stats["modsSkippedNoFileTransfer"] += 1
                     continue
 
+                if installs_from_archive(archive_file_installer, mod_ref, record):
+                    if queue_native_archive_install(mod_ref, record, entry, preflight_match):
+                        continue
+                    register_mod_mapping(
+                        mod_ref, record, entry,
+                        status="archive_manual_resolution_required",
+                        candidates=candidates,
+                    )
+                    mapping_entry = mod_mapping_by_ref.get(str(mod_ref))
+                    if mapping_entry is not None:
+                        mapping_entry["archiveLookupDuringModMatching"] = deepcopy(
+                            preflight_match.get("archiveLookupDuringModMatching")
+                            if isinstance(preflight_match.get("archiveLookupDuringModMatching"), dict) else {}
+                        )
+                    copy_stats["modsSkippedNoFileTransfer"] += 1
+                    logger.warning(
+                        "Archive file Installer was selected, but no verified local archive or exact Nexus ID pair was available; "
+                        "folder staging was intentionally not used as a fallback: mod=%s ref=%s",
+                        record.get("name") or mod_ref, mod_ref,
+                    )
+                    continue
+
                 if not include_mod_files:
                     register_mod_mapping(
                         mod_ref, record, entry, status="unmatched_mod_file_transfer_disabled",
                         candidates=candidates,
                     )
                     copy_stats["modsSkippedNoFileTransfer"] += 1
+                    if isinstance(archive_file_installer, (set, frozenset)):
+                        logger.info("Mod files follow after the archive installations: %s", record.get("name"))
+                        continue
                     logger.warning(
                         "No matching installed Vortex mod was found using the configured Mod Matching rows; "
                         "mod-file transfer is disabled, so no mod record or folder was reused/created: "
@@ -7269,8 +8119,6 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     profile_id = existing_profile_id or _new_vortex_profile_id(profiles_map)
     source_profile_extensions = source_profile.get("extensions") if isinstance(source_profile.get("extensions"), dict) else {}
     profile_data_meta = profile_data_metadata(source_profile)
-    local_saves = bool(transfer_selection.get("save_games", True) and profile_data_meta.get("localSaves"))
-    local_game_settings = bool(transfer_selection.get("game_settings", True) and profile_data_meta.get("localSettings"))
     mod_state: dict[str, Any] = {}
     for entry in ordered_entries:
         mod_ref = str(entry.get("modRef") or "")
@@ -7289,19 +8137,35 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         target_enabled = source_is_active if transfer_mod_status else False
         mod_state[mod_id] = {"enabled": target_enabled, "enabledTime": enabled_time}
 
-    # Mod relationships belong to IMod.rules, not to IProfile. Do not copy
-    # legacy/custom profile-level `rules` fields into a current Vortex profile.
+    # Mod relationships belong to IMod.rules, not to IProfile.
 
     existing_profile_record = existing_profile[1] if existing_profile and isinstance(existing_profile[1], dict) else {}
     # Native Vortex setProfile shallow-merges the IProfile object. Preserve
     # extension-owned feature flags from the existing destination profile,
     # while refreshing the Bridge-managed feature values from the MO2 transfer.
     profile_feature_values = deepcopy(_profile_feature_values(existing_profile_record))
-    profile_feature_values.update({
-        "local_game_settings": local_game_settings,
-        "local_loot_rules": local_loot_rules,
-        "local_saves": local_saves,
-    })
+    if source_manager == "mo2" and include_mod_rules:
+        # Mod Rules is an explicit replacement selection for the imported
+        # profile. Do not retain stale MMT relationship rows from an older
+        # version of the destination profile when the source has none.
+        profile_feature_values.pop("mmtProfileRelationships", None)
+        source_vortex_profile = (
+            source_profile_extensions.get("vortex")
+            if isinstance(source_profile_extensions.get("vortex"), dict) else {}
+        )
+        source_profile_features = (
+            source_vortex_profile.get("features")
+            if isinstance(source_vortex_profile.get("features"), dict) else {}
+        )
+        source_relationship_feature = source_profile_features.get("mmtProfileRelationships")
+        if isinstance(source_relationship_feature, dict):
+            profile_feature_values["mmtProfileRelationships"] = _map_mmt_profile_relationship_feature_to_target(
+                source_relationship_feature, mod_id_by_ref,
+            )
+    own_features = own_profile_features(
+        game_id, transfer_selection, profile_data_meta, profile_feature_values)
+    profile_feature_values.update(own_features)
+    local_saves, local_game_settings = own_features["local_saves"], own_features["local_game_settings"]
     profile_record = {
         "id": profile_id,
         "gameId": game_id,
@@ -7394,8 +8258,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         return placeholder_id
 
     if transfer_selection.get("archive", True):
-        for mod_ref, target_mod_key in mod_id_by_ref.items():
+        for position, (mod_ref, target_mod_key) in enumerate(mod_id_by_ref.items(), start=1):
             source_record = records_by_ref.get(mod_ref, {})
+            report_step("archive_check", position, len(mod_id_by_ref), str(source_record.get("name") or mod_ref))
             target_record = new_mods.get(target_mod_key)
             if not isinstance(target_record, dict):
                 target_record = existing_mods.get(target_mod_key)
@@ -7669,8 +8534,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     )
                     belongs_to_target = bool(
                         isinstance(existing_download, dict)
-                        and str(existing_installed.get("modId") or "") == str(target_mod_key)
                         and str(existing_installed.get("gameId") or "") == str(game_id)
+                        # Variants share one row, which names only the last of them.
+                        and (str(existing_installed.get("modId") or "") == str(target_mod_key)
+                             or str((existing_mods.get(str(target_mod_key)) or {}).get("archiveId") or "")
+                             == str(existing_archive_id))
                     )
                     if not isinstance(existing_download, dict):
                         previous_bad_archive_id = str(existing_archive_id)
@@ -7806,6 +8674,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     if archive_id:
                         target_record["archiveId"] = archive_id
                         archive_links_created += int(archive_id in new_downloads)
+                        archive_links_reused += int(archive_id not in new_downloads)
                         archive_files_copied += int(not archive_mapping.get("targetFileReused"))
                         archive_files_reused += int(bool(archive_mapping.get("targetFileReused")))
                         attributes = target_record.get("attributes") if isinstance(target_record.get("attributes"), dict) else {}
@@ -7896,6 +8765,52 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     target_mapping["archiveMapping"] = deepcopy(archive_mapping)
             archive_file_mappings[str(mod_ref)] = deepcopy(archive_mapping)
 
+        # Native Vortex choices are written only after the archive-linking pass
+        # has identified and verified the exact destination archive. This is
+        # deliberately later than metadata merging: source-side numeric indexes
+        # must never be copied into a different destination ModuleConfig.xml.
+        fomod_choices_written = 0
+        fomod_choices_skipped = 0
+        for position, (source_ref, target_mod_key) in enumerate(mod_id_by_ref.items(), start=1):
+            if not metadata_selection_for_ref(str(source_ref)).get("fomod", True):
+                continue
+            source_record = records_by_ref.get(str(source_ref))
+            report_step("fomod_write", position, len(mod_id_by_ref),
+                        str((source_record or {}).get("name") or source_ref))
+            target_record = new_mods.get(str(target_mod_key))
+            archive_mapping = archive_file_mappings.get(str(source_ref))
+            if not isinstance(source_record, dict) or not isinstance(target_record, dict):
+                continue
+            if not isinstance(archive_mapping, dict):
+                conversion = {"status": "skipped", "reason": "destination_archive_not_processed"}
+                fomod_choices_skipped += 1
+            else:
+                conversion = _apply_vortex_native_fomod_choices_for_verified_archive(
+                    source_record, target_record, archive_mapping, logger,
+                    convert_vortex_fomod_to_mo2_plus=bool(
+                        metadata_selection_for_ref(str(source_ref)).get("vortex_fomod_to_mo2_plus", False)
+                    ),
+                )
+                if conversion.get("status") == "written":
+                    fomod_choices_written += 1
+                elif source_record.get("fomod") is not None:
+                    fomod_choices_skipped += 1
+            if isinstance(archive_mapping, dict):
+                archive_mapping["fomodConversion"] = deepcopy(conversion)
+            mapping_entry = mod_mapping_by_ref.get(str(source_ref))
+            if isinstance(mapping_entry, dict):
+                mapping_entry["fomodConversion"] = deepcopy(conversion)
+                mapping_entry["archiveMapping"] = deepcopy(archive_mapping) if isinstance(archive_mapping, dict) else None
+                target_mapping = mapping_entry.get("target") if isinstance(mapping_entry.get("target"), dict) else None
+                if target_mapping is not None:
+                    target_mapping["allAttributes"] = deepcopy(target_record.get("attributes") or {})
+                    target_mapping["archiveMapping"] = deepcopy(archive_mapping) if isinstance(archive_mapping, dict) else None
+        if fomod_choices_written or fomod_choices_skipped:
+            logger.info(
+                "Vortex native FOMOD metadata conversion completed after destination archive verification: written=%d skipped=%d",
+                fomod_choices_written, fomod_choices_skipped,
+            )
+
         # Keep source-archive provenance visible for source mods that did not
         # receive a unique target through the configured Mod Matching rows.
         # This is lookup-only: it does not create a Vortex identity, copy an
@@ -7939,6 +8854,61 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         for mapping_entry in mod_mapping_by_ref.values():
             if isinstance(mapping_entry, dict) and isinstance(mapping_entry.get("target"), dict):
                 mapping_entry["archiveMapping"] = {"status": "not_selected"}
+
+        # Archive metadata transfer can be disabled while FOMOD selection
+        # transfer remains enabled. In that case, reuse only an archive already
+        # linked to the exact destination mod; do not copy/download one merely
+        # to create installerChoices.
+        fomod_choices_written = 0
+        fomod_choices_skipped = 0
+        download_catalog: dict[str, Any] = {}
+        download_catalog.update(existing_downloads)
+        download_catalog.update(updated_downloads)
+        download_catalog.update(new_downloads)
+        for position, (source_ref, target_mod_key) in enumerate(mod_id_by_ref.items(), start=1):
+            if not metadata_selection_for_ref(str(source_ref)).get("fomod", True):
+                continue
+            source_record = records_by_ref.get(str(source_ref))
+            report_step("fomod_write", position, len(mod_id_by_ref),
+                        str((source_record or {}).get("name") or source_ref))
+            target_record = new_mods.get(str(target_mod_key))
+            if not isinstance(source_record, dict) or not isinstance(target_record, dict):
+                continue
+            archive_id = str(target_record.get("archiveId") or "").strip()
+            download_row = download_catalog.get(archive_id) if archive_id else None
+            archive_file = (
+                _resolve_existing_vortex_download_file(download_row, vortex_download_root, game_id)
+                if isinstance(download_row, dict) else None
+            )
+            archive_mapping = {
+                "status": "existing_linked_archive_available_for_fomod_conversion" if archive_file else "existing_linked_archive_unavailable_for_fomod_conversion",
+                "targetArchiveId": archive_id or None,
+                "targetPath": str(archive_file) if archive_file is not None else None,
+            }
+            conversion = _apply_vortex_native_fomod_choices_for_verified_archive(
+                source_record, target_record, archive_mapping, logger,
+                convert_vortex_fomod_to_mo2_plus=bool(
+                    metadata_selection_for_ref(str(source_ref)).get("vortex_fomod_to_mo2_plus", False)
+                ),
+            )
+            archive_mapping["fomodConversion"] = deepcopy(conversion)
+            fomod_choices_written += int(conversion.get("status") == "written")
+            fomod_choices_skipped += int(conversion.get("status") != "written" and source_record.get("fomod") is not None)
+            mapping_entry = mod_mapping_by_ref.get(str(source_ref))
+            if isinstance(mapping_entry, dict):
+                mapping_entry["fomodConversion"] = deepcopy(conversion)
+                mapping_entry["archiveMapping"] = deepcopy(archive_mapping)
+                target_mapping = mapping_entry.get("target") if isinstance(mapping_entry.get("target"), dict) else None
+                if target_mapping is not None:
+                    target_mapping["archiveId"] = archive_id or None
+                    target_mapping["allAttributes"] = deepcopy(target_record.get("attributes") or {})
+                    target_mapping["archiveMapping"] = deepcopy(archive_mapping)
+        if fomod_choices_written or fomod_choices_skipped:
+            logger.info(
+                "Vortex native FOMOD metadata conversion completed using only existing destination-linked archives (archive transfer disabled): written=%d skipped=%d",
+                fomod_choices_written, fomod_choices_skipped,
+            )
+
 
     # Add transfer-created/reused target entries to the same in-memory catalog
     # so preserved Vortex rules use the exact matcher and candidate snapshot.
@@ -7996,8 +8966,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             invalid_mo2_priority_refs.add(source_ref)
 
     if file_conflict_scan_enabled:
-        for entry in source_active_ordered_entries:
+        for position, entry in enumerate(source_active_ordered_entries, start=1):
             mod_ref = str(entry.get("modRef") or "").strip()
+            report_step("overwrite_check", position, len(source_active_ordered_entries),
+                        str(records_by_ref.get(mod_ref, {}).get("name") or mod_ref))
             source_folder = source_folder_by_ref.get(mod_ref)
             if source_folder is None:
                 scan_stats["modsWithoutSourceFolder"].append({
@@ -8045,6 +9017,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             "no MO2 file inventory or derived before/after rules will be created"
         )
 
+    report_step("mod_rules")
     if source_manager == "mo2" and include_mo2_file_conflict_rules:
         mo2_overwrite_analysis, conflict_pairs, mo2_overwrite_edges = _build_mo2_overwrite_analysis(
             source_active_ordered_entries, path_owners, path_display_by_key, records_by_ref, mod_id_by_ref,
@@ -8074,7 +9047,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     preserved_vortex_rules_skipped = 0
     rule_rebuild_diagnostics: dict[str, Any] = {}
     preserved_vortex_rules_added, preserved_vortex_rules_skipped = _map_preserved_vortex_rules(
-        records_by_ref, mod_id_by_ref, new_mods, existing_mods, include_mod_rules, logger,
+        records_by_ref, new_mods, existing_mods, include_mod_rules, logger,
         active_source_refs={
             str(entry.get("modRef") or "").strip()
             for entry in ordered_entries
@@ -8084,15 +9057,17 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         target_profile_mod_ids=target_profile_mod_ids,
         include_dependencies=bool(transfer_selection.get("dependencies", True)),
         include_requires_recommends=bool(transfer_selection.get("requires_recommends", False)),
-        mo2_overwrite_edges=mo2_overwrite_edges if source_manager == "mo2" else None,
+        mo2_overwrite_edges=None,
         mo2_overwrite_rule_conflicts=mo2_overwrite_rule_conflicts,
         mod_mapping_by_ref=mod_mapping_by_ref,
         rule_rebuild_diagnostics=rule_rebuild_diagnostics,
         restore_source_rules=(source_manager != "mo2"),
+        preserve_existing_profile_scoped_rules=(source_manager == "mo2"),
+        preserve_profile_scoped_conflict_rules=(source_manager == "mo2"),
     )
     if source_manager == "mo2":
         logger.info(
-            "MO2 -> Vortex ordering policy: historical source Vortex before/after rules are ignored; MO2 priority/file-overwrite evidence is authoritative for ordering. Separately selected native Vortex dependency rules preserved in the MO2 companion manifest are remapped through the central mapping table, then supplemented by locally derived plugin-master/LOOT/companion dependencies."
+            "MO2 -> Vortex ordering policy: historical source Vortex before/after rules are ignored; MO2 priority/file-overwrite evidence is authoritative for ordering. Separately selected native Vortex dependency rules preserved in the MO2 companion manifest are remapped through the central mapping table, then supplemented by locally derived plugin-master/companion dependencies."
         )
 
     dependency_resolution_report: dict[str, Any] = {"status": "not_selected", "edges": [], "records": []}
@@ -8101,7 +9076,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             str(entry.get("modRef") or "").strip()
             for entry in ordered_entries
             if isinstance(entry, dict) and str(entry.get("modRef") or "").strip()
-        }
+        } & active_member_refs
         plugin_settings = source_profile.get("settings") if isinstance(source_profile.get("settings"), dict) else {}
         plugins_payload = plugin_settings.get("pluginsTxt")
         enabled_plugin_names: set[str] | None = None
@@ -8122,8 +9097,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             records_by_ref, active_source_refs, set(mod_id_by_ref), game_id, logger,
             enabled_plugin_names=enabled_plugin_names,
             game_master_names={str(value) for value in implicit_plugins if str(value).strip()},
-            loot_userlist=loot_userlist_document,
-        )
+            )
         dependency_resolution_report["status"] = "resolved"
         dependency_resolution_report["resolvedEdges"] = deepcopy(requirement_edges)
         if bool(transfer_selection.get("requires_recommends", False)):
@@ -8162,7 +9136,8 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             conflict_pairs = _vortex_source_file_conflict_pairs(
                 vortex_file_conflict_analysis if isinstance(vortex_file_conflict_analysis, dict) else None,
                 records_by_ref,
-                {str(entry.get("modRef") or "").strip() for entry in ordered_entries if isinstance(entry, dict)},
+                {str(entry.get("modRef") or "").strip() for entry in ordered_entries if isinstance(entry, dict)}
+                & active_member_refs,
                 mod_id_by_ref,
                 logger,
             )
@@ -8207,22 +9182,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     # retained unrelated rules) can now impose an actual opposite path.
     inactive_profile_conflicts = 0
     if source_manager == "mo2":
-        # Vortex reports a file-conflict pair unresolved unless the two involved
-        # mod records have a direct before/after/conflicts reference. Keep every
-        # MO2 file-conflict pair as a direct-rule candidate; do not compact a
-        # three-mod (or larger) conflict into a merely transitive rule chain.
-        # The priority-gap sort remains deterministic and processes adjacent
-        # relationships first, while all wider pairwise relationships are also
-        # written when they do not contradict an existing rule path.
-        ordered_conflict_pairs = sorted(
-            conflict_pairs,
-            key=lambda pair: (
-                ref_priority.get(pair[1], -1) - ref_priority.get(pair[0], -1),
-                ref_priority.get(pair[0], -1),
-                ref_priority.get(pair[1], -1),
-                pair[0].casefold(), pair[1].casefold(),
-            ),
-        )
+        # Source-folder overlaps are retained as audit evidence only. Final
+        # Variant-2 relationships are created after installation by scanning
+        # the actual destination Vortex staging folders and are written to the
+        # selected profile's MMT feature, never to persistent.mods[].rules.
+        ordered_conflict_pairs = []
         pair_report_by_refs = {
             (str(item.get("loserSourceRef") or ""), str(item.get("winnerSourceRef") or "")): item
             for item in mo2_overwrite_analysis.get("pairs", [])
@@ -8312,9 +9276,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             rule_graph.setdefault(later_id, set())
     if source_manager == "mo2":
         logger.info(
-            "MO2 file-conflict rule selection: enabled=%s; conflict_pairs=%d; direct_rules_created=%d. "
-            "Native Nexus and plugin-master requires remain governed by the separate Dependencies selection.",
-            bool(include_mo2_file_conflict_rules), len(conflict_pairs), rule_count,
+            "MO2 file-conflict relationship selection: enabled=%s; source_overlap_candidates=%d; global_vortex_order_rules_created=0. "
+            "Verified Variant-2 relationships are deferred until the destination Vortex staging folders are available and are stored profile-scoped.",
+            bool(include_mo2_file_conflict_rules), len(conflict_pairs),
         )
         outgoing_rule_counts = [
             len(value.get("rules", []))
@@ -8324,9 +9288,8 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         total_outgoing_rules = sum(outgoing_rule_counts)
         max_outgoing_rules = max(outgoing_rule_counts, default=0)
         logger.info(
-            "MO2 -> Vortex direct file-conflict rules: conflict_pair_candidates=%d direct_rules_created=%d already_represented_directly=%d blocked_by_opposite_rule_paths=%d total_rule_entries_in_written_mod_records=%d max_rules_on_one_mod=%d",
-            len(conflict_pairs), rule_count, rules_already_represented, existing_rule_cycles,
-            total_outgoing_rules, max_outgoing_rules,
+            "MO2 -> Vortex profile-scoped file-conflict preparation: source_overlap_candidates=%d global_order_rules_created=0 existing_global_rule_entries_preserved=%d; target-staging verification runs after staged folders are committed",
+            len(conflict_pairs), total_outgoing_rules,
         )
     if existing_rule_cycles:
         if source_manager == "mo2":
@@ -8488,6 +9451,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         "blockedByOppositeRulePath": existing_rule_cycles,
         "notInTargetProfile": inactive_profile_conflicts,
         "unrepresented": unrepresented_conflicts,
+        "profileScopedPendingPairs": sum(
+            1 for item in mo2_overwrite_analysis.get("pairs", [])
+            if item.get("vortexRuleStatus") == "pending_target_staging_scan"
+        ) if include_mo2_file_conflict_rules else 0,
     }
     dependency_source_audit = (
         _build_dependency_source_audit(
@@ -8510,11 +9477,47 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         )
         if source_manager == "mo2" and transfer_selection.get("dependencies", True) else {}
     )
+    archive_preflight_plan = None
+    if archive_file_installer:
+        from .archive_preflight import build_archive_preflight_plan
+        queued_by_ref = {
+            str(job.get("sourceModRef") or ""): job
+            for job in archive_install_jobs if isinstance(job, dict)
+        }
+        plan_items: list[dict[str, Any]] = []
+        # ordered_entries has only the mods that are installed by now.
+        for entry in selected_source_entries:
+            mod_ref = str(entry.get("modRef") or "").strip()
+            record = records_by_ref.get(mod_ref, {}) if mod_ref else {}
+            if not installs_from_archive(archive_file_installer, mod_ref, record):
+                continue
+            archive_data = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+            identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+            match = preflight_matches_by_ref.get(mod_ref, {})
+            archive_lookup = match.get("archiveLookupDuringModMatching") if isinstance(match.get("archiveLookupDuringModMatching"), dict) else {}
+            plan_items.append({
+                "modRef": mod_ref,
+                "name": str(record.get("name") or entry.get("name") or mod_ref),
+                "version": str(record.get("version") or ""),
+                "archiveFileName": archive_data.get("fileName") or archive_data.get("filename") or archive_lookup.get("sourceFileName"),
+                "archivePath": match.get("archivePath"),
+                "nexusModId": identifiers.get("nexusModId") or archive_data.get("modId") or archive_lookup.get("nexusModId"),
+                "nexusFileId": identifiers.get("nexusFileId") or archive_data.get("fileId") or archive_lookup.get("nexusFileId"),
+                "queueJob": queued_by_ref.get(mod_ref),
+                "targetInstalled": bool(match.get("status") == "matched" and not queued_by_ref.get(mod_ref)),
+                "ambiguous": bool(match.get("ambiguous") or match.get("sourceCollisionRefs")),
+                "reason": str(match.get("status") or ""),
+            })
+        archive_preflight_plan = build_archive_preflight_plan(
+            plan_items, target_manager="Vortex", game_domain=game_id,
+        )
+
     report = {
         **copy_stats,
         "transferTraceSample": deepcopy(transfer_trace_sample),
         "pluginState": plugin_state_diagnostics,
         "modFilesIncluded": bool(include_mod_files),
+        "fomodVersionMatching": deepcopy(fomod_matching_stats),
         "duplicateModCheck": {
             "criteria": deepcopy(matching_context.rows),
             "sourceDuplicatesSkipped": sum(1 for item in preflight_matches_by_ref.values() if item.get("sourceDuplicateRefs")),
@@ -8567,10 +9570,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             if isinstance(value, dict) and isinstance(value.get("rules"), list)
         ), default=0) if source_manager == "mo2" else 0,
         "mo2FileConflictRulesEnabled": bool(include_mo2_file_conflict_rules) if source_manager == "mo2" else False,
-        "mo2OverwriteRulesCreated": sum(
+        "mo2OverwriteRulesCreated": 0,
+        "mo2OverwriteRulesPending": sum(
             1 for item in mo2_overwrite_analysis.get("pairs", [])
-            if item.get("vortexRuleStatus") == "created_from_mo2_overwrite_evidence"
-        ) if source_manager == "mo2" else 0,
+            if item.get("vortexRuleStatus") == "pending_target_staging_scan"
+        ) if source_manager == "mo2" and include_mo2_file_conflict_rules else 0,
         "mo2OverwriteRulesAlreadyRepresented": sum(
             1 for item in mo2_overwrite_analysis.get("pairs", [])
             if item.get("vortexRuleStatus") == "already_represented_in_vortex"
@@ -8653,13 +9657,19 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         "stageTemporaryFolders": [str(path) for path in stage_folders],
         "stageDestinationByTemporary": stage_destinations,
         "stageReplaceExistingByTemporary": stage_replacements,
+        "archiveFileInstaller": {
+            "enabled": bool(archive_file_installer),
+            "queueRunsInsideVortex": True,
+            "queued": len(archive_install_jobs),
+        },
+        "archiveInstallQueueJobs": deepcopy(archive_install_jobs),
+        "archivePreflightPlan": deepcopy(archive_preflight_plan),
         "bundleSourceProfile": str(source_profile.get("name") or ""),
         "pluginOrder": list(source_profile.get("pluginOrder") or []),
         "pluginSettings": dict(source_profile.get("settings") or {}) if isinstance(source_profile.get("settings"), dict) else {},
         "profileData": {
             "localSaves": local_saves,
             "localSettings": local_game_settings,
-            "localLootRules": local_loot_rules,
             "saveFiles": list(profile_data_meta.get("saveFiles") or []),
             "gameSettingsFiles": list(profile_data_meta.get("gameSettingsFiles") or []),
         },
@@ -8686,6 +9696,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
 def _commit_staged_mod_folders(
     temporary_folders: list[Path], report: dict[str, Any], staging_root: Path,
     backup_root: Path, logger: logging.Logger,
+    report_step: Callable[..., None] | None = None,
 ) -> tuple[list[Path], list[tuple[Path, Path]]]:
     """Commit staged folders, backing up matched Vortex versions before replacement.
 
@@ -8704,6 +9715,8 @@ def _commit_staged_mod_folders(
         for index, temporary in enumerate(temporary_folders):
             destination_text = destinations.get(str(temporary)) if isinstance(destinations, dict) else None
             final_folder = Path(destination_text) if destination_text else staging_root / temporary.name.rsplit("__", 1)[-1]
+            if report_step is not None:
+                report_step("file_commit", index + 1, len(temporary_folders), final_folder.name)
             resolved_final = final_folder.resolve() if final_folder.exists() else final_folder.parent.resolve() / final_folder.name
             if resolved_final == staging_resolved or staging_resolved not in resolved_final.parents:
                 raise DirectVortexMigrationError(f"Prepared Vortex staging destination escapes the game staging folder: {final_folder}")
@@ -8718,7 +9731,7 @@ def _commit_staged_mod_folders(
                 backup_path = backup_folder / f"{index:04d}_{final_folder.name}"
                 if os.path.lexists(str(backup_path)):
                     raise FileExistsError(f"Replacement backup path already exists: {backup_path}")
-                os.replace(final_folder, backup_path)
+                move_folder(final_folder, backup_path)
                 replaced.append((backup_path, final_folder))
                 logger.info("Backed up previous Vortex mod files before applying the MO2 version: %s -> %s", final_folder, backup_path)
             elif os.path.lexists(str(final_folder)):
@@ -8730,13 +9743,705 @@ def _commit_staged_mod_folders(
                 if replacing and replaced:
                     backup_path, original_path = replaced[-1]
                     if original_path == final_folder and backup_path.exists() and not os.path.lexists(str(original_path)):
-                        os.replace(backup_path, original_path)
+                        move_folder(backup_path, original_path)
                         replaced.pop()
                 raise
         return created, replaced
     except Exception:
         _rollback_staged_mod_folders(created, replaced, logger)
         raise
+
+
+def _map_mmt_profile_relationship_feature_to_target(
+    source_feature: dict[str, Any],
+    mod_id_by_source_ref: dict[str, str],
+) -> dict[str, Any]:
+    """Rebind portable MMT relationship endpoints through the prepared mapping table.
+
+    This is metadata-only: a source manifest ID is replaced only when the
+    central Mod Matching table contains an exact successful mapping. Unknown
+    endpoints remain pending and retain their portable references.
+    """
+    feature = deepcopy(source_feature)
+    for section_name in ("collections", "profileTransfers"):
+        section = feature.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        for container in section.values():
+            if not isinstance(container, dict):
+                continue
+            rules = container.get("rules") if isinstance(container.get("rules"), list) else []
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                for endpoint in ("source", "target"):
+                    field = f"{endpoint}ModRef"
+                    state_field = f"{endpoint}Resolution"
+                    source_ref = str(rule.get(field) or "").strip()
+                    target_key = str(mod_id_by_source_ref.get(source_ref) or "").strip()
+                    if target_key:
+                        rule[field] = target_key
+                        rule[state_field] = "mapped_to_destination_profile"
+                    elif source_ref:
+                        rule[state_field] = "pending_destination_mapping"
+                    else:
+                        rule[state_field] = "missing_endpoint_reference"
+    feature["schemaVersion"] = max(2, int(feature.get("schemaVersion") or 1))
+    return feature
+
+
+def _mmt_relationship_kind(value: Any) -> str:
+    kind = str(value or "").strip().casefold().replace("-", "_")
+    aliases = {
+        "loadbefore": "before", "load_before": "before",
+        "loadafter": "after", "load_after": "after",
+        "conflict": "conflicts",
+    }
+    return aliases.get(kind, kind)
+
+
+def _mmt_profile_relationship_order_pairs(feature: Any) -> set[frozenset[str]]:
+    """Return explicit Variant-1 before/after pairs from profile feature data."""
+    result: set[frozenset[str]] = set()
+    root = feature if isinstance(feature, dict) else {}
+    for section_name in ("collections", "profileTransfers"):
+        section = root.get(section_name) if isinstance(root.get(section_name), dict) else {}
+        for container in section.values():
+            if not isinstance(container, dict):
+                continue
+            rules = container.get("rules") if isinstance(container.get("rules"), list) else []
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                if _mmt_relationship_kind(rule.get("type")) not in {"before", "after"}:
+                    continue
+                # Variant 2 is derived from file overlap; only explicit/native
+                # Variant-1 ordering suppresses a duplicate Variant-2 pair.
+                if rule.get("variant") == 2:
+                    continue
+                source_key = str(rule.get("sourceModRef") or "").strip()
+                target_key = str(rule.get("targetModRef") or "").strip()
+                if source_key and target_key and source_key != target_key:
+                    result.add(frozenset((source_key, target_key)))
+    return result
+
+
+def _collect_mo2_source_profile_variant1_rules(
+    manifest: dict[str, Any],
+    report: dict[str, Any],
+    target_mod_records: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Convert preserved Vortex order/conflict rules into profile-scoped MMT data.
+
+    Native source pointers are resolved only against the source manifest and
+    then through the successful central source-to-target mapping. No display
+    name or fuzzy match is used for relationship endpoints.
+    """
+    from .collection_transfer import _vortex_make_mod_reference
+
+    profiles = manifest.get("profiles") if isinstance(manifest.get("profiles"), list) else []
+    source_profile = profiles[0] if profiles and isinstance(profiles[0], dict) else {}
+    entries = source_profile.get("mods") if isinstance(source_profile.get("mods"), list) else []
+    records = manifest.get("mods") if isinstance(manifest.get("mods"), list) else []
+    records_by_ref = {
+        str(item.get("id") or "").strip(): item
+        for item in records if isinstance(item, dict) and str(item.get("id") or "").strip()
+    }
+    source_to_target = report.get("modStorageKeyBySourceRef") if isinstance(report.get("modStorageKeyBySourceRef"), dict) else {}
+    profile_members = report.get("profileModStateByModKey") if isinstance(report.get("profileModStateByModKey"), dict) else {}
+    target_records = target_mod_records if isinstance(target_mod_records, dict) else {}
+
+    alias_to_refs: dict[str, set[str]] = {}
+    for source_ref, source_record in records_by_ref.items():
+        alias_to_refs.setdefault(source_ref, set()).add(source_ref)
+        alias = _preserved_rule_vortex_key(source_record)
+        if alias:
+            alias_to_refs.setdefault(str(alias), set()).add(source_ref)
+
+    relationships: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        owner_ref = str(entry.get("modRef") or "").strip()
+        owner_key = str(source_to_target.get(owner_ref) or "").strip()
+        owner_record = records_by_ref.get(owner_ref)
+        if not owner_ref or not owner_key or owner_key not in profile_members or not isinstance(owner_record, dict):
+            continue
+        owner_extensions = owner_record.get("extensions") if isinstance(owner_record.get("extensions"), dict) else {}
+        owner_vortex = owner_extensions.get("vortex") if isinstance(owner_extensions.get("vortex"), dict) else {}
+        raw_rules = owner_vortex.get("modRules") if isinstance(owner_vortex.get("modRules"), list) else []
+        owner_target_record = target_records.get(owner_key)
+        owner_attributes = owner_target_record.get("attributes") if isinstance(owner_target_record, dict) and isinstance(owner_target_record.get("attributes"), dict) else {}
+        portable_source = _vortex_make_mod_reference(owner_attributes)
+        if not portable_source:
+            continue
+        for raw_rule in raw_rules:
+            if not isinstance(raw_rule, dict):
+                continue
+            raw_kind = _vortex_rule_type(raw_rule)
+            kind = _mmt_relationship_kind(raw_kind)
+            if kind not in {"before", "after", "conflicts", "incompatible"}:
+                continue
+            if kind in {"before", "after"} and vortex_rule_file_scope(raw_rule) is not None:
+                # File-scoped source rules are not global profile ordering.
+                continue
+            pointers = _preserved_rule_reference_pointers(raw_rule)
+            payload = raw_rule.get("rule") if isinstance(raw_rule.get("rule"), dict) else raw_rule
+            reference = payload.get("reference") if isinstance(payload, dict) else None
+            if not pointers and isinstance(reference, dict):
+                raw_mod_ref = str(reference.get("modRef") or "").strip()
+                if raw_mod_ref:
+                    pointers.append(raw_mod_ref)
+            if not pointers:
+                continue
+            matches = alias_to_refs.get(pointers[0], set())
+            if len(matches) != 1:
+                continue
+            target_source_ref = next(iter(matches))
+            target_key = str(source_to_target.get(target_source_ref) or "").strip()
+            if not target_key or target_key not in profile_members or target_key == owner_key:
+                continue
+            target_record = target_records.get(target_key)
+            target_attributes = target_record.get("attributes") if isinstance(target_record, dict) and isinstance(target_record.get("attributes"), dict) else {}
+            portable_target = _vortex_make_mod_reference(target_attributes)
+            if not portable_target:
+                continue
+            signature = (kind, owner_key, target_key)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            relationships.append({
+                "type": kind,
+                "sourceModRef": owner_key,
+                "targetModRef": target_key,
+                "origin": "preserved-source-vortex-mod-rule",
+                "variant": 1,
+                "confidence": "preserved_native_rule",
+                "portableSourceReference": deepcopy(portable_source),
+                "portableTargetReference": deepcopy(portable_target),
+                "sourceRule": {
+                    "type": kind,
+                    "source": deepcopy(portable_source),
+                    "reference": deepcopy(portable_target),
+                },
+            })
+    return relationships
+
+
+def _apply_mo2_profile_scoped_relationships(
+    manifest: dict[str, Any],
+    report: dict[str, Any],
+    patch: dict[str, Any],
+    target_state: dict[str, Any],
+    staging_root: Path,
+    logger: logging.Logger,
+    order_rule_storage: str | None = None,
+    report_step: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    """Persist MO2-derived V1/V2 relationships using the two-phase storage switch.
+
+    ``order_rule_storage`` is ``global`` or ``profile``; None uses the module default.
+
+    With USE_PROFILE_SCOPED_VORTEX_ORDER_RULES=False, Before/After relations
+    are written only as global native persistent.mods[].rules; the custom
+    profile feature retains only non-order relationships. With the switch True,
+    Before/After relations are stored only in the profile feature. Before that
+    future phase is enabled, the Vortex integration must resolve and link both
+    endpoints to the exact target profile's mod records so a profile-aware
+    consumer can apply them. Stock Vortex does not consume that feature today.
+
+    Variant 2 is built from complete inventories of actual target Vortex
+    staging folders, after new or replacement folders have been committed.
+    """
+    if _profile_source_manager(manifest, "") != "mo2":
+        return {"status": "not_applicable", "variant1RelationshipsCreated": 0, "variant2RelationshipsCreated": 0}
+
+    profile_scoped_order_rules = (
+        USE_PROFILE_SCOPED_VORTEX_ORDER_RULES if order_rule_storage is None
+        else order_rule_storage == ORDER_RULE_STORAGE_PROFILE
+    )
+    profile_id = str(report.get("profileId") or "").strip()
+    persistent_patch = patch.get("persistent") if isinstance(patch.get("persistent"), dict) else {}
+    profiles_patch = persistent_patch.get("profiles") if isinstance(persistent_patch.get("profiles"), dict) else {}
+    profile_record = profiles_patch.get(profile_id) if isinstance(profiles_patch.get(profile_id), dict) else None
+    if not profile_id or profile_record is None:
+        return {"status": "missing_profile_record", "variant1RelationshipsCreated": 0, "variant2RelationshipsCreated": 0}
+
+    features = profile_record.get("features") if isinstance(profile_record.get("features"), dict) else {}
+    feature = deepcopy(features.get("mmtProfileRelationships")) if isinstance(features.get("mmtProfileRelationships"), dict) else {}
+    mod_rules_selected = bool(report.get("modRulesIncluded"))
+    if not mod_rules_selected:
+        return {
+            "status": "not_selected", "variant1RelationshipsCreated": 0,
+            "variant2RelationshipsCreated": 0, "globalOrderRulesCreated": 0,
+        }
+
+    game_id = str(report.get("gameId") or "")
+    patch_mods_root = persistent_patch.get("mods") if isinstance(persistent_patch.get("mods"), dict) else {}
+    patch_mods = patch_mods_root.get(game_id) if isinstance(patch_mods_root.get(game_id), dict) else {}
+    state_persistent = target_state.get("persistent") if isinstance(target_state.get("persistent"), dict) else {}
+    state_mods_root = state_persistent.get("mods") if isinstance(state_persistent.get("mods"), dict) else {}
+    state_mods = state_mods_root.get(game_id) if isinstance(state_mods_root.get(game_id), dict) else {}
+    target_mod_records = dict(state_mods)
+    target_mod_records.update(patch_mods)
+
+    source_variant1 = _collect_mo2_source_profile_variant1_rules(manifest, report, target_mod_records)
+    existing_signatures: set[tuple[str, str, str]] = set()
+    for section_name in ("collections", "profileTransfers"):
+        section = feature.get(section_name) if isinstance(feature.get(section_name), dict) else {}
+        for container in section.values():
+            if not isinstance(container, dict):
+                continue
+            rules = container.get("rules") if isinstance(container.get("rules"), list) else []
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                kind = _mmt_relationship_kind(rule.get("type"))
+                source_key = str(rule.get("sourceModRef") or "").strip()
+                target_key = str(rule.get("targetModRef") or "").strip()
+                if kind and source_key and target_key:
+                    existing_signatures.add((kind, source_key, target_key))
+    native_variant1_added = 0
+    new_source_variant1: list[dict[str, Any]] = []
+    for relationship in source_variant1:
+        signature = (
+            _mmt_relationship_kind(relationship.get("type")),
+            str(relationship.get("sourceModRef") or ""),
+            str(relationship.get("targetModRef") or ""),
+        )
+        if signature in existing_signatures:
+            continue
+        existing_signatures.add(signature)
+        new_source_variant1.append(relationship)
+        native_variant1_added += 1
+
+    # Build target staging inventories only when the independent MO2 file-rule
+    # option is enabled. Missing/unsafe folders, invalid priorities and mapping
+    # collisions never produce speculative ordering relationships.
+    variant2_relationships: list[dict[str, Any]] = []
+    evaluated_mod_keys: set[str] = set()
+    staging_diagnostics: dict[str, Any] = {
+        "source": "vortex-post-install-staging-inventory",
+        "status": "not_selected" if not report.get("mo2FileConflictRulesEnabled") else "completed_no_overlaps",
+        "profileMembersConsidered": 0,
+        "disabledOrUnknownActivation": [],
+        "completeStagingInventories": 0,
+        "incompleteInventories": [],
+        "modsMissingPriority": [],
+        "duplicateTargetModKeys": [],
+        "actualOverlapPairCount": 0,
+        "samePriorityPairsSkipped": 0,
+        "variant1PairsSuppressed": 0,
+        "unresolvedReferencePairs": 0,
+        "variant2RelationshipsGenerated": 0,
+        "rulesReadyForProfileStorage": True,
+    }
+    if report.get("mo2FileConflictRulesEnabled"):
+        from .collection_transfer import _scan_vortex_staging_mod_files, _vortex_make_mod_reference
+
+        profiles = manifest.get("profiles") if isinstance(manifest.get("profiles"), list) else []
+        source_profile = profiles[0] if profiles and isinstance(profiles[0], dict) else {}
+        profile_entries = source_profile.get("mods") if isinstance(source_profile.get("mods"), list) else []
+        mod_map = report.get("modStorageKeyBySourceRef") if isinstance(report.get("modStorageKeyBySourceRef"), dict) else {}
+        profile_mod_state = profile_record.get("modState") if isinstance(profile_record.get("modState"), dict) else {}
+        entry_by_ref: dict[str, dict[str, Any]] = {}
+        disabled_or_unknown_activation: list[dict[str, str]] = []
+        for entry in profile_entries:
+            if not isinstance(entry, dict):
+                continue
+            source_ref = str(entry.get("modRef") or "").strip()
+            target_key = str(mod_map.get(source_ref) or "").strip()
+            if not source_ref or not target_key or target_key not in profile_mod_state:
+                continue
+            # Only an explicitly active source-profile member can contribute
+            # file-overlap ordering. Disabled or unknown activation state is
+            # insufficient evidence, even if a target staging directory exists.
+            if entry.get("enabled") is not True:
+                disabled_or_unknown_activation.append({
+                    "sourceRef": source_ref,
+                    "reason": "source_mod_disabled" if entry.get("enabled") is False else "source_activation_unknown",
+                })
+                continue
+            entry_by_ref[source_ref] = entry
+        staging_diagnostics["disabledOrUnknownActivation"] = disabled_or_unknown_activation
+        staging_diagnostics["profileMembersConsidered"] = len(entry_by_ref)
+
+        target_owners: dict[str, list[str]] = {}
+        for source_ref, entry in entry_by_ref.items():
+            target_key = str(mod_map.get(source_ref) or "").strip()
+            if target_key:
+                target_owners.setdefault(target_key, []).append(source_ref)
+        duplicate_target_keys = sorted(
+            key for key, refs in target_owners.items() if len(set(refs)) > 1
+        )
+        duplicate_target_refs = {
+            source_ref for key in duplicate_target_keys for source_ref in target_owners[key]
+        }
+        staging_diagnostics["duplicateTargetModKeys"] = duplicate_target_keys
+
+        priorities: dict[str, int] = {}
+        inventory_by_ref: dict[str, dict[str, Any]] = {}
+        portable_by_ref: dict[str, dict[str, Any]] = {}
+        installation_path_by_ref: dict[str, str] = {}
+        incomplete: list[dict[str, str]] = []
+        missing_priority: list[str] = []
+        for position, (source_ref, entry) in enumerate(entry_by_ref.items(), start=1):
+            if report_step is not None:
+                report_step("staging_rules", position, len(entry_by_ref), str(mod_map.get(source_ref) or source_ref))
+            if source_ref in duplicate_target_refs:
+                incomplete.append({"sourceRef": source_ref, "reason": "duplicate_target_mapping"})
+                continue
+            raw_priority = entry.get("priority")
+            if isinstance(raw_priority, bool) or raw_priority is None:
+                missing_priority.append(source_ref)
+                continue
+            if isinstance(raw_priority, int):
+                priority = raw_priority
+            elif isinstance(raw_priority, str) and re.fullmatch(r"[+-]?\d+", raw_priority.strip()):
+                priority = int(raw_priority.strip())
+            else:
+                missing_priority.append(source_ref)
+                continue
+            priorities[source_ref] = priority
+            target_key = str(mod_map.get(source_ref) or "").strip()
+            target_record = target_mod_records.get(target_key)
+            if not isinstance(target_record, dict) or target_record.get("mvtbTargetType") == "download_only":
+                incomplete.append({"sourceRef": source_ref, "reason": "target_mod_record_unavailable"})
+                continue
+            raw_install = str(target_record.get("installationPath") or target_key).strip()
+            normalized_install = raw_install.replace("\\", "/")
+            windows_path = PureWindowsPath(raw_install)
+            relative_path = PurePosixPath(normalized_install)
+            if (
+                not raw_install or windows_path.drive or windows_path.is_absolute()
+                or relative_path.is_absolute()
+                or any(part in {"", ".", ".."} for part in relative_path.parts)
+            ):
+                incomplete.append({"sourceRef": source_ref, "reason": "unsafe_installation_path"})
+                continue
+            folder = staging_root.joinpath(*relative_path.parts)
+            inventory = _scan_vortex_staging_mod_files(folder)
+            if inventory.get("complete") is not True:
+                incomplete.append({
+                    "sourceRef": source_ref,
+                    "reason": "incomplete_staging_inventory",
+                    "scanErrors": list(inventory.get("scanErrors") or [])[:5],
+                })
+                continue
+            attributes = target_record.get("attributes") if isinstance(target_record.get("attributes"), dict) else {}
+            portable = _vortex_make_mod_reference(attributes)
+            if not portable:
+                incomplete.append({"sourceRef": source_ref, "reason": "portable_mod_reference_unavailable"})
+                continue
+            inventory_by_ref[source_ref] = inventory
+            portable_by_ref[source_ref] = portable
+            installation_path_by_ref[source_ref] = raw_install
+
+        # Both the files and the priority of these mods are known, so this
+        # transfer decides every order rule between two of them.
+        evaluated_mod_keys = {str(mod_map.get(ref) or "").strip() for ref in inventory_by_ref}
+        existing_variant1_pairs = _mmt_profile_relationship_order_pairs(feature)
+        existing_variant1_pairs.update(
+            frozenset((str(item.get("sourceModRef") or ""), str(item.get("targetModRef") or "")))
+            for item in source_variant1
+            if item.get("sourceModRef")
+            and item.get("targetModRef")
+            and _mmt_relationship_kind(item.get("type")) in {"before", "after"}
+        )
+        overlap_records = [
+            {
+                "ref": source_ref,
+                "ownerRef": source_ref,
+                "aliases": [source_ref, str(mod_map.get(source_ref) or "")],
+                "enabled": True,
+                "priority": priorities.get(source_ref),
+                "complete": inventory.get("complete") is True,
+                "files": inventory.get("files", set()),
+            }
+            for source_ref, inventory in inventory_by_ref.items()
+        ]
+        overlap_evidence = build_priority_overlap_evidence(
+            overlap_records, suppressed_pairs=existing_variant1_pairs,
+        )
+        shared_paths_by_pair = {
+            (item["winnerRef"], item["loserRef"]): set(item["sharedPaths"])
+            for item in overlap_evidence["candidatePairs"]
+        }
+        same_priority_pairs = set(overlap_evidence["samePriorityPairs"])
+        variant1_suppressed = len(overlap_evidence["suppressedPairs"])
+        variant1_suppressed_source_pairs: set[tuple[str, str]] = {
+            (str(item["loserRef"]), str(item["winnerRef"]))
+            for item in overlap_evidence["suppressedPairs"]
+        }
+        unresolved_pairs = 0
+        for evidence_pair in overlap_evidence["pairs"]:
+            winner_ref = evidence_pair["winnerRef"]
+            loser_ref = evidence_pair["loserRef"]
+            shared_files = set(evidence_pair["sharedPaths"])
+            winner_key = str(mod_map.get(winner_ref) or "").strip()
+            loser_key = str(mod_map.get(loser_ref) or "").strip()
+            if not winner_key or not loser_key or winner_key == loser_key:
+                unresolved_pairs += 1
+                log_order_pair_decision(
+                    logger, source="mo2-profile-transfer-variant2",
+                    left=winner_ref, right=loser_ref, winner=winner_ref, loser=loser_ref,
+                    winner_priority=priorities.get(winner_ref), loser_priority=priorities.get(loser_ref),
+                    shared_paths=shared_files, result="unresolved_target_mapping",
+                    evidence={"winnerTargetKey": winner_key, "loserTargetKey": loser_key},
+                )
+                continue
+            portable_source = portable_by_ref.get(winner_ref)
+            portable_target = portable_by_ref.get(loser_ref)
+            if not isinstance(portable_source, dict) or not isinstance(portable_target, dict):
+                unresolved_pairs += 1
+                log_order_pair_decision(
+                    logger, source="mo2-profile-transfer-variant2",
+                    left=winner_ref, right=loser_ref, winner=winner_ref, loser=loser_ref,
+                    winner_priority=priorities.get(winner_ref), loser_priority=priorities.get(loser_ref),
+                    shared_paths=shared_files, result="unresolved_portable_reference",
+                    evidence={"winnerReferenceAvailable": isinstance(portable_source, dict),
+                              "loserReferenceAvailable": isinstance(portable_target, dict)},
+                )
+                continue
+            ordered_paths = sorted(shared_files, key=str.casefold)
+            variant2_relationships.append({
+                "type": "after",
+                "sourceModRef": winner_key,
+                "targetModRef": loser_key,
+                "origin": "profile-transfer-post-install-staging-file-overlap",
+                "variant": 2,
+                "confidence": "verified_target_staging_overlap",
+                "sourcePriority": priorities.get(winner_ref),
+                "targetPriority": priorities.get(loser_ref),
+                "sourceInstallationPath": installation_path_by_ref.get(winner_ref),
+                "targetInstallationPath": installation_path_by_ref.get(loser_ref),
+                "portableSourceReference": deepcopy(portable_source),
+                "portableTargetReference": deepcopy(portable_target),
+                "evidence": {
+                    "kind": "shared_relative_file_paths_in_vortex_staging",
+                    "sharedPathCount": len(shared_files),
+                    "samplePaths": ordered_paths[:3],
+                    "inventoryStage": "post_install_vortex_staging",
+                },
+                "sourceRule": {
+                    "type": "after",
+                    "source": deepcopy(portable_source),
+                    "reference": deepcopy(portable_target),
+                },
+            })
+            log_order_pair_decision(
+                logger, source="mo2-profile-transfer-variant2",
+                left=winner_ref, right=loser_ref, winner=winner_ref, loser=loser_ref,
+                winner_priority=priorities.get(winner_ref), loser_priority=priorities.get(loser_ref),
+                shared_paths=ordered_paths, result="applied_profile_scoped_variant2",
+                evidence={"inventoryStage": "post_install_vortex_staging",
+                          "confidence": "verified_target_staging_overlap"},
+            )
+
+        staging_diagnostics.update({
+            "status": (
+                "completed_with_gaps" if incomplete or missing_priority or duplicate_target_keys or disabled_or_unknown_activation
+                else "completed" if inventory_by_ref else "completed_no_complete_inventories"
+            ),
+            "completeStagingInventories": len(inventory_by_ref),
+            "incompleteInventories": incomplete,
+            "modsMissingPriority": sorted(missing_priority, key=str.casefold),
+            "actualOverlapPairCount": len(shared_paths_by_pair),
+            "samePriorityPairsSkipped": len(same_priority_pairs),
+            "variant1PairsSuppressed": variant1_suppressed,
+            "orderEvidenceContract": "priority-overlap-v1",
+            "unresolvedReferencePairs": unresolved_pairs,
+            "variant2RelationshipsGenerated": len(variant2_relationships),
+        })
+        for evidence_pair in overlap_evidence.get("suppressedPairs", []):
+            log_order_pair_decision(
+                logger, source="mo2-profile-transfer-variant2",
+                left=evidence_pair.get("winnerRef", ""), right=evidence_pair.get("loserRef", ""),
+                winner=evidence_pair.get("winnerRef"), loser=evidence_pair.get("loserRef"),
+                winner_priority=evidence_pair.get("winnerPriority"), loser_priority=evidence_pair.get("loserPriority"),
+                shared_paths=evidence_pair.get("sharedPaths", ()), result="suppressed_by_variant1",
+                evidence={"suppression": "existing_explicit_before_after"},
+            )
+        log_order_scan_summary(
+            logger, source="mo2-profile-transfer-variant2", status=staging_diagnostics["status"],
+            inventories_scanned=len(inventory_by_ref), pairs_considered=overlap_evidence.get("overlapPairCount", 0),
+            pairs_applied=len(variant2_relationships), pairs_suppressed=variant1_suppressed,
+            pairs_skipped=len(same_priority_pairs), pairs_unresolved=unresolved_pairs,
+        )
+
+    profile_transfers = deepcopy(feature.get("profileTransfers")) if isinstance(feature.get("profileTransfers"), dict) else {}
+    transfer_key = f"transfer-{profile_id}"
+    transfer_rules: list[dict[str, Any]] = []
+    transfer_seen: set[tuple[str, str, str]] = set()
+    for relationship in new_source_variant1:
+        signature = (
+            _mmt_relationship_kind(relationship.get("type")),
+            str(relationship.get("sourceModRef") or ""),
+            str(relationship.get("targetModRef") or ""),
+        )
+        if signature in transfer_seen:
+            continue
+        transfer_seen.add(signature)
+        transfer_rules.append(relationship)
+    for relationship in variant2_relationships:
+        signature = (
+            _mmt_relationship_kind(relationship.get("type")),
+            str(relationship.get("sourceModRef") or ""),
+            str(relationship.get("targetModRef") or ""),
+        )
+        if signature in transfer_seen:
+            continue
+        transfer_seen.add(signature)
+        transfer_rules.append(relationship)
+    profile_order_rule_count = sum(
+        1 for rule in transfer_rules
+        if _mmt_relationship_kind(rule.get("type")) in {"before", "after"}
+    )
+    global_order_rules_created = 0
+    global_order_result: dict[str, Any] | None = None
+    if profile_scoped_order_rules:
+        # Phase 2 (future): keep ordering exclusively in the profile-owned
+        # feature. The Vortex integration must link both endpoints against
+        # this exact profile's target modState before enabling native sorting.
+        profile_rules = transfer_rules
+    else:
+        # Phase 1 (current): Vortex's stock sorter only understands global
+        # persistent.mods[].rules. Emit ONLY Before/After here; never emit
+        # these same order rules in the profile feature at the same time.
+        profile_rules = [
+            rule for rule in transfer_rules
+            if _mmt_relationship_kind(rule.get("type")) not in {"before", "after"}
+        ]
+        state_profiles = state_persistent.get("profiles") if isinstance(state_persistent.get("profiles"), dict) else {}
+        global_order_result = replace_global_order_rules(
+            [
+                rule for rule in transfer_rules
+                if _mmt_relationship_kind(rule.get("type")) in {"before", "after"}
+            ],
+            patch_mods, state_mods, {**state_profiles, **profiles_patch},
+            profile_id, game_id, evaluated_mod_keys, logger,
+        )
+        global_order_rules_created = global_order_result["created"]
+        # The read-back compares against these arrays, which were captured
+        # before the order rules existed.
+        expected_rules = report.get("modRulesByModKey")
+        if isinstance(expected_rules, dict):
+            for mod_key in global_order_result["touchedModIds"]:
+                expected_rules[mod_key] = deepcopy(patch_mods[mod_key]["rules"])
+
+    profile_transfers[transfer_key] = {
+        "transferId": profile_id,
+        "profileId": profile_id,
+        "profileName": str(profile_record.get("name") or profile_id),
+        "schemaVersion": 2,
+        "source": "mo2-profile-transfer",
+        "rules": profile_rules,
+    }
+    feature["schemaVersion"] = 2
+    feature["profileTransfers"] = profile_transfers
+    features["mmtProfileRelationships"] = feature
+    profile_record["features"] = features
+
+    if profile_scoped_order_rules:
+        enforcement_status = build_profile_rule_enforcement_status(
+            profile_order_rule_count, len(profile_rules),
+        )
+    else:
+        enforcement_status = {
+            "profileScopedOrderRulesStored": 0,
+            "profileScopedRelationshipCount": len(profile_rules),
+            "nativeProfileSorterSupported": True,
+            "nativeProfileSorterEnforced": bool(global_order_rules_created),
+            "profileOrderEnforcementStatus": (
+                "global_native_rules_created" if global_order_rules_created
+                else "no_global_order_rules_created"
+            ),
+            "profileRelationshipFeaturePath": "features.mmtProfileRelationships",
+            "profileOrderEnforcementWarning": global_order_rule_warning(global_order_result),
+            "profileOrderEnforcementNotice": global_order_rule_notice(global_order_result),
+            "profileOrderEnforcementUpstreamIssue": "",
+        }
+    diagnostics = {
+        "status": "completed",
+        "profileId": profile_id,
+        "sourceVariant1Relationships": len(source_variant1),
+        "variant1RelationshipsAdded": native_variant1_added,
+        "variant2": staging_diagnostics,
+        "profileTransferRuleCount": len(transfer_rules),
+        "globalOrderRulesCreated": global_order_rules_created,
+        "globalConflictOrIncompatibleRulesCreated": 0,
+        "globalOrderRules": deepcopy(global_order_result),
+        "orderRuleStorageMode": "profile_scoped" if profile_scoped_order_rules else "global_native",
+        "profileFeature": "features.mmtProfileRelationships.profileTransfers",
+        **enforcement_status,
+    }
+    report["profileScopedRelationships"] = diagnostics
+    report["profileOrderEnforcement"] = deepcopy(enforcement_status)
+    if enforcement_status.get("profileOrderEnforcementNotice"):
+        report["profileOrderEnforcementNotice"] = enforcement_status["profileOrderEnforcementNotice"]
+        logger.info("%s", enforcement_status["profileOrderEnforcementNotice"])
+    if enforcement_status.get("profileOrderEnforcementWarning"):
+        report["profileOrderEnforcementWarning"] = enforcement_status["profileOrderEnforcementWarning"]
+        logger.warning("%s", enforcement_status["profileOrderEnforcementWarning"])
+    report["profileScopedVariant1RelationshipsCreated"] = len(source_variant1)
+    report["profileScopedVariant2RelationshipsCreated"] = len(variant2_relationships)
+    report["globalOrderRulesCreated"] = global_order_rules_created
+    report["mo2OverwriteRulesCreated"] = 0
+    dependency_audit = report.get("dependencySourceAudit")
+    if isinstance(dependency_audit, dict):
+        sources = dependency_audit.get("sources") if isinstance(dependency_audit.get("sources"), dict) else {}
+        conflict_source = sources.get("mo2_file_conflict") if isinstance(sources.get("mo2_file_conflict"), dict) else None
+        if conflict_source is not None:
+            conflict_rules = conflict_source.get("rules") if isinstance(conflict_source.get("rules"), dict) else {}
+            conflict_rules["profileScopedVariant2Created"] = len(variant2_relationships)
+            conflict_rules["variant1PairsSuppressed"] = int(staging_diagnostics.get("variant1PairsSuppressed") or 0)
+            conflict_rules["notVerifiedInDestinationStaging"] = int(staging_diagnostics.get("unresolvedReferencePairs") or 0) + len(staging_diagnostics.get("incompleteInventories") or [])
+            conflict_source["rules"] = conflict_rules
+            sources["mo2_file_conflict"] = conflict_source
+            dependency_audit["sources"] = sources
+
+    # Keep the older source-side overlap report useful while making its evidence
+    # boundary explicit: only pairs confirmed in target staging receive a final
+    # profile-scoped success state.
+    source_ref_by_target_key = {
+        str(target_key): str(source_ref)
+        for source_ref, target_key in (report.get("modStorageKeyBySourceRef", {}) or {}).items()
+        if str(source_ref) and str(target_key)
+    }
+    skipped_global_pairs = {
+        (item["loser"], item["winner"])
+        for item in (global_order_result or {}).get("skippedConflicts", [])
+    }
+    source_pair_status = {
+        (
+            source_ref_by_target_key.get(str(item.get("targetModRef") or ""), ""),
+            source_ref_by_target_key.get(str(item.get("sourceModRef") or ""), ""),
+        ): (
+            "stored_profile_scoped_variant2" if profile_scoped_order_rules
+            else "blocked_by_existing_vortex_rule"
+            if (item.get("targetModRef"), item.get("sourceModRef")) in skipped_global_pairs
+            else "stored_global_native"
+        )
+        for item in variant2_relationships
+    }
+    for pair in (report.get("mo2OverwriteAnalysis", {}).get("pairs", [])
+                 if isinstance(report.get("mo2OverwriteAnalysis"), dict) else []):
+        if not isinstance(pair, dict):
+            continue
+        key = (str(pair.get("loserSourceRef") or ""), str(pair.get("winnerSourceRef") or ""))
+        pair["vortexRuleStatus"] = (
+            source_pair_status[key] if key in source_pair_status
+            else "suppressed_by_variant1" if key in variant1_suppressed_source_pairs
+            else "not_verified_in_destination_staging"
+        )
+    logger.info(
+        "MO2 -> Vortex relationship storage: mode=%s source_variant1=%d target_staging_variant2=%d profile=%s; global order rules created=%d replaced=%d skipped=%d",
+        diagnostics["orderRuleStorageMode"], len(source_variant1), len(variant2_relationships), profile_id,
+        global_order_rules_created, (global_order_result or {}).get("replaced", 0),
+        len((global_order_result or {}).get("skippedConflicts", [])),
+    )
+    return diagnostics
 
 
 def _rollback_staged_mod_folders(
@@ -8755,8 +10460,8 @@ def _rollback_staged_mod_folders(
         try:
             if backup_path.exists() and not os.path.lexists(str(original_path)):
                 original_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup_path, original_path)
-                logger.warning("Restored previous Vortex mod files after failed transfer: %s", original_path)
+                move_folder(backup_path, original_path)
+                logger.info("Restored previous Vortex mod files after failed transfer: %s", original_path)
         except OSError:
             logger.exception("Could not restore replaced Vortex staging folder; backup remains at %s", backup_path)
 
@@ -8842,18 +10547,11 @@ def import_collection_mod_files_to_vortex(
     else:
         raise DirectVortexMigrationError("The Vortex staging destination overlaps the extracted Collection source folders.")
 
-    # The Collection payload is extracted beside the selected Vortex instance
-    # (rather than in the OS temp directory) so it normally shares a volume
-    # with Vortex staging. Use Profile Transfer's hard-link path when the
-    # filesystem confirms that this is safe; _copy_or_link_mod transparently
-    # copies on filesystems/permissions where an individual hard link fails.
-    use_staging_hardlinks = _paths_share_filesystem(sidecar_root, staging_root)
+    # Collection mod payloads are always materialized as independent files.
+    # Sharing a filesystem is not a reason to hard-link source and target data.
+    legacy_hardlink_request = False
     logger.info(
-        "Collections -> Vortex staging materialization strategy: mode=%s same_filesystem=%s source_device=%s destination_device=%s",
-        "hardlink_with_copy_fallback" if use_staging_hardlinks else "copy",
-        use_staging_hardlinks,
-        _filesystem_device_for_path(sidecar_root),
-        _filesystem_device_for_path(staging_root),
+        "Collections -> Vortex staging materialization strategy: independent file copies only; hardlinks are disabled."
     )
 
     records = manifest.get("mods") if isinstance(manifest.get("mods"), list) else []
@@ -8954,7 +10652,7 @@ def import_collection_mod_files_to_vortex(
         )
         patch, report, temporary_folders, _new_mods = _prepare_mod_entries(
             prepared_manifest, sidecar_root.parent, state, target_game, staging_root,
-            str(prepared_profiles[0]["name"]), use_staging_hardlinks, logger,
+            str(prepared_profiles[0]["name"]), legacy_hardlink_request, logger,
             include_mod_rules=bool(transfer_selection.get("mod_rules", True)),
             include_mod_files=True,
             progress_callback=progress_callback,
@@ -9221,41 +10919,17 @@ def rollback_collection_mod_files_from_vortex(
 
 def _replace_profile_in_profiles_map(
     profiles: Any, profile_id: str, replacement: dict[str, Any],
-) -> Any:
-    """Return a profiles container with one complete IProfile replaced.
-
-    Supports Vortex's usual flat ID map and the older game-grouped map shape.
-    The selected profile is replaced as a whole; unrelated profiles are retained.
-    """
+) -> dict[str, Any]:
+    """Replace one complete profile in Vortex's current flat ID map."""
     wanted = str(profile_id).casefold()
-    result = deepcopy(profiles) if isinstance(profiles, (dict, list)) else {}
-    if isinstance(result, dict):
-        # Current Vortex layout: persistent.profiles[profileId] = IProfile.
-        for key, value in list(result.items()):
-            value_id = str(value.get("id") or "").casefold() if isinstance(value, dict) else ""
-            if str(key).casefold() == wanted or value_id == wanted:
-                result[key] = deepcopy(replacement)
-                return result
-        # Compatibility with older game-grouped layouts:
-        # persistent.profiles[gameId][profileId] = IProfile.
-        for group in result.values():
-            if not isinstance(group, dict) or "modState" in group:
-                continue
-            for key, value in list(group.items()):
-                value_id = str(value.get("id") or "").casefold() if isinstance(value, dict) else ""
-                if str(key).casefold() == wanted or value_id == wanted:
-                    group[key] = deepcopy(replacement)
-                    return result
-        result[str(profile_id)] = deepcopy(replacement)
-        return result
-    if isinstance(result, list):
-        for index, value in enumerate(result):
-            if isinstance(value, dict) and str(value.get("id") or "").casefold() == wanted:
-                result[index] = deepcopy(replacement)
-                return result
-        result.append(deepcopy(replacement))
-        return result
-    return {str(profile_id): deepcopy(replacement)}
+    result = deepcopy(profiles) if isinstance(profiles, dict) else {}
+    for key, value in list(result.items()):
+        value_id = str(value.get("id") or "").casefold() if isinstance(value, dict) else ""
+        if str(key).casefold() == wanted or value_id == wanted:
+            result[key] = deepcopy(replacement)
+            return result
+    result[str(profile_id)] = deepcopy(replacement)
+    return result
 
 
 def _profile_overwrite_patch(
@@ -9349,205 +11023,6 @@ def _merge_vortex_transfer_state(
                 current[key] = deepcopy(value)
     merge_node(target, incoming, ())
     return target
-
-
-def _deep_merge_state(target: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Merge Vortex state dictionaries while preserving all unrelated state."""
-    for key, value in incoming.items():
-        current = target.get(key)
-        if isinstance(current, dict) and isinstance(value, dict):
-            _deep_merge_state(current, value)
-        else:
-            target[key] = value
-    return target
-
-
-def _write_compact_merge_document(path: Path, document: dict[str, Any]) -> int:
-    """Stream one compact Vortex --merge JSON payload to disk.
-
-    ``json.dump`` avoids creating a second full-size serialized string in
-    memory, while compact separators reduce disk I/O for large profiles.
-    Whitespace is insignificant to Vortex' JSON parser.
-    """
-    with Path(path).open("w", encoding="utf-8", newline="\n") as handle:
-        json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
-        handle.write("\n")
-    return Path(path).stat().st_size
-
-
-def _merge_backup_document(
-    snapshot_path: Path, incoming_state: dict[str, Any], *, replace_profiles: bool = False,
-) -> dict[str, Any]:
-    """Preserve the backup envelope and merge changes into its actual state object."""
-    with snapshot_path.open("r", encoding="utf-8-sig") as handle:
-        document = json.load(handle)
-    if not isinstance(document, dict):
-        raise ValueError("The Vortex backup root must be a JSON object")
-    for key in ("state", "applicationState", "reduxState"):
-        nested = document.get(key)
-        if isinstance(nested, dict) and isinstance(nested.get("persistent"), dict):
-            _merge_vortex_transfer_state(nested, incoming_state, replace_profiles=replace_profiles)
-            return document
-    _merge_vortex_transfer_state(document, incoming_state, replace_profiles=replace_profiles)
-    return document
-
-
-def _decode_vortex_cli_scalar(raw: str) -> Any:
-    """Parse one scalar emitted by Vortex's flattened ``--get`` output."""
-    value = raw.strip()
-    if not value:
-        return ""
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        # Keep unquoted strings intact. Vortex normally JSON-quotes strings,
-        # but older builds may print a primitive directly.
-        return value
-
-
-def _decode_vortex_cli_value(
-    result: Any,
-    requested_path: str | None = None,
-    expected_child_keys: list[str] | None = None,
-) -> tuple[Any, str, bool]:
-    """Decode Vortex ``--get`` output (flattened key/value rows or JSON).
-
-    Vortex commonly prints entries as ``path.to.value = <json scalar>``
-    rather than returning a JSON object. Startup diagnostics may precede those
-    rows, so matching flattened rows are preferred when a path is known.
-    """
-    stdout = str(getattr(result, "stdout", "") or "").strip()
-    stdout = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stdout)
-
-    if requested_path:
-        prefix = requested_path + "."
-        expected_keys = tuple(str(item) for item in (expected_child_keys or []))
-        nested: dict[str, Any] = {}
-        found_rows = 0
-        direct_value: Any = None
-        direct_found = False
-
-        def assign_path(parts: list[str], value: Any) -> None:
-            target = nested
-            for part in parts[:-1]:
-                existing = target.get(part)
-                if not isinstance(existing, dict):
-                    existing = {}
-                    target[part] = existing
-                target = existing
-            if parts:
-                target[parts[-1]] = value
-
-        for line in stdout.splitlines():
-            if "=" not in line:
-                continue
-            raw_key, raw_value = line.split("=", 1)
-            key = raw_key.strip()
-            if key == requested_path:
-                direct_value = _decode_vortex_cli_scalar(raw_value)
-                direct_found = True
-                found_rows += 1
-                continue
-            if not key.startswith(prefix):
-                continue
-            suffix = key[len(prefix):]
-            if not suffix:
-                continue
-
-            # MO2-generated ids are dot-free. Preserve those known ids as a
-            # single dictionary key for profile.modState and persistent.mods,
-            # while still decoding profile metadata such as name and gameId.
-            if requested_path.startswith("persistent.mods.") and expected_keys:
-                matched_id = next((item for item in expected_keys
-                                   if suffix == item or suffix.startswith(item + ".")), None)
-                if matched_id is None:
-                    continue
-                tail = suffix[len(matched_id):].lstrip(".")
-                parts = [matched_id] + (tail.split(".") if tail else [])
-            elif (requested_path.startswith("persistent.profiles.")
-                  and suffix.startswith("modState.") and expected_keys):
-                mod_tail = suffix[len("modState."):]
-                matched_id = next((item for item in expected_keys
-                                   if mod_tail == item or mod_tail.startswith(item + ".")), None)
-                if matched_id is None:
-                    continue
-                tail = mod_tail[len(matched_id):].lstrip(".")
-                parts = ["modState", matched_id] + (tail.split(".") if tail else [])
-            else:
-                parts = suffix.split(".")
-
-            assign_path(parts, _decode_vortex_cli_scalar(raw_value))
-            found_rows += 1
-
-        if nested:
-            return nested, stdout, True
-        if direct_found:
-            return direct_value, stdout, True
-
-    # JSON is also accepted for Vortex versions/builds that return an object
-    # rather than the documented flattened ``path = value`` representation.
-    candidates = [stdout]
-    for opener, closer in (("{", "}"), ("[", "]")):
-        first, last = stdout.find(opener), stdout.rfind(closer)
-        if first >= 0 and last > first:
-            candidates.append(stdout[first:last + 1])
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            value = json.loads(candidate)
-            if isinstance(value, str):
-                try:
-                    nested_value = json.loads(value)
-                    return nested_value, stdout, True
-                except json.JSONDecodeError:
-                    pass
-            return value, stdout, True
-        except json.JSONDecodeError:
-            continue
-    return None, stdout, False
-
-
-
-def _vortex_get_command(executable: Path, target_root: Path, path: str) -> list[str]:
-    """Build a Vortex --get command without a redundant default user-data flag."""
-    command = [str(executable)]
-    app_data = os.environ.get("APPDATA")
-    default_user_data = (Path(app_data) / "Vortex") if app_data else None
-    program_data = os.environ.get("PROGRAMDATA")
-    shared_user_data = (Path(program_data) / "Vortex") if program_data else None
-    try:
-        is_shared_user_data = (
-            shared_user_data is not None
-            and target_root.resolve().samefile(shared_user_data.resolve())
-        )
-    except OSError:
-        is_shared_user_data = (
-            shared_user_data is not None
-            and os.path.normcase(str(target_root.resolve()))
-            == os.path.normcase(str(shared_user_data.resolve()))
-        )
-    if is_shared_user_data:
-        # Vortex documents --shared as the selector for its machine-wide
-        # %PROGRAMDATA% state. --user-data is reserved for custom isolated roots.
-        command.append("--shared")
-        command.extend(["--get", path])
-        return command
-    try:
-        is_default_user_data = (
-            default_user_data is not None
-            and target_root.resolve().samefile(default_user_data.resolve())
-        )
-    except OSError:
-        is_default_user_data = (
-            default_user_data is not None
-            and os.path.normcase(str(target_root.resolve()))
-            == os.path.normcase(str(default_user_data.resolve()))
-        )
-    if not is_default_user_data:
-        command.extend(["--user-data", str(target_root)])
-    command.extend(["--get", path])
-    return command
 
 
 def inspect_vortex_deployment_manifest_structure(
@@ -9841,293 +11316,6 @@ def inspect_vortex_deployment_manifest(
     return result
 
 
-def read_vortex_state_via_cli(
-    target_user_data: str | Path,
-    logger: logging.Logger,
-    *,
-    executable: str | Path | None = None,
-    runner: Callable[..., Any] = subprocess.run,
-) -> dict[str, Any]:
-    """Read Vortex persistent/settings state through Vortex' own CLI.
-
-    This is required for current Vortex builds whose ``state.v2`` is a DuckDB
-    file rather than the legacy LevelDB directory. The Bridge never opens that
-    file with Plyvel or writes it directly; Vortex performs the actual merge.
-    """
-    target_root = resolve_vortex_user_data_folder(target_user_data)
-    state_file = target_root / "state.v2"
-    if not state_file.is_file():
-        raise DirectVortexMigrationError(
-            f"Vortex CLI state export was requested for a non-file database: {state_file}"
-        )
-    vortex_exe = discover_vortex_executable(executable)
-    branches: dict[str, Any] = {}
-    for branch in ("persistent", "settings", "session", "app"):
-        command = _vortex_get_command(vortex_exe, target_root, branch)
-        try:
-            result = runner(
-                command, capture_output=True, text=True, timeout=180, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as exc:
-            if branch in {"session", "app"}:
-                logger.warning("Optional Vortex CLI branch read failed: branch=%s error=%s", branch, exc)
-                continue
-            raise DirectVortexMigrationError(
-                f"Could not read Vortex {branch} through its CLI from {state_file}: {exc}"
-            ) from exc
-        return_code = int(getattr(result, "returncode", 1))
-        output = "\n".join(
-            part for part in (
-                str(getattr(result, "stdout", "") or ""),
-                str(getattr(result, "stderr", "") or ""),
-            ) if part
-        )
-        parser_result = type("VortexCliOutput", (), {"stdout": output})()
-        value, _parsed_output, parsed = _decode_vortex_cli_value(parser_result, branch)
-        logger.info(
-            "Vortex state.v2 CLI read: database=%s branch=%s exit=%d parsed=%s output_chars=%d",
-            state_file, branch, return_code, parsed, len(output),
-        )
-        if return_code != 0 or not parsed:
-            if branch in {"session", "app"}:
-                logger.warning(
-                    "Optional Vortex CLI state branch unavailable: branch=%s exit=%d parsed=%s; "
-                    "continuing without runtime-only diagnostics",
-                    branch, return_code, parsed,
-                )
-                continue
-            raise DirectVortexMigrationError(
-                f"Vortex could not export the {branch} state from {state_file} through --get "
-                f"(exit={return_code}, parsed={parsed}). No database was changed."
-            )
-        if isinstance(value, dict) and isinstance(value.get(branch), dict):
-            value = value[branch]
-        if not isinstance(value, dict):
-            if branch in {"session", "app"}:
-                logger.warning("Optional Vortex CLI branch has an unexpected shape: branch=%s", branch)
-                continue
-            raise DirectVortexMigrationError(
-                f"Vortex --get {branch} returned an unexpected value for {state_file}; expected a JSON object."
-            )
-        branches[branch] = value
-
-    persistent = branches["persistent"]
-    if "mods" not in persistent:
-        persistent["mods"] = {}
-    if "profiles" not in persistent:
-        persistent["profiles"] = {}
-    if not isinstance(persistent.get("mods"), dict) or not isinstance(persistent.get("profiles"), dict):
-        raise DirectVortexMigrationError(
-            f"Vortex --get persistent returned an invalid state structure from {state_file}."
-        )
-    state = {"persistent": persistent, "settings": branches["settings"]}
-    for optional_branch in ("session", "app"):
-        if optional_branch in branches:
-            state[optional_branch] = branches[optional_branch]
-    logger.info(
-        "Vortex state.v2 selected for read/write: path=%s format=duckdb-file mode=Vortex CLI --get/--merge "
-        "games=%d profiles=%d optional_branches=%s",
-        state_file, len(persistent.get("mods", {})), len(persistent.get("profiles", {})),
-        ",".join(name for name in ("session", "app") if name in branches) or "none",
-    )
-    return state
-
-
-def _read_vortex_game_mod_records_from_leveldb(
-    target_root: Path,
-    game_id: str,
-    logger: logging.Logger,
-    *,
-    db_factory: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Read one game's ``persistent.mods`` branch directly from state.v2.
-
-    Some Vortex builds persist a complete hive/branch as one JSON LevelDB
-    value. Read the mods hive root and then select the requested game so both
-    flattened child rows and a single root value are handled consistently.
-    """
-    database_path = target_root / "state.v2"
-    with VortexLevelDB(database_path, db_factory=db_factory, logger=logger) as database:
-        state = database.read_prefix("persistent###mods")
-        read_stats = dict(database.last_read_stats)
-
-    persistent = state.get("persistent") if isinstance(state, dict) else None
-    mods_root = persistent.get("mods") if isinstance(persistent, dict) else None
-    if not isinstance(mods_root, dict):
-        logger.warning(
-            "Vortex state.v2 mods-hive fallback found no dictionary: requested_game=%s rows=%d",
-            game_id, int(read_stats.get("row_count", 0) or 0),
-        )
-        return {}
-    exact = mods_root.get(game_id)
-    if isinstance(exact, dict):
-        result = exact
-    else:
-        result = {}
-        for key, value in mods_root.items():
-            if str(key).casefold() == game_id.casefold() and isinstance(value, dict):
-                result = value
-                break
-    logger.info(
-        "Vortex state.v2 mods-hive fallback: requested_game=%s rows=%d games=%d matching_mod_records=%d",
-        game_id, int(read_stats.get("row_count", 0) or 0), len(mods_root), len(result),
-    )
-    return result
-
-
-def _read_vortex_profile_record_from_leveldb(
-    target_root: Path,
-    profile_id: str,
-    logger: logging.Logger,
-    *,
-    db_factory: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Read one profile and its modState directly from state.v2 (read-only)."""
-    database_path = target_root / "state.v2"
-    with VortexLevelDB(database_path, db_factory=db_factory, logger=logger) as database:
-        # Query the whole profiles hive rather than one profile prefix. Vortex
-        # usually stores flattened child rows, but some builds may store the
-        # complete profiles object as one JSON value at persistent###profiles.
-        # That root row does not match persistent###profiles###{profile_id}.
-        state = database.read_prefix("persistent###profiles")
-        read_stats = dict(database.last_read_stats)
-    persistent = state.get("persistent") if isinstance(state, dict) else None
-    profiles = persistent.get("profiles") if isinstance(persistent, dict) else None
-    profile: dict[str, Any] = {}
-    if isinstance(profiles, dict):
-        candidate = profiles.get(profile_id)
-        if isinstance(candidate, dict):
-            profile = candidate
-        else:
-            for key, value in profiles.items():
-                if str(key).casefold() == profile_id.casefold() and isinstance(value, dict):
-                    profile = value
-                    break
-    elif isinstance(profiles, list):
-        for value in profiles:
-            if isinstance(value, dict) and str(value.get("id") or "").casefold() == profile_id.casefold():
-                profile = value
-                break
-    logger.info(
-        "Vortex state.v2 profiles-hive fallback: requested_profile_found=%s rows=%d profile_records=%d",
-        bool(profile), int(read_stats.get("row_count", 0) or 0),
-        len(profiles) if isinstance(profiles, (dict, list)) else 0,
-    )
-    return profile
-
-
-def _read_vortex_setting_value_from_leveldb(
-    target_root: Path,
-    setting_path: str,
-    logger: logging.Logger,
-    *,
-    db_factory: Callable[..., Any] | None = None,
-) -> Any:
-    """Read one setting path from the persistent ``settings`` hive (read-only)."""
-    parts = [part for part in str(setting_path).split(".") if part]
-    if not parts or parts[0] != "settings" or len(parts) < 2:
-        raise ValueError(f"Unsupported Vortex setting path: {setting_path!r}")
-    database_path = target_root / "state.v2"
-    with VortexLevelDB(database_path, db_factory=db_factory, logger=logger) as database:
-        state = database.read_prefix("settings")
-        read_stats = dict(database.last_read_stats)
-    current: Any = state.get("settings") if isinstance(state, dict) else None
-    for part in parts[1:]:
-        if not isinstance(current, dict) or part not in current:
-            # A missing settings key is not intrinsically an error: some Vortex
-            # installations have not initialized gameMode.current yet. The
-            # caller compares this value with the pre-transfer value and will
-            # fail verification if a previously present setting disappeared.
-            logger.info(
-                "Vortex state.v2 settings fallback did not find optional path=%s rows=%d",
-                setting_path, int(read_stats.get("row_count", 0) or 0),
-            )
-            return None
-        current = current[part]
-    logger.info(
-        "Vortex state.v2 settings fallback found path=%s rows=%d",
-        setting_path, int(read_stats.get("row_count", 0) or 0),
-    )
-    return current
-
-
-def _cli_merge_readback_patch_is_repairable(
-    readback: dict[str, Any],
-    patch: dict[str, Any],
-    game_id: str,
-    profile_id: str,
-    expected_mod_keys: list[str],
-) -> bool:
-    """Return True only when the failed read-back can be repaired from this run's patch.
-
-    A repair is safe only when the patch contains the complete profile record,
-    every missing profile reference, every missing mod record, and any mod rows
-    with dependency mismatches. We never synthesize or guess missing mod data.
-    """
-    persistent_patch = patch.get("persistent") if isinstance(patch.get("persistent"), dict) else {}
-    profiles_patch = persistent_patch.get("profiles") if isinstance(persistent_patch.get("profiles"), dict) else {}
-    profile_record = profiles_patch.get(profile_id)
-    if not isinstance(profile_record, dict):
-        return False
-    profile_mod_state = profile_record.get("modState") if isinstance(profile_record.get("modState"), dict) else {}
-    if not set(readback.get("missing_profile_keys") or []).issubset(profile_mod_state):
-        return False
-
-    mods_patch_root = persistent_patch.get("mods") if isinstance(persistent_patch.get("mods"), dict) else {}
-    mods_patch = mods_patch_root.get(game_id)
-    if not isinstance(mods_patch, dict):
-        mods_patch = {}
-    missing_records = set(readback.get("missing_record_keys") or [])
-    if not missing_records.issubset(mods_patch):
-        return False
-    dependency_mismatches = set(readback.get("dependency_mismatches") or [])
-    if not dependency_mismatches.issubset(mods_patch):
-        return False
-    rule_mismatches = set(readback.get("mod_rule_mismatches") or [])
-    if not rule_mismatches.issubset(mods_patch):
-        return False
-    # A missing/unexpected normalized edge can be repaired only when the raw
-    # Vortex rule record comparison also identifies complete target rows to
-    # replace from this exact patch. Never claim an edge-only mismatch is safe
-    # to repair without a patch-owned mod record.
-    if (readback.get("order_rule_edge_mismatches") or readback.get("order_rule_edge_unexpected")) and not rule_mismatches:
-        return False
-    metadata_mismatches = {
-        str(value).split(":", 1)[0]
-        for value in (readback.get("mod_metadata_mismatches") or [])
-    }
-    if not metadata_mismatches.issubset(mods_patch):
-        return False
-    if expected_mod_keys and not readback.get("mod_records_verified"):
-        return False
-    return True
-
-
-def _vortex_order_rule_readback_ok(readback: dict[str, Any] | None) -> bool:
-    """Return whether the direct before/after edge read-back is complete.
-
-    Older injected read-back fixtures may omit the edge summary entirely;
-    production read-back always includes it. If mod records were readable,
-    an unavailable edge comparison is not accepted as a successful verify.
-    """
-    if not isinstance(readback, dict):
-        return False
-    if not readback.get("mod_records_verified"):
-        return True  # The caller already fails the transfer on unreadable records.
-    verification = readback.get("order_rule_edge_verification")
-    if not isinstance(verification, dict):
-        return not readback.get("order_rule_edge_mismatches") and not readback.get("order_rule_edge_unexpected")
-    if verification.get("available") is not True:
-        return False
-    return not (
-        readback.get("order_rule_edge_mismatches")
-        or readback.get("order_rule_edge_unexpected")
-        or verification.get("missing")
-        or verification.get("unexpected")
-    )
-
-
 def _vortex_order_rule_edge_verification(
     expected_mod_rules: dict[str, list[Any]] | None,
     actual_mod_records: dict[str, Any] | None,
@@ -10182,547 +11370,6 @@ def _vortex_order_rule_edge_verification(
     }
 
 
-def _verify_vortex_profile_readback_from_leveldb(
-    target_root: Path,
-    profile_id: str,
-    profile_name: str,
-    game_id: str,
-    expected_mod_keys: list[str],
-    logger: logging.Logger,
-    *,
-    expected_profile_features: dict[str, bool] | None = None,
-    expected_dependencies: dict[str, list[Any]] | None = None,
-    expected_mod_rules: dict[str, list[Any]] | None = None,
-    expected_mod_metadata: dict[str, dict[str, Any]] | None = None,
-    db_factory: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Verify the transferred Vortex state without starting another Electron process.
-
-    Some Vortex builds emit Electron bootstrap messages for ``--get`` instead of
-    the requested value. The native LevelDB reader is already available in the
-    Bridge, so production CLI-merge verification reads state.v2 directly after
-    the merge process has exited and the stale LOCK marker has been checked.
-    """
-    profile_error = ""
-    mods_error = ""
-    try:
-        profile = _read_vortex_profile_record_from_leveldb(
-            target_root, profile_id, logger, db_factory=db_factory,
-        )
-    except Exception as exc:
-        profile = {}
-        profile_error = str(exc)
-        logger.warning("Vortex profile state.v2 verification failed: %s", exc)
-
-    try:
-        mod_records = _read_vortex_game_mod_records_from_leveldb(
-            target_root, game_id, logger, db_factory=db_factory,
-        )
-        mod_records_verified = isinstance(mod_records, dict)
-    except Exception as exc:
-        mod_records = {}
-        mod_records_verified = False
-        mods_error = str(exc)
-        logger.warning("Vortex mod-catalog state.v2 verification failed: %s", exc)
-
-    expected = set(expected_mod_keys)
-    profile_ok = isinstance(profile, dict) and bool(profile)
-    profile_name_ok = profile_ok and str(profile.get("name") or "") == profile_name
-    profile_game_ok = profile_ok and str(profile.get("gameId") or profile.get("game_id") or "") == game_id
-
-    actual_features = _profile_feature_values(profile) if isinstance(profile, dict) else {}
-    expected_features = expected_profile_features if isinstance(expected_profile_features, dict) else {}
-    feature_mismatches = {
-        key: {"expected": bool(value), "actual": actual_features.get(key)}
-        for key, value in expected_features.items()
-        if actual_features.get(key) is not bool(value)
-    }
-
-    mod_state = profile.get("modState") if isinstance(profile, dict) else None
-    mod_state_verified = isinstance(mod_state, dict)
-    profile_mod_keys = {str(key) for key in mod_state} if mod_state_verified else set()
-    missing_profile_keys = sorted(expected - profile_mod_keys)
-    unexpected_profile_keys = sorted(profile_mod_keys - expected)
-
-    def record_keys(value: Any) -> set[str]:
-        if not isinstance(value, dict):
-            return set()
-        keys = {str(key) for key in value}
-        keys.update(
-            str(item.get("id")) for item in value.values()
-            if isinstance(item, dict) and item.get("id")
-        )
-        return keys
-
-    verified_record_keys = record_keys(mod_records) if mod_records_verified else set()
-    missing_record_keys = sorted(expected - verified_record_keys) if mod_records_verified else []
-
-    expected_dependencies = expected_dependencies if isinstance(expected_dependencies, dict) else {}
-    dependency_mismatches: list[str] = []
-    if mod_records_verified:
-        for mod_key, expected_value in expected_dependencies.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_attrs = actual_record.get("attributes") if isinstance(actual_record, dict) else None
-            actual_value = actual_attrs.get("dependencies") if isinstance(actual_attrs, dict) else None
-            if not _dependencies_match(expected_value, actual_value):
-                dependency_mismatches.append(str(mod_key))
-
-    expected_mod_rules = expected_mod_rules if isinstance(expected_mod_rules, dict) else {}
-    expected_mod_metadata = expected_mod_metadata if isinstance(expected_mod_metadata, dict) else {}
-    mod_rule_mismatches: list[str] = []
-    mod_metadata_mismatches: list[str] = []
-    if mod_records_verified:
-        for mod_key, expected_value in expected_mod_rules.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_rules = actual_record.get("rules", []) if isinstance(actual_record, dict) else None
-            if actual_rules != expected_value:
-                mod_rule_mismatches.append(str(mod_key))
-        order_rule_edge_verification = _vortex_order_rule_edge_verification(
-            expected_mod_rules, mod_records, actual_available=True,
-        )
-        for mod_key, expected_fields in expected_mod_metadata.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_attrs = actual_record.get("attributes") if isinstance(actual_record, dict) else None
-            actual_attrs = actual_attrs if isinstance(actual_attrs, dict) else {}
-            if isinstance(expected_fields, dict):
-                for field, expected_value in expected_fields.items():
-                    if not _vortex_expected_value_matches(expected_value, actual_attrs.get(field)):
-                        mod_metadata_mismatches.append(f"{mod_key}:{field}")
-
-    if not mod_records_verified:
-        order_rule_edge_verification = _vortex_order_rule_edge_verification(
-            expected_mod_rules, {}, actual_available=False,
-        )
-    logger.info(
-        "Vortex direct before/after read-back: available=%s expected_edges=%d verified_edges=%d missing=%d unexpected=%d missing_samples=%s",
-        order_rule_edge_verification["available"], order_rule_edge_verification["expected_count"],
-        order_rule_edge_verification["verified_count"], len(order_rule_edge_verification["missing"]),
-        len(order_rule_edge_verification["unexpected"]), order_rule_edge_verification["missing"][:10],
-    )
-    logger.info(
-        "Vortex state.v2 read-back summary: profile_ok=%s name_ok=%s game_ok=%s features_ok=%s "
-        "profile_mod_refs=%d/%d mod_records=%d/%d missing_profile_refs=%d missing_mod_records=%d "
-        "mod_records_verified=%s",
-        profile_ok, bool(profile_name_ok), bool(profile_game_ok), not feature_mismatches,
-        len(profile_mod_keys & expected), len(expected), len(verified_record_keys & expected), len(expected),
-        len(missing_profile_keys), len(missing_record_keys), mod_records_verified,
-    )
-    if profile_error or mods_error:
-        logger.warning(
-            "Vortex state.v2 read-back errors: profile=%s mods=%s",
-            profile_error or "none", mods_error or "none",
-        )
-
-    return {
-        "profile_ok": bool(profile_ok),
-        "profile_verification_source": "state.v2 read-only verification",
-        "profile_verification_error": profile_error,
-        "profile_name_ok": bool(profile_name_ok),
-        "profile_game_ok": bool(profile_game_ok),
-        "profile_features_ok": not feature_mismatches,
-        "profile_features_mismatches": feature_mismatches,
-        "profile_mod_keys": profile_mod_keys,
-        "mod_record_keys": verified_record_keys,
-        "missing_profile_keys": missing_profile_keys,
-        "unexpected_profile_keys": unexpected_profile_keys,
-        "missing_record_keys": missing_record_keys,
-        "mod_records_verified": bool(mod_records_verified),
-        "mod_records_source": "state.v2 read-only verification" if mod_records_verified else "unavailable",
-        "mod_records_verification_error": mods_error,
-        "dependency_mismatches": dependency_mismatches,
-        "dependencies_verified": len(expected_dependencies) - len(dependency_mismatches),
-        "mod_rule_mismatches": mod_rule_mismatches,
-        "order_rule_edge_verification": order_rule_edge_verification,
-        "order_rule_edge_mismatches": list(order_rule_edge_verification["missing"]),
-        "order_rule_edge_unexpected": list(order_rule_edge_verification["unexpected"]),
-        "mod_metadata_mismatches": mod_metadata_mismatches,
-        "mod_records": mod_records if isinstance(mod_records, dict) else {},
-        "profile_returncode": 0 if profile_ok else 1,
-        "mod_state_returncode": 0 if mod_state_verified else 1,
-        "mod_records_returncode": 0 if mod_records_verified else 1,
-        "used_persistent_fallback": True,
-    }
-
-
-def _verify_vortex_profile_readback(
-    runner: Callable[..., Any],
-    executable: Path,
-    target_root: Path,
-    profile_id: str,
-    profile_name: str,
-    game_id: str,
-    expected_mod_keys: list[str],
-    logger: logging.Logger,
-    platform_name: str | None = None,
-    expected_profile_features: dict[str, bool] | None = None,
-    expected_dependencies: dict[str, list[Any]] | None = None,
-    expected_mod_rules: dict[str, list[Any]] | None = None,
-    expected_mod_metadata: dict[str, dict[str, Any]] | None = None,
-    db_factory: Callable[..., Any] | None = None,
-    prefer_leveldb: bool = False,
-    manager_names: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Verify imported profile and mod records through Vortex's read-only CLI.
-
-    Vortex's documented ``--get`` output is commonly a flattened list of
-    ``path = value`` rows, not JSON. Query only the two game-specific branches
-    required for verification; never dump the entire ``persistent`` state,
-    which can be enormous and may hang the CLI on large installations.
-
-    ``prefer_leveldb`` is used by the production Windows migration path. It
-    avoids launching further Vortex/Electron instances for read-back when the
-    installed build's ``--get`` command is known to return bootstrap logs.
-    """
-    if prefer_leveldb:
-        return _verify_vortex_profile_readback_from_leveldb(
-            target_root, profile_id, profile_name, game_id, expected_mod_keys, logger,
-            expected_profile_features=expected_profile_features,
-            expected_dependencies=expected_dependencies,
-            expected_mod_rules=expected_mod_rules,
-            expected_mod_metadata=expected_mod_metadata,
-            db_factory=db_factory,
-        )
-
-    cache: dict[str, tuple[Any, str, bool, int]] = {}
-
-    def query(path: str, expected_keys: list[str] | None = None) -> tuple[Any, str, bool, int]:
-        if path in cache:
-            return cache[path]
-        # Never invoke Electron's CLI while either manager is already open.
-        # Some Vortex builds respond with a second-instance startup error or
-        # bootstrap log text instead of the requested --get value.
-        if runner is subprocess.run and (platform_name or os.name) == "nt":
-            ensure_mod_managers_closed(
-                runner=runner, platform_name=platform_name or os.name,
-                manager_names=manager_names or ("Vortex",),
-            )
-        # --get can leave the same stale LevelDB marker on some Vortex builds.
-        # Clear it only after tasklist confirms that no Vortex process is alive.
-        if runner is subprocess.run and (platform_name or os.name) == "nt":
-            clear_stale_vortex_leveldb_lock(
-                target_root, logger, runner=runner, platform_name=platform_name or os.name
-            )
-        # Omit --user-data for the standard %APPDATA%\Vortex folder; Vortex
-        # already uses it by default. Custom/shared instances retain the explicit
-        # flag, placed before the action so Electron does not swallow --get.
-        command = _vortex_get_command(executable, target_root, path)
-        try:
-            result = runner(
-                command, capture_output=True, text=True, timeout=45, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
-            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
-            combined = "\n".join(part for part in (stdout, stderr) if part)
-            logger.error("Vortex --get %s timed out after 45 seconds; broad persistent dump is disabled", path)
-            cache[path] = (None, combined, False, -1)
-            return cache[path]
-        stdout_raw = str(getattr(result, "stdout", "") or "")
-        stderr_raw = str(getattr(result, "stderr", "") or "")
-        if runner is subprocess.run and (platform_name or os.name) == "nt":
-            # Vortex's CLI process has returned. Do not leave an orphaned
-            # LevelDB marker that blocks the following --get invocation.
-            clear_stale_vortex_leveldb_lock(
-                target_root, logger, runner=runner, platform_name=platform_name or os.name
-            )
-        # Some Vortex/Electron builds send bootstrap diagnostics to stdout and
-        # the actual --get value to stderr. Parse both streams together while
-        # retaining their individual sizes in the log for diagnostics.
-        combined_output = "\n".join(part for part in (stdout_raw, stderr_raw) if part)
-        parser_result = type("VortexCliOutput", (), {"stdout": combined_output})()
-        value, _parsed_output, parsed = _decode_vortex_cli_value(parser_result, path, expected_keys)
-        code = int(getattr(result, "returncode", 1))
-        logger.info(
-            "Vortex --get %s: exit=%d stdout_chars=%d stderr_chars=%d combined_chars=%d parsed_value=%s",
-            path, code, len(stdout_raw), len(stderr_raw), len(combined_output), parsed,
-        )
-        if not parsed and combined_output:
-            logger.warning("Vortex --get %s returned no matching state rows; output preview: %s",
-                           path, combined_output[:500].replace("\n", " "))
-        cache[path] = (value, combined_output, parsed, code)
-        return cache[path]
-
-    expected = set(expected_mod_keys)
-    profile_path = f"persistent.profiles.{profile_id}"
-    profile, profile_text, profile_parsed, profile_rc = query(profile_path, expected_mod_keys)
-    profile_verification_source = "vortex-cli"
-    profile_verification_error = ""
-    if (not profile_parsed or not isinstance(profile, dict) or not profile):
-        if (runner is subprocess.run or db_factory is not None) and not (target_root / "state.v2").is_file():
-            try:
-                if runner is subprocess.run and (platform_name or os.name) == "nt":
-                    clear_stale_vortex_leveldb_lock(
-                        target_root, logger, runner=runner, platform_name=platform_name or os.name
-                    )
-                leveldb_profile = _read_vortex_profile_record_from_leveldb(
-                    target_root, profile_id, logger, db_factory=db_factory,
-                )
-                if leveldb_profile:
-                    profile = leveldb_profile
-                    profile_parsed = True
-                    profile_verification_source = "state.v2 read-only fallback"
-                    logger.info(
-                        "Vortex profile read-back used state.v2 fallback: profile_id=%s keys=%d",
-                        profile_id, len(leveldb_profile),
-                    )
-            except Exception as exc:
-                profile_verification_error = str(exc)
-                logger.warning(
-                    "Vortex profile CLI read-back was incomplete and state.v2 fallback failed: %s", exc
-                )
-    mod_state: Any = profile.get("modState") if isinstance(profile, dict) else None
-    mod_state_parsed = isinstance(mod_state, dict)
-    mod_state_text = ""
-    mod_state_rc = profile_rc
-    if not mod_state_parsed:
-        mod_state, mod_state_text, mod_state_parsed, mod_state_rc = query(
-            profile_path + ".modState", expected_mod_keys
-        )
-    if not mod_state_parsed and isinstance(profile, dict):
-        candidate = profile.get("modState")
-        if isinstance(candidate, dict):
-            mod_state = candidate
-            mod_state_parsed = True
-            profile_verification_source = "state.v2 read-only fallback"
-
-    mods_path = f"persistent.mods.{game_id}"
-    mod_records, mod_records_text, mod_records_parsed, mod_records_rc = query(
-        mods_path, expected_mod_keys
-    )
-    record_verification_source = "vortex-cli"
-    record_verification_error = ""
-
-    def _record_keys(value: Any) -> set[str]:
-        if not isinstance(value, dict):
-            return set()
-        keys = {str(key) for key in value}
-        keys.update(
-            str(item.get("id")) for item in value.values()
-            if isinstance(item, dict) and item.get("id")
-        )
-        return keys
-
-    cli_record_keys = _record_keys(mod_records) if mod_records_parsed else set()
-    # Retry incomplete CLI reads through the native state.v2 keyspace. A
-    # missing/empty --get response is not evidence that every mod is absent.
-    if (not mod_records_parsed or not isinstance(mod_records, dict)
-            or (expected_mod_keys and not set(expected_mod_keys).issubset(cli_record_keys))):
-        if (runner is subprocess.run or db_factory is not None) and not (target_root / "state.v2").is_file():
-            try:
-                if runner is subprocess.run and (platform_name or os.name) == "nt":
-                    clear_stale_vortex_leveldb_lock(
-                        target_root, logger, runner=runner, platform_name=platform_name or os.name
-                    )
-                leveldb_records = _read_vortex_game_mod_records_from_leveldb(
-                    target_root, game_id, logger, db_factory=db_factory,
-                )
-                mod_records = leveldb_records
-                mod_records_parsed = True
-                record_verification_source = "state.v2 read-only fallback"
-                logger.info(
-                    "Vortex persistent.mods read-back used state.v2 fallback: game=%s records=%d "
-                    "expected=%d matched=%d (CLI exit=%d, CLI output chars=%d)",
-                    game_id, len(leveldb_records), len(expected_mod_keys),
-                    len(set(expected_mod_keys) & _record_keys(leveldb_records)),
-                    mod_records_rc, len(mod_records_text),
-                )
-            except Exception as exc:
-                record_verification_error = str(exc)
-                logger.warning(
-                    "Vortex persistent.mods CLI read-back was incomplete and the state.v2 fallback "
-                    "could not verify the mod catalog: %s", exc,
-                )
-
-    record_verification_complete = bool(mod_records_parsed and isinstance(mod_records, dict))
-    if not record_verification_complete and not record_verification_error:
-        record_verification_error = (
-            f"Vortex --get {mods_path} returned no parseable mod catalog "
-            f"(exit={mod_records_rc}, output_chars={len(mod_records_text)}) and no state.v2 fallback was available"
-        )
-
-    profile_ok = bool(
-        isinstance(profile, dict) and profile
-        and (profile_verification_source == "state.v2 read-only fallback" or profile_rc == 0)
-    )
-    profile_name_ok = profile_ok and str(profile.get("name") or "") == profile_name
-    profile_game_ok = profile_ok and str(profile.get("gameId") or profile.get("game_id") or "") == game_id
-    actual_profile_features = _profile_feature_values(profile) if isinstance(profile, dict) else {}
-    expected_profile_features = expected_profile_features or {}
-    profile_features_mismatches = {
-        key: {"expected": bool(value), "actual": actual_profile_features.get(key)}
-        for key, value in expected_profile_features.items()
-        if actual_profile_features.get(key) is not bool(value)
-    }
-    profile_features_ok = not profile_features_mismatches
-    if isinstance(mod_state, dict):
-        profile_mod_keys = {str(key) for key in mod_state}
-    elif mod_state_text:
-        profile_mod_keys = {mod_id for mod_id in expected_mod_keys if mod_id in mod_state_text}
-    else:
-        profile_mod_keys = set()
-
-    record_keys = _record_keys(mod_records) if record_verification_complete else set()
-
-    missing_profile_keys = sorted(expected - profile_mod_keys)
-    unexpected_profile_keys = sorted(profile_mod_keys - expected)
-    # Only label records as missing after one of the read-back methods has
-    # actually returned a parseable dictionary. Parser failure is an unknown
-    # verification state, not 232 individual missing-mod findings.
-    missing_record_keys = sorted(expected - record_keys) if record_verification_complete else []
-    expected_dependencies = expected_dependencies if isinstance(expected_dependencies, dict) else {}
-    dependency_mismatches: list[str] = []
-    if record_verification_complete:
-        for mod_key, expected_value in expected_dependencies.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_attrs = actual_record.get("attributes") if isinstance(actual_record, dict) else None
-            actual_value = actual_attrs.get("dependencies") if isinstance(actual_attrs, dict) else None
-            if not _dependencies_match(expected_value, actual_value):
-                dependency_mismatches.append(str(mod_key))
-    expected_mod_rules = expected_mod_rules if isinstance(expected_mod_rules, dict) else {}
-    expected_mod_metadata = expected_mod_metadata if isinstance(expected_mod_metadata, dict) else {}
-    mod_rule_mismatches: list[str] = []
-    mod_metadata_mismatches: list[str] = []
-    if record_verification_complete:
-        for mod_key, expected_value in expected_mod_rules.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_rules = actual_record.get("rules", []) if isinstance(actual_record, dict) else None
-            if actual_rules != expected_value:
-                mod_rule_mismatches.append(str(mod_key))
-        order_rule_edge_verification = _vortex_order_rule_edge_verification(
-            expected_mod_rules, mod_records, actual_available=True,
-        )
-        for mod_key, expected_fields in expected_mod_metadata.items():
-            actual_record = mod_records.get(str(mod_key)) if isinstance(mod_records, dict) else None
-            actual_attrs = actual_record.get("attributes") if isinstance(actual_record, dict) else None
-            actual_attrs = actual_attrs if isinstance(actual_attrs, dict) else {}
-            if isinstance(expected_fields, dict):
-                for field, expected_value in expected_fields.items():
-                    if not _vortex_expected_value_matches(expected_value, actual_attrs.get(field)):
-                        mod_metadata_mismatches.append(f"{mod_key}:{field}")
-    if not record_verification_complete:
-        order_rule_edge_verification = _vortex_order_rule_edge_verification(
-            expected_mod_rules, {}, actual_available=False,
-        )
-    logger.info(
-        "Vortex direct before/after read-back: available=%s expected_edges=%d verified_edges=%d missing=%d unexpected=%d missing_samples=%s",
-        order_rule_edge_verification["available"], order_rule_edge_verification["expected_count"],
-        order_rule_edge_verification["verified_count"], len(order_rule_edge_verification["missing"]),
-        len(order_rule_edge_verification["unexpected"]), order_rule_edge_verification["missing"][:10],
-    )
-    logger.info(
-        "Vortex readback dependency verification: known_mods=%d verified=%d mismatches=%d",
-        len(expected_dependencies), len(expected_dependencies) - len(dependency_mismatches),
-        len(dependency_mismatches),
-    )
-    logger.info(
-        "Vortex readback summary: profile_ok=%s name_ok=%s game_ok=%s profile_values_features_ok=%s "
-        "profile_values_feature_mismatches=%s profile_mod_refs=%d/%d "
-        "mod_records=%d/%d missing_profile_refs=%d missing_mod_records=%d "
-        "mod_records_verified=%s mod_records_source=%s",
-        profile_ok, bool(profile_name_ok), bool(profile_game_ok), profile_features_ok,
-        profile_features_mismatches, len(profile_mod_keys & expected),
-        len(expected), len(record_keys & expected), len(expected),
-        len(missing_profile_keys), len(missing_record_keys),
-        record_verification_complete, record_verification_source,
-    )
-    if not profile_parsed or not mod_state_parsed or not mod_records_parsed:
-        logger.warning(
-            "Vortex readback parser diagnostics: profile_value=%s modState_value=%s mods_value=%s "
-            "profile_output_chars=%d modState_output_chars=%d mods_output_chars=%d",
-            profile_parsed, mod_state_parsed, mod_records_parsed,
-            len(profile_text), len(mod_state_text), len(mod_records_text),
-        )
-    return {
-        "profile_ok": profile_ok,
-        "profile_verification_source": profile_verification_source,
-        "profile_verification_error": profile_verification_error,
-        "profile_name_ok": bool(profile_name_ok),
-        "profile_game_ok": bool(profile_game_ok),
-        "profile_features_ok": bool(profile_features_ok),
-        "profile_features_mismatches": profile_features_mismatches,
-        "profile_mod_keys": profile_mod_keys,
-        "mod_record_keys": record_keys,
-        "missing_profile_keys": missing_profile_keys,
-        "unexpected_profile_keys": unexpected_profile_keys,
-        "missing_record_keys": missing_record_keys,
-        "mod_records_verified": record_verification_complete,
-        "mod_records_source": record_verification_source if record_verification_complete else "unavailable",
-        "mod_records_verification_error": record_verification_error,
-        "dependency_mismatches": dependency_mismatches,
-        "dependencies_verified": len(expected_dependencies) - len(dependency_mismatches),
-        "mod_rule_mismatches": mod_rule_mismatches,
-        "order_rule_edge_verification": order_rule_edge_verification,
-        "order_rule_edge_mismatches": list(order_rule_edge_verification["missing"]),
-        "order_rule_edge_unexpected": list(order_rule_edge_verification["unexpected"]),
-        "mod_metadata_mismatches": mod_metadata_mismatches,
-        "mod_records": mod_records if isinstance(mod_records, dict) else {},
-        "profile_returncode": profile_rc,
-        "mod_state_returncode": mod_state_rc,
-        "mod_records_returncode": mod_records_rc,
-        "used_persistent_fallback": False,
-    }
-
-
-
-class _VortexMergeProcessError(DirectVortexMigrationError):
-    """A merge failure that records whether it is safe to touch the live database."""
-
-    def __init__(self, message: str, *, process_stopped: bool) -> None:
-        super().__init__(message)
-        self.process_stopped = bool(process_stopped)
-
-
-def _leveldb_file_fingerprint(
-    db_dir: Path, *, include_numbered_wal: bool,
-) -> tuple[tuple[str, int, int], ...]:
-    """Return LevelDB file metadata, optionally including numbered write-ahead logs."""
-    rows: list[tuple[str, int, int]] = []
-    ignored = {"lock", "log", "log.old"}
-    try:
-        if db_dir.is_file():
-            # Current Vortex builds persist state.v2 as DuckDB. Its WAL is
-            # authoritative while present and must participate in stability
-            # monitoring; a transient .tmp is activity-only.
-            candidates = [db_dir, Path(str(db_dir) + ".wal")]
-            if include_numbered_wal:
-                candidates.append(Path(str(db_dir) + ".tmp"))
-            for path in candidates:
-                try:
-                    if path.is_file():
-                        stat_result = path.stat()
-                        rows.append((path.name, stat_result.st_size, stat_result.st_mtime_ns))
-                except OSError:
-                    continue
-            return tuple(sorted(rows))
-        for path in db_dir.rglob("*"):
-            try:
-                if not path.is_file() or path.name.casefold() in ignored:
-                    continue
-                # Files such as 000123.log are append-only LevelDB WAL files.
-                # They are useful as activity indicators, but their frequent
-                # appends/rotation must not reset persistent-state stability.
-                if not include_numbered_wal and re.fullmatch(r"\d+\.log", path.name, re.IGNORECASE):
-                    continue
-                stat_result = path.stat()
-                rows.append((str(path.relative_to(db_dir)), stat_result.st_size, stat_result.st_mtime_ns))
-            except OSError:
-                continue
-    except OSError:
-        pass
-    return tuple(sorted(rows))
-
-
-def _leveldb_fingerprint(db_dir: Path) -> tuple[tuple[str, int, int], ...]:
-    """Fingerprint durable LevelDB files, excluding LOCK, diagnostic logs and numbered WALs."""
-    return _leveldb_file_fingerprint(db_dir, include_numbered_wal=False)
-
-
-def _leveldb_activity_fingerprint(db_dir: Path) -> tuple[tuple[str, int, int], ...]:
-    """Fingerprint WAL plus durable files for progress reporting only, never stability gating."""
-    return _leveldb_file_fingerprint(db_dir, include_numbered_wal=True)
-
-
 def _copy_vortex_state_database(source: Path, destination: Path) -> list[str]:
     """Make an exact rollback copy of either LevelDB-directory or file state.v2."""
     source = Path(source)
@@ -10773,354 +11420,6 @@ def _restore_vortex_state_database_backup(backup: Path, live: Path) -> None:
         raise FileNotFoundError(f"Vortex state rollback backup is missing: {backup}")
 
 
-def _post_windows_close(pid: int, logger: logging.Logger) -> int:
-    """Ask all top-level windows owned by one Vortex process to close gracefully."""
-    return _post_windows_close_to_pids({int(pid)}, logger)
-
-
-def _request_vortex_process_close(
-    process: Any,
-    logger: logging.Logger,
-    *,
-    wait_timeout: float = 30.0,
-) -> bool:
-    """Close only the Vortex process spawned by this migration, never force-kill it."""
-    try:
-        if process.poll() is not None:
-            return True
-    except Exception:
-        logger.exception("Could not query the Vortex merge process state")
-        return False
-
-    pid = int(getattr(process, "pid", 0) or 0)
-    if os.name == "nt" and pid:
-        posted_windows = _post_windows_close(pid, logger)
-        if posted_windows <= 0:
-            logger.warning(
-                "No top-level Vortex window accepted WM_CLOSE for PID=%s. The app may already be hidden in "
-                "the system tray; if it does not exit, choose the Vortex tray menu > Exit/Quit manually.",
-                pid,
-            )
-    else:
-        try:
-            process.terminate()
-        except Exception:
-            logger.exception("Could not request Vortex process shutdown")
-            return False
-
-    try:
-        process.wait(timeout=wait_timeout)
-        return process.poll() is not None
-    except Exception:
-        logger.error(
-            "Vortex PID=%s did not close within %.0f seconds. It will not be force-killed and the live database "
-            "must not be rolled back while the process is using it. If its window disappeared, check the system "
-            "tray and choose Vortex > Exit/Quit.",
-            pid or "unknown", wait_timeout,
-        )
-        return False
-
-
-
-def _run_vortex_merge_cli(
-    command: list[str],
-    db_dir: Path,
-    executable: Path,
-    logger: logging.Logger,
-    *,
-    process_factory: Callable[..., Any] = subprocess.Popen,
-    close_requester: Callable[[Any, logging.Logger], bool] = _request_vortex_process_close,
-    timeout: float = 600.0,
-    stable_seconds: float = 8.0,
-    minimum_after_change: float = 12.0,
-    poll_interval: float = 1.0,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-    start_minimized: bool = True,
-    extension_result_path: Path | None = None,
-    cancel_check: Callable[[], None] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run Vortex --merge, wait for optional native Redux rule handoff, then close/read back.
-
-    Numbered LevelDB WAL files are observed only to explain ongoing activity; they
-    never reset the durable-file stability window. Only CURRENT, MANIFEST and table
-    files determine when persistent state has settled. A live Vortex process is
-    never force-killed.
-    """
-    before = _leveldb_fingerprint(db_dir)
-    if not before:
-        raise _VortexMergeProcessError(
-            f"Vortex state database is empty or unreadable: {db_dir}", process_stopped=True
-        )
-
-    log_dir = Path(tempfile.mkdtemp(prefix="mvtb-vortex-merge-logs-"))
-    stdout_path = log_dir / "vortex-merge.stdout.log"
-    stderr_path = log_dir / "vortex-merge.stderr.log"
-    process = None
-    started = monotonic()
-    try:
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        command_for_launch = list(command)
-        if start_minimized and "--start-minimized" not in command_for_launch:
-            command_for_launch.append("--start-minimized")
-        with stdout_path.open("w+b") as stdout_handle, stderr_path.open("w+b") as stderr_handle:
-            version_header = (
-                f"{app_display_name()} | Version: {APP_VERSION}\n\n"
-            ).encode("utf-8")
-            stdout_handle.write(version_header)
-            stdout_handle.flush()
-            stderr_handle.write(version_header)
-            stderr_handle.flush()
-            try:
-                process = process_factory(
-                    command_for_launch,
-                    stdout=stdout_handle,
-                    stderr=stderr_handle,
-                    cwd=str(executable.parent),
-                    close_fds=True,
-                    creationflags=creation_flags,
-                )
-            except Exception as exc:
-                raise _VortexMergeProcessError(
-                    f"Could not start Vortex --merge: {exc}", process_stopped=True
-                ) from exc
-
-            pid = getattr(process, "pid", "unknown")
-            logger.info(
-                "Phase 1/6: Started Vortex --merge minimized (PID=%s). Overall timeout=%.0fs.", pid, timeout,
-            )
-            logger.info(
-                "Phase 2/6: Vortex is processing the profile payload. The Bridge monitors write-ahead activity "
-                "for status only and persistent database files for completion."
-            )
-            previous = before
-            previous_activity = _leveldb_activity_fingerprint(db_dir)
-            stable_since: float | None = None
-            changed = False
-            first_activity_logged = False
-            persistent_change_logged = False
-            last_heartbeat = started
-            extension_completed = extension_result_path is None
-            extension_result: dict[str, Any] | None = None
-            while True:
-                now = monotonic()
-                if cancel_check is not None:
-                    try:
-                        cancel_check()
-                    except OperationCancelled as cancel_exc:
-                        logger.warning(
-                            "Cancellation requested while Vortex --merge was running; requesting a graceful shutdown.",
-                        )
-                        stopped = _request_close_safely(process, close_requester, logger)
-                        if stopped and os.name == "nt":
-                            # Vortex may leave an Electron/tray child behind after
-                            # its merge window exits. Never restore LevelDB while
-                            # any Vortex process still owns the selected user-data.
-                            try:
-                                remaining_vortex = "Vortex" in find_running_mod_managers(platform_name="nt")
-                            except Exception:
-                                logger.exception(
-                                    "Could not confirm all Vortex processes exited after cancellation; rollback is blocked."
-                                )
-                                remaining_vortex = True
-                            if remaining_vortex:
-                                stopped = False
-                        setattr(cancel_exc, "process_stopped", bool(stopped))
-                        if not stopped:
-                            detail = (
-                                "Vortex did not close safely after cancellation. The live state.v2 database was not "
-                                "restored while Vortex may still be using it. Close Vortex completely, then restore "
-                                "the preserved pre-transfer backup."
-                            )
-                            setattr(cancel_exc, "rollback_blocked", True)
-                            setattr(cancel_exc, "rollback_error", detail)
-                            logger.critical("%s", detail)
-                        raise
-                try:
-                    return_code = process.poll()
-                except Exception as exc:
-                    stopped = _request_close_safely(process, close_requester, logger)
-                    raise _VortexMergeProcessError(
-                        f"Could not inspect Vortex --merge process: {exc}", process_stopped=stopped
-                    ) from exc
-
-                current_activity = _leveldb_activity_fingerprint(db_dir)
-                if current_activity != previous_activity:
-                    previous_activity = current_activity
-                    wal_files = sum(1 for name, _size, _mtime in current_activity
-                                    if re.fullmatch(r"\d+\.log", Path(name).name, re.IGNORECASE))
-                    if not first_activity_logged:
-                        logger.info(
-                            "Vortex has begun processing profile data; LevelDB write activity detected "
-                            "(numbered WAL files=%d). WAL activity is informational and does not reset stability.",
-                            wal_files,
-                        )
-                        first_activity_logged = True
-
-                if not extension_completed and extension_result_path is not None:
-                    try:
-                        extension_completed, extension_result = _native_rule_result_status(extension_result_path)
-                    except DirectVortexMigrationError as exc:
-                        stopped = _request_close_safely(process, close_requester, logger)
-                        raise _VortexMergeProcessError(
-                            f"The Vortex Redux rule extension reported a failure: {exc}",
-                            process_stopped=stopped,
-                        ) from exc
-                    if extension_completed:
-                        logger.info(
-                            "Native Vortex Redux rule extension acknowledged transaction: owners=%s added=%s removed=%s",
-                            (extension_result or {}).get("ownersProcessed", "?"),
-                            (extension_result or {}).get("rulesAdded", "?"),
-                            (extension_result or {}).get("rulesRemoved", "?"),
-                        )
-
-                current = _leveldb_fingerprint(db_dir)
-                if current != before:
-                    changed = True
-                    if current != previous:
-                        previous = current
-                        stable_since = now
-                        if not persistent_change_logged:
-                            logger.info(
-                                "Phase 3/6: Persistent state.v2 files changed (durable_files=%d). "
-                                "Waiting for these files to settle for %.0fs; numbered WAL files are excluded.",
-                                len(current), stable_seconds,
-                            )
-                            persistent_change_logged = True
-
-                if return_code is not None:
-                    stdout_handle.flush()
-                    stderr_handle.flush()
-                    stdout_handle.seek(0)
-                    stderr_handle.seek(0)
-                    stdout_text = stdout_handle.read().decode("utf-8", errors="replace")
-                    stderr_text = stderr_handle.read().decode("utf-8", errors="replace")
-                    if return_code != 0:
-                        raise _VortexMergeProcessError(
-                            f"Vortex --merge exited with code {return_code}: "
-                            f"{(stderr_text or stdout_text).strip()[:1200]}", process_stopped=True
-                        )
-                    if not changed:
-                        raise _VortexMergeProcessError(
-                            "Vortex --merge exited successfully but state.v2 did not change. "
-                            "No migration success will be assumed.", process_stopped=True
-                        )
-                    if not extension_completed:
-                        raise _VortexMergeProcessError(
-                            "Vortex --merge exited before the local MO2 Bridge extension applied the pending rules. "
-                            "Check that the extension is enabled and appears in Vortex > Extensions.",
-                            process_stopped=True,
-                        )
-                    logger.info(
-                        "Phase 3/6: Vortex --merge process exited after changing durable state.v2 files; "
-                        "the merge process can no longer write to the database."
-                    )
-                    logger.info(
-                        "Phase 4/6: Merge process exited normally (PID=%s). Checking for remaining Vortex "
-                        "background/tray processes before read-back.", pid,
-                    )
-                    return subprocess.CompletedProcess(command_for_launch, return_code, stdout_text, stderr_text)
-
-                if (changed and stable_since is not None and extension_completed
-                        and now - started >= minimum_after_change
-                        and now - stable_since >= stable_seconds):
-                    logger.info(
-                        "Phase 3/6: Durable state.v2 files have been unchanged for %.0fs (minimum elapsed %.0fs). "
-                        "Database write phase is complete.", now - stable_since, minimum_after_change,
-                    )
-                    logger.info("Phase 4/6: Requesting graceful Vortex shutdown for merge PID=%s (WM_CLOSE; no force-kill).", pid)
-                    stopped = _request_close_safely(process, close_requester, logger)
-                    if not stopped:
-                        raise _VortexMergeProcessError(
-                            "Vortex applied data to state.v2 but the process started by the transfer could not be "
-                            "closed safely. The database and staging folders were left untouched to prevent "
-                            "corruption. If the Vortex window is hidden, open its system-tray menu and choose "
-                            "Exit/Quit. The rollback backup is retained; do not restore it while Vortex is running.",
-                            process_stopped=False,
-                        )
-                    stdout_handle.flush()
-                    stderr_handle.flush()
-                    stdout_handle.seek(0)
-                    stderr_handle.seek(0)
-                    stdout_text = stdout_handle.read().decode("utf-8", errors="replace")
-                    stderr_text = stderr_handle.read().decode("utf-8", errors="replace")
-                    after_close = _leveldb_fingerprint(db_dir)
-                    if after_close == before:
-                        raise _VortexMergeProcessError(
-                            "Vortex closed, but no persistent LevelDB data change could be confirmed.",
-                            process_stopped=True,
-                        )
-                    logger.info(
-                        "Phase 4/6: Vortex merge process closed gracefully (PID=%s). Persistent files are ready "
-                        "for independent read-back.", pid,
-                    )
-                    return subprocess.CompletedProcess(command_for_launch, 0, stdout_text, stderr_text)
-
-                if now - started >= timeout:
-                    stopped = _request_close_safely(process, close_requester, logger)
-                    message = (
-                        f"Vortex --merge did not reach a stable persistent state.v2 write within {timeout:.0f} seconds. "
-                        "The migration is not considered successful."
-                    )
-                    if not extension_completed:
-                        message += " The local Vortex Redux extension did not acknowledge the pending rule transaction."
-                    if not stopped:
-                        message += " Vortex could not be closed safely; live database rollback was skipped."
-                    raise _VortexMergeProcessError(message, process_stopped=stopped)
-
-                if now - last_heartbeat >= 20.0:
-                    if changed and stable_since is not None:
-                        logger.info(
-                            "Merge status: waiting for durable LevelDB files to settle; last persistent change %.1fs ago, "
-                            "stable target %.0fs, elapsed %.0fs.",
-                            now - stable_since, stable_seconds, now - started,
-                        )
-                    elif first_activity_logged:
-                        logger.info(
-                            "Merge status: Vortex is still processing the profile payload; WAL activity is visible, "
-                            "but no durable state-file change has been observed yet (elapsed %.0fs).",
-                            now - started,
-                        )
-                    elif changed and not extension_completed:
-                        logger.info(
-                            "Merge status: waiting for the local Vortex Redux extension to acknowledge the pending rule transaction (elapsed %.0fs).",
-                            now - started,
-                        )
-                    else:
-                        logger.info(
-                            "Merge status: waiting for Vortex to begin writing the profile payload (elapsed %.0fs).",
-                            now - started,
-                        )
-                    last_heartbeat = now
-
-                sleep(max(0.0, poll_interval))
-        # The process should have been returned/raised from inside the managed handles.
-        raise _VortexMergeProcessError("Vortex --merge monitoring ended unexpectedly.", process_stopped=True)
-    except (_VortexMergeProcessError, OperationCancelled):
-        raise
-    except Exception as exc:
-        stopped = True if process is None else _request_close_safely(process, close_requester, logger)
-        raise _VortexMergeProcessError(
-            f"Unexpected error while monitoring Vortex --merge: {exc}", process_stopped=stopped
-        ) from exc
-    finally:
-        shutil.rmtree(log_dir, ignore_errors=True)
-
-
-def _request_close_safely(
-    process: Any,
-    close_requester: Callable[[Any, logging.Logger], bool],
-    logger: logging.Logger,
-) -> bool:
-    try:
-        return bool(close_requester(process, logger))
-    except Exception:
-        logger.exception("Graceful close request for the Vortex merge process failed")
-        try:
-            return process.poll() is not None
-        except Exception:
-            return False
-
 def _backup_existing_vortex_profile_directory(
     profile_dir: Path, backup_root: Path, overwrite_existing_profile: bool, logger: logging.Logger,
 ) -> Path | None:
@@ -11146,1607 +11445,45 @@ def _backup_existing_vortex_profile_directory(
     return backup_dir
 
 
-def migrate_mo2_profile_to_vortex(
-    bundle_path: str | Path,
-    source_instance: str | Path,
-    target_user_data: str | Path,
-    target_profile_name: str,
-    game_id: str,
+def _prefilter_source_profile_entries_for_direct_transfer(
+    manifest: dict[str, Any], selection: dict[str, Any] | None,
     logger: logging.Logger,
-    vortex_executable: str | Path | None = None,
-    use_hardlinks: bool = True,
-    launch_after: bool = False,
-    *,
-    runner: Callable[..., Any] = subprocess.run,
-    launcher: Callable[..., Any] = subprocess.Popen,
-    running_check: Callable[[Callable[..., Any]], bool] | None = None,
-    platform_name: str | None = None,
-    now_ms: int | None = None,
-    max_snapshot_age_hours: float = 24.0,
-    preflight: DirectVortexPreflight | None = None,
-    include_mod_rules: bool = True,
-    include_mod_files: bool = False,
-    overwrite_existing_profile: bool = False,
-    progress_callback: Callable[[int, int, str, str], None] | None = None,
-    source_mods_root: str | Path | None = None,
-    matching_rows: list[list[str]] | None = None,
-    bundle_data: tuple[dict[str, Any], dict[str, bytes]] | None = None,
-    db_factory: Callable[..., Any] | None = None,
-    source_download_directory: str | Path | None = None,
-    include_mo2_file_conflict_rules: bool | None = None,
-    required_managers: Iterable[str] | None = None,
-    cancel_check: Callable[[], None] | None = None,
-) -> dict[str, Any]:
-    """Create an installed Vortex profile from a selected source profile.
+) -> dict[str, int]:
+    """Apply the deactivated-member opt-in before target profile planning.
 
-    Vortex and MO2 must be closed. The CLI merge path receives a fully
-    validated JSON merge base (preferably exported read-only from state.v2 by
-    the Bridge, or from a recent Vortex full JSON backup) and creates a
-    separate rollback copy of the current ``state.v2`` database. The Vortex
-    CLI's documented ``--merge`` command applies the state patch; this code
-    does not mutate LevelDB files directly.
+    This early filter runs before the shared manifest-selection pass, so it
+    must honor the same checkbox itself; otherwise disabled MO2/Vortex profile
+    entries disappear before ``apply_manifest_selection`` can preserve them.
     """
-    if (platform_name or os.name) != "nt":
-        raise DirectVortexMigrationError(
-            "Direct MO2 → Vortex migration is only supported on Windows. Use the .mvtb handoff on this system."
-        )
-    game_id = str(game_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", game_id):
-        raise ValueError(f"Invalid Vortex game ID: {game_id!r}")
-    source_root = (
-        Path(source_instance).expanduser().resolve()
-        if source_mods_root is not None else resolve_mo2_instance(source_instance)
-    )
-    source_mods_root_path = (
-        Path(source_mods_root).expanduser().resolve()
-        if source_mods_root is not None else Path(mo2_instance_paths(source_root)["mods"]).resolve()
-    )
-    target_root = resolve_vortex_user_data_folder(target_user_data)
-    if not target_root.is_dir():
-        raise FileNotFoundError(f"Vortex user-data folder does not exist: {target_root}")
-    if "programdata" in str(target_root).casefold():
-        raise DirectVortexMigrationError(
-            "Vortex Shared mode is not supported by direct migration. Select the normal per-user Vortex data folder."
-        )
-    db_dir = target_root / "state.v2"
-    if not (db_dir.is_dir() or db_dir.is_file()):
-        raise FileNotFoundError(f"Vortex state database was not found: {db_dir}")
-    database_format = "leveldb-directory" if db_dir.is_dir() else "duckdb-file"
-    logger.info(
-        "Vortex state.v2 selected for read/write: path=%s format=%s write_method=Vortex CLI --merge",
-        db_dir, database_format,
-    )
+    from .selection import normalize_selection
 
-    logger.info("Direct migration preflight: source=%s source_mods=%s VortexUserData=%s game=%s", source_root, source_mods_root_path, target_root, game_id)
-    required_manager_set = {
-        str(name).strip().casefold() for name in (required_managers or ("MO2", "Vortex"))
-        if str(name).strip()
-    }
-    running_managers = [
-        name for name in find_running_mod_managers(runner, platform_name=platform_name or os.name)
-        if name.casefold() in required_manager_set
+    profiles = manifest.get("profiles") if isinstance(manifest.get("profiles"), list) else []
+    profile = next((item for item in profiles if isinstance(item, dict)), None)
+    if profile is None:
+        return {"retained": 0, "disabledExcluded": 0, "malformedExcluded": 0}
+    entries = profile.get("mods") if isinstance(profile.get("mods"), list) else []
+    effective_selection = selection
+    if not isinstance(effective_selection, dict):
+        manifest_extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
+        saved_selection = manifest_extensions.get("transferSelection")
+        effective_selection = saved_selection if isinstance(saved_selection, dict) else None
+    include_deactivated = normalize_selection(effective_selection)["transfer_deactivated_mods"]
+    retained = [
+        item for item in entries
+        if isinstance(item, dict) and (include_deactivated or item.get("enabled") is not False)
     ]
-    if ("vortex" in required_manager_set and running_check is not None
-            and running_check(runner) and "Vortex" not in running_managers):
-        # Preserve the established injectable Vortex-only guard for API callers/tests.
-        running_managers.append("Vortex")
-    if len(running_managers) == 1:
-        manager = running_managers[0]
-        raise DirectVortexMigrationError(
-            f"{manager} is still open. Close {manager} completely, including background processes, before direct migration."
-        )
-    if running_managers:
-        raise DirectVortexMigrationError(
-            ", ".join(running_managers) + " are still open. Close the listed mod managers completely before direct migration."
-        )
-
-    # Vortex documents that an orphaned state.v2/LOCK file can block startup
-    # with "Vortex seems to be running already" even when no process is visible.
-    # Remove it only after the manager-process check above confirms Vortex closed.
-    if runner is subprocess.run:
-        clear_stale_vortex_leveldb_lock(
-            target_root, logger, runner=runner, platform_name=platform_name or os.name
-        )
-
-    if preflight is None:
-        preflight = validate_manual_vortex_backup(
-            target_root, logger, max_snapshot_age_hours=max_snapshot_age_hours,
-            vortex_executable=vortex_executable, runner=runner,
-        )
-    elif preflight.target_root.resolve() != target_root.resolve():
-        raise DirectVortexMigrationError(
-            "The pre-checked Vortex backup belongs to a different Vortex user-data folder. "
-            "Run the preflight again before transferring."
-        )
-    snapshot = preflight.snapshot
-    if not snapshot.path.is_file():
-        raise DirectVortexMigrationError(
-            "The validated Vortex JSON merge base is no longer available. "
-            "Create a new backup via Home > Settings > Workarounds > Create backup and retry."
-        )
-    if snapshot.path.stat().st_mtime_ns != preflight.backup_mtime_ns:
-        raise DirectVortexMigrationError(
-            "The validated Vortex JSON merge base changed after its safety check. "
-            "Reopen the transfer workflow and run the preflight again before transferring."
-        )
-    # The 24-hour limit (for user snapshots) or fresh native state.v2 export
-    # was checked before source export/staging. Do not rediscover/re-age the merge
-    # base halfway through the worker; only guard against
-    # the validated file being removed or replaced after that early check.
-    state = preflight.state
-    if not isinstance(state.get("persistent"), dict) or not isinstance(state.get("settings"), dict):
-        raise DirectVortexMigrationError("The selected Vortex full backup is missing persistent/settings state sections.")
-
-    executable = discover_vortex_executable(vortex_executable)
-    logger.info("Using Vortex executable: %s", executable)
-    help_result = runner([str(executable), "--help"], capture_output=True, text=True,
-                         timeout=30, check=False,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if runner is subprocess.run:
-        # A previous --help/launcher attempt can leave the LevelDB lock marker
-        # behind even though the process has exited. Clean it before staging.
-        clear_stale_vortex_leveldb_lock(
-            target_root, logger, runner=runner, platform_name=platform_name or os.name
-        )
-    help_text = f"{getattr(help_result, 'stdout', '')}\n{getattr(help_result, 'stderr', '')}"
-    if getattr(help_result, "returncode", 1) != 0 or "--merge" not in help_text or "--user-data" not in help_text:
-        raise DirectVortexMigrationError(
-            "The installed Vortex CLI did not confirm support for --merge and --user-data. "
-            "No mod files or Vortex data were changed."
-        )
-
-    resolved_bundle_path = Path(bundle_path).expanduser().resolve()
-    if bundle_data is None:
-        manifest = _extract_manifest(resolved_bundle_path, logger)
-        bundle_members = _extract_bundle_members(resolved_bundle_path)
-    else:
-        manifest, bundle_members = bundle_data
-        if not isinstance(manifest, dict) or not isinstance(bundle_members, dict):
-            raise ValueError("The prevalidated bundle data is malformed.")
-    manifest_game = str((manifest.get("game") or {}).get("domain") or "")
-    game_id = _resolve_vortex_game_id(state, game_id, manifest_game)
-    persistent_state = state.get("persistent") if isinstance(state.get("persistent"), dict) else {}
-    settings_state = state.get("settings") if isinstance(state.get("settings"), dict) else {}
-    previous_profile_settings = settings_state.get("profiles") if isinstance(settings_state.get("profiles"), dict) else {}
-    previous_active_profile_id = previous_profile_settings.get("activeProfileId")
-    previous_last_active_profiles = previous_profile_settings.get("lastActiveProfile", {})
-    if not isinstance(previous_last_active_profiles, dict):
-        previous_last_active_profiles = {}
-    previous_last_active_profile_id = previous_last_active_profiles.get(game_id)
-    game_mode_state = settings_state.get("gameMode") if isinstance(settings_state.get("gameMode"), dict) else {}
-    previous_current_game = game_mode_state.get("current")
-    discovered_games = game_mode_state.get("discovered") if isinstance(game_mode_state.get("discovered"), dict) else {}
-    game_entry = discovered_games.get(game_id, {}) if isinstance(discovered_games.get(game_id), dict) else {}
-    logger.info("Resolved Vortex internal game ID: %s (MO2 export domain=%s)", game_id, manifest_game)
-    safe_name = _safe_profile_name(target_profile_name)
-    staging_root = _resolve_staging_folder(state, target_root, game_id)
-    staging_root = _validate_staging_folder_outside_vortex_installation(
-        staging_root, executable, logger, game_directory=game_entry.get("path"),
-        vortex_user_data=target_root,
+    disabled_excluded = sum(
+        1 for item in entries
+        if isinstance(item, dict) and item.get("enabled") is False and not include_deactivated
     )
-    source_manager = str((manifest.get("source") or {}).get("manager") or "mo2").casefold()
-    loot_member = selected_loot_userlist_member(manifest, bundle_members)
-    loot_userlist_document = load_selected_loot_userlist_document(manifest, bundle_members, logger)
-    raw_transfer_selection = manifest.get("extensions", {}).get("transferSelection", {})
-    transfer_selection = normalize_selection(raw_transfer_selection if isinstance(raw_transfer_selection, dict) else {})
-    loot_rules_selected = transfer_selection["loot_userlist"]
-    if loot_member is not None:
-        logger.info(
-            "LOOT Rules selected with a userlist payload; the file will be applied to the new profile and "
-            "features.local_loot_rules will be enabled: %s", loot_member
-        )
-    elif loot_rules_selected:
-        logger.info(
-            "LOOT Rules selected but the bundle contains no userlist.yaml; "
-            "features.local_loot_rules will still be enabled, with no custom userlist imported"
-        )
-    else:
-        logger.info("LOOT Rules not selected; features.local_loot_rules will be disabled on the new profile")
-    source_mods_root = source_mods_root_path
-    if source_manager == "mo2":
-        try:
-            staging_resolved = staging_root.resolve()
-            if (staging_resolved == source_mods_root
-                    or source_mods_root in staging_resolved.parents
-                    or staging_resolved in source_mods_root.parents):
-                raise DirectVortexMigrationError(
-                    "Vortex staging folder and the source MO2 mods directory must not overlap. "
-                    "Choose a separate Vortex staging path before migrating."
-                )
-        except OSError as exc:
-            raise DirectVortexMigrationError(f"Could not validate the source/destination staging paths: {exc}") from exc
-    else:
-        logger.info("Vortex -> Vortex source staging directory: %s", source_mods_root)
-    staging_resolved = staging_root.resolve()
-    db_resolved = db_dir.resolve()
-    if (staging_resolved == target_root.resolve() or staging_resolved == db_resolved
-            or db_resolved in staging_resolved.parents or staging_resolved in db_resolved.parents):
-        raise DirectVortexMigrationError(
-            "The Vortex staging folder overlaps the state.v2 database directory. "
-            "Choose a separate staging folder; no transfer data has been changed."
-        )
-    if target_root.resolve() in staging_resolved.parents:
-        logger.info(
-            "Vortex staging folder is inside the Vortex user-data directory: %s "
-            "(this can be a supported per-game staging layout; state.v2 remains separate)",
-            staging_resolved,
-        )
-
-    requested_timestamp_ms = now_ms or int(datetime.now(tz=timezone.utc).timestamp() * 1000)
-    # The Bridge deliberately does not use Vortex's --profile switch.
-    # It changes selection but does not guarantee deployment; users select
-    # the imported profile themselves and explicitly run Deploy Mods.
-    required_cli_options = ["--merge", "--user-data"]
-    missing_cli_options = [item for item in required_cli_options if item not in help_text]
-    if missing_cli_options:
-        raise DirectVortexMigrationError(
-            "The installed Vortex CLI does not advertise required options: " + ", ".join(missing_cli_options)
-            + ". No mod files or Vortex data were changed."
-        )
-
-    patch, report, temporary_folders, _new_mods = _prepare_mod_entries(
-        manifest, source_root, state, game_id, staging_root, safe_name, use_hardlinks, logger,
-        timestamp_ms=requested_timestamp_ms, include_mod_rules=include_mod_rules,
-        include_mod_files=include_mod_files, progress_callback=progress_callback,
-        defer_profile_activation=True,
-        overwrite_existing_profile=overwrite_existing_profile,
-        source_mods_root_override=source_mods_root,
-        matching_rows=matching_rows,
-        loot_userlist_document=loot_userlist_document,
-        target_user_data_root=target_root,
-        source_download_directory=source_download_directory,
-        include_mo2_file_conflict_rules=include_mo2_file_conflict_rules,
-        cancel_check=cancel_check,
-    )
-    if report.get("overwroteExistingProfile"):
-        if snapshot.kind not in {"bridge-generated-leveldb-json", "bridge-generated-vortex-cli-json"}:
-            for temporary in temporary_folders:
-                shutil.rmtree(temporary, ignore_errors=True)
-            raise DirectVortexMigrationError(
-                "Overwriting an existing Vortex profile requires a fresh state.v2 snapshot. "
-                "The selected JSON backup may be stale, so the Bridge will not rebuild the complete profiles hive from it."
-            )
-        patch = _profile_overwrite_patch(state, patch, str(report["profileId"]))
-    now = datetime.now().strftime("%Y%m%d_%H%M%S")
-    # Keep all Bridge-created backup artifacts together beside the portable app.
-    # The rollback snapshot is a folder (state.v2 + validated JSON merge base),
-    # while the user-facing manager backup is a .mvtbackup file in this same folder.
-    from .backup_manager import default_backup_directory
-    backup_root = default_backup_directory() / f"before_mo2_transfer_{now}"
-    patch_file = target_root / "MO2_Vortex_Transfer_Temp" / f"mo2_profile_{now}.json"
-    state_backup_copy = backup_root / "state.v2"
-    snapshot_backup_copy = backup_root / snapshot.path.name
-    created_folders: list[Path] = []
-    replaced_staging_folders: list[tuple[Path, Path]] = []
-    created_profile_dir: Path | None = None
-    replaced_profile_dir_backup: Path | None = None
-    backup_created = False
-    readback_repair_rows = 0
-    try:
-        patch_file.parent.mkdir(parents=True, exist_ok=True)
-        backup_root.mkdir(parents=True, exist_ok=False)
-        backup_database_items = _copy_vortex_state_database(db_dir, state_backup_copy)
-        shutil.copy2(snapshot.path, snapshot_backup_copy)
-        backup_created = True
-        logger.info(
-            "Created Vortex rollback backup: %s (database_format=%s copied_items=%s)",
-            backup_root, database_format, backup_database_items,
-        )
-
-        staging_root.mkdir(parents=True, exist_ok=True)
-        created_folders, replaced_staging_folders = _commit_staged_mod_folders(
-            temporary_folders, report, staging_root, backup_root, logger,
-        )
-
-        # Vortex keeps profile-scoped game files in <user-data>/<game>/profiles/<profile-id>.
-        # Writing the MO2 plugin lists there preserves them with the newly-created profile;
-        # Vortex remains responsible for syncing them to the game's active local AppData files.
-        source_profile = (manifest.get("profiles") or [{}])[0]
-        profile_settings = source_profile.get("settings") if isinstance(source_profile.get("settings"), dict) else {}
-        profile_meta = profile_data_metadata(source_profile)
-        has_profile_payload = bool(
-            profile_meta.get("saveFiles") or profile_meta.get("gameSettingsFiles")
-            or profile_meta.get("pluginOrderFiles")
-            or source_profile.get("pluginOrder")
-            or (isinstance(profile_settings.get("pluginsTxt"), str) and profile_settings.get("pluginsTxt").strip())
-            or bool(loot_member)
-        )
-        plugin_order_written = 0
-        plugins_txt_written = False
-        profile_data_restore: dict[str, Any] = {"saveFilesWritten": 0, "gameSettingsWritten": 0}
-        if has_profile_payload:
-            profile_dir_candidate = target_root / game_id / "profiles" / report["profileId"]
-            profile_dir_candidate.parent.mkdir(parents=True, exist_ok=True)
-            replaced_profile_dir_backup = _backup_existing_vortex_profile_directory(
-                profile_dir_candidate, backup_root, overwrite_existing_profile, logger,
-            )
-            if replaced_profile_dir_backup is not None:
-                # Preserve all old profile-scoped files first, then replace the
-                # folder contents with the selected MO2 payload. The saved path
-                # is already registered for rollback if removal/creation fails.
-                shutil.rmtree(profile_dir_candidate)
-            profile_dir_candidate.mkdir(parents=False, exist_ok=False)
-            created_profile_dir = profile_dir_candidate
-            profile_data_restore = write_profile_payload_to_vortex(
-                target_root, game_id, str(game_entry.get("name") or game_id), report["profileId"],
-                created_profile_dir, source_profile, bundle_members,
-                manifest.get("extensions", {}).get("transferSelection", {}), logger,
-                loot_member=loot_member,
-            )
-            plugin_order_written = int(profile_data_restore.get("pluginOrderWritten", 0) or 0)
-            plugins_txt_written = bool(profile_data_restore.get("pluginActivationImported"))
-        logger.info(
-            "Prepared Vortex profile-scoped plugin data: plugins.txt=%s loadorder_entries=%d files=%d",
-            plugins_txt_written, plugin_order_written,
-            int(profile_data_restore.get("pluginOrderFilesWritten", 0) or 0),
-        )
-        loot_import_result = (profile_data_restore.get("lootImport")
-                              if isinstance(profile_data_restore.get("lootImport"), dict)
-                              else {"status": "not_selected_or_not_in_bundle", "written": False})
-        if loot_import_result.get("status") in {"target_not_found", "merge_failed", "cycle_detected"}:
-            profile_record = patch.get("persistent", {}).get("profiles", {}).get(report["profileId"], {})
-            _set_profile_feature(profile_record, "local_loot_rules", False)
-            logger.warning(
-                "LOOT Rules could not be applied; features.local_loot_rules was disabled on the target profile: %s",
-                loot_import_issue_message(loot_import_result),
-            )
-        # --merge takes a Vortex backup document. Build a complete state
-        # from the fresh snapshot, then add only the new profile and mod data.
-        # Active profile/game settings are intentionally left untouched.
-        duplicate_cleanup = report.get("duplicateModCleanup") if isinstance(report.get("duplicateModCleanup"), dict) else {}
-        duplicate_delete_prefixes = [str(value) for value in duplicate_cleanup.get("deletePrefixes", []) if str(value)]
-        if duplicate_delete_prefixes:
-            if snapshot.kind != "bridge-generated-leveldb-json":
-                raise DirectVortexMigrationError(
-                    "Duplicate Vortex mod records were identified, but the selected merge base was not freshly "
-                    "exported from state.v2. Refusing to delete records from a possibly stale snapshot."
-                )
-            ensure_mod_managers_closed(runner=runner, platform_name=platform_name or os.name, manager_names=required_manager_set)
-            if runner is subprocess.run and (platform_name or os.name) == "nt":
-                clear_stale_vortex_leveldb_lock(target_root, logger, runner=runner, platform_name="nt")
-            cleanup_patch = duplicate_cleanup.get("patch") if isinstance(duplicate_cleanup.get("patch"), dict) else {}
-            cleanup_rows = write_vortex_leveldb_cleanup(
-                target_root, cleanup_patch, duplicate_delete_prefixes, logger, db_factory=db_factory,
-            )
-            logger.info(
-                "Removed %d duplicate persistent.mods records in one atomic LevelDB cleanup batch before CLI merge: rows=%d; staging folders and archives were retained",
-                len(duplicate_cleanup.get("removedModKeys", [])), cleanup_rows,
-            )
-            # The in-memory ``state`` was canonicalized by _prepare_mod_entries.
-            # Merge the transfer patch over this cleaned full state so the CLI
-            # cannot reintroduce deleted dictionary keys from an old snapshot.
-            merge_document = deepcopy(state)
-            _merge_vortex_transfer_state(merge_document, patch, replace_profiles=bool(report.get("overwroteExistingProfile")))
-        else:
-            merge_document = _merge_backup_document(
-                snapshot.path, patch, replace_profiles=bool(report.get("overwroteExistingProfile")),
-            )
-        merge_payload_size = _write_compact_merge_document(patch_file, merge_document)
-        persistent_patch = patch.get("persistent") if isinstance(patch.get("persistent"), dict) else {}
-        profile_patch = persistent_patch.get("profiles") if isinstance(persistent_patch.get("profiles"), dict) else {}
-        mods_patch_root = persistent_patch.get("mods") if isinstance(persistent_patch.get("mods"), dict) else {}
-        mods_patch = mods_patch_root.get(game_id) if isinstance(mods_patch_root.get(game_id), dict) else {}
-        download_patch = persistent_patch.get("downloads") if isinstance(persistent_patch.get("downloads"), dict) else {}
-        logger.info(
-            "Vortex CLI payload packaged as one complete --merge document: profiles=%d mod_records=%d download_branches=%d json_bytes=%d (stream-written, compact JSON); one Vortex merge launch is used for the entire transfer",
-            len(profile_patch), len(mods_patch), len(download_patch), merge_payload_size,
-        )
-
-        if report.get("overwroteExistingProfile"):
-            # Vortex's --merge operation merges dictionary leaves. Delete the old
-            # profile branch first so stale modState members and old feature keys
-            # cannot survive the overwrite. The complete state.v2 backup above
-            # makes this operation rollback-safe.
-            if not db_dir.is_dir():
-                raise DirectVortexMigrationError(
-                    "A confirmed existing-profile overwrite currently requires the LevelDB-directory backend. "
-                    "The file-backed Vortex database cannot safely clear the profile hive through the LevelDB cleanup path."
-                )
-            profile_prefix = "persistent###profiles"
-            try:
-                deleted_rows = write_vortex_leveldb_cleanup(
-                    target_root, {}, [profile_prefix], logger, db_factory=db_factory,
-                )
-            except VortexLevelDBError as exc:
-                raise DirectVortexMigrationError(
-                    "The existing Vortex profile could not be cleared safely before --merge; "
-                    "the transfer was stopped and the original profile was left intact. " + str(exc)
-                ) from exc
-            logger.info(
-                "Removed the previous profiles hive before Vortex CLI overwrite: selected_profile=%s deleted_rows=%d; full profiles map will be re-applied",
-                report["profileId"], deleted_rows,
-            )
-
-        command = [str(executable), "--merge", str(patch_file), "--user-data", str(target_root)]
-        if runner is subprocess.run and (platform_name or os.name) == "nt":
-            # Staging may take a while. Re-check immediately before handing
-            # control back to Vortex so a newly-started instance is not hidden
-            # behind a stale lock warning or accidentally overwritten.
-            clear_stale_vortex_leveldb_lock(
-                target_root, logger, runner=runner, platform_name="nt"
-            )
-        logger.info(
-            "Applying Vortex CLI --merge (mods=%d profile=%s, merge_document_size=%d bytes)",
-            report["modsInProfile"], report["profileId"], patch_file.stat().st_size,
-        )
-        cli_merge_started = time.perf_counter()
-        if runner is subprocess.run:
-            merge_result = _run_vortex_merge_cli(
-                command, db_dir, executable, logger, process_factory=launcher,
-                start_minimized="--start-minimized" in help_text,
-                cancel_check=cancel_check,
-            )
-            # Preflight guaranteed Vortex was closed. Any Vortex process still
-            # present now belongs to the merge launch (or its Electron children).
-            if (platform_name or os.name) == "nt":
-                remaining_managers = find_running_mod_managers(platform_name="nt")
-                if "Vortex" in remaining_managers:
-                    raise _VortexMergeProcessError(
-                        "The Vortex merge window closed, but a Vortex background process is still running. "
-                        "It may be minimized in the system tray. Choose the Vortex tray icon > Exit/Quit, then retry. "
-                        "Read-back and rollback are blocked until Vortex is fully closed.",
-                        process_stopped=False,
-                    )
-                clear_stale_vortex_leveldb_lock(
-                    target_root, logger, runner=runner, platform_name="nt"
-                )
-        else:
-            # Injectable synchronous runner is retained for deterministic unit tests
-            # and API integrations. Production uses the monitored Popen lifecycle above.
-            merge_result = runner(
-                command, capture_output=True, text=True, timeout=240, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        if getattr(merge_result, "returncode", 1) != 0:
-            raise DirectVortexMigrationError(
-                "Vortex --merge failed with exit code "
-                f"{getattr(merge_result, 'returncode', 'unknown')}: "
-                f"{str(getattr(merge_result, 'stderr', '') or getattr(merge_result, 'stdout', '')).strip()[:1200]}"
-            )
-        logger.info(
-            "Vortex CLI --merge phase completed: elapsed=%.3fs payload_bytes=%d mods_in_profile=%d",
-            time.perf_counter() - cli_merge_started, merge_payload_size, report["modsInProfile"],
-        )
-
-        # Verify profile metadata, per-profile enablement and the actual game mod
-        # records independently. This avoids false failures from a long/partial
-        # console dump of one large profile object.
-        expected_mod_keys = sorted(set(report["modStorageKeyBySourceRef"].values()))
-        logger.info(
-            "Phase 5/6: Reading the imported Vortex profile back from state.v2 and checking its profile/mod references."
-        )
-        readback_started = time.perf_counter()
-        readback = _verify_vortex_profile_readback(
-            runner, executable, target_root, report["profileId"], safe_name,
-            game_id, expected_mod_keys, logger, platform_name=platform_name or os.name,
-            expected_profile_features=_profile_feature_values(
-                patch.get("persistent", {}).get("profiles", {}).get(report["profileId"], {})
-            ),
-            expected_dependencies=report.get("dependenciesByModKey", {}),
-            expected_mod_rules=report.get("modRulesByModKey", {}),
-            expected_mod_metadata=report.get("modMetadataByModKey", {}),
-            db_factory=db_factory,
-            prefer_leveldb=(db_dir.is_dir() and runner is subprocess.run and (platform_name or os.name) == "nt"),
-            manager_names=required_manager_set,
-        )
-        logger.info("Vortex destination records are not auto-consolidated or deleted; configured Mod Matching alone determines reuse.")
-
-        logger.info(
-            "Phase 6/6: Verifying the read-back against the intended transfer payload. "
-            "Vortex post-merge readback phase completed: elapsed=%.3fs verified_mod_records=%d",
-            time.perf_counter() - readback_started,
-            len(readback.get("mod_records", {})) if isinstance(readback.get("mod_records"), dict) else 0,
-        )
-
-        def _readback_passes(value: dict[str, Any]) -> bool:
-            return not (
-                not value["profile_ok"] or not value["profile_name_ok"]
-                or not value["profile_game_ok"] or not value["profile_features_ok"]
-                or value["missing_profile_keys"]
-                or (report.get("overwroteExistingProfile") and value.get("unexpected_profile_keys"))
-                or not value["mod_records_verified"]
-                or value["missing_record_keys"] or value["dependency_mismatches"]
-                or value.get("mod_rule_mismatches") or value.get("mod_metadata_mismatches")
-                or not _vortex_order_rule_readback_ok(value)
-            )
-
-        # Vortex --merge can return exit code 0 while a particular build only
-        # persists part of a large profile/catalog merge. If the read-back is
-        # incomplete but every missing item is explicitly present in this
-        # transfer's already-validated patch, repair that exact patch with one
-        # atomic LevelDB batch. The pre-transfer snapshot remains the rollback
-        # source, and verification is repeated before the transfer can succeed.
-        if (db_dir.is_dir() and not _readback_passes(readback)
-                and _cli_merge_readback_patch_is_repairable(
-                    readback, patch, game_id, report["profileId"], expected_mod_keys,
-                )):
-            if runner is subprocess.run and (platform_name or os.name) == "nt":
-                ensure_mod_managers_closed(runner=runner, platform_name="nt", manager_names=required_manager_set)
-                clear_stale_vortex_leveldb_lock(
-                    target_root, logger, runner=runner, platform_name="nt"
-                )
-            readback_repair_rows = write_vortex_leveldb_patch(
-                target_root, patch, logger, db_factory=db_factory,
-            )
-            if readback_repair_rows <= 0:
-                raise DirectVortexMigrationError(
-                    "Vortex --merge read-back was incomplete and the guarded LevelDB repair wrote no rows."
-                )
-            logger.info(
-                "Vortex --merge read-back was partial; applied %d rows from the validated transfer patch "
-                "through one atomic state.v2 write batch and will verify again",
-                readback_repair_rows,
-            )
-            readback = _verify_vortex_profile_readback(
-                runner, executable, target_root, report["profileId"], safe_name,
-                game_id, expected_mod_keys, logger, platform_name=platform_name or os.name,
-                expected_profile_features=_profile_feature_values(
-                    patch.get("persistent", {}).get("profiles", {}).get(report["profileId"], {})
-                ),
-                expected_dependencies=report.get("dependenciesByModKey", {}),
-                expected_mod_rules=report.get("modRulesByModKey", {}),
-                expected_mod_metadata=report.get("modMetadataByModKey", {}),
-                db_factory=db_factory,
-                prefer_leveldb=(db_dir.is_dir() and runner is subprocess.run and (platform_name or os.name) == "nt"),
-                manager_names=required_manager_set,
-            )
-            if _readback_passes(readback):
-                logger.info(
-                    "Vortex profile read-back passed after guarded atomic LevelDB repair: rows_written=%d",
-                    readback_repair_rows,
-                )
-
-        if (not readback["profile_ok"] or not readback["profile_name_ok"]
-                or not readback["profile_game_ok"] or not readback["profile_features_ok"]
-                or readback["missing_profile_keys"]
-                or not readback["mod_records_verified"]
-                or readback["missing_record_keys"] or readback["dependency_mismatches"]
-                or readback.get("mod_rule_mismatches") or readback.get("mod_metadata_mismatches")
-                or not _vortex_order_rule_readback_ok(readback)):
-            missing_profile = readback["missing_profile_keys"]
-            missing_records = readback["missing_record_keys"]
-            failures = []
-            if not readback["profile_ok"]:
-                failures.append("profile record is absent or unreadable")
-            if not readback["profile_name_ok"]:
-                failures.append("profile name does not match")
-            if not readback["profile_game_ok"]:
-                failures.append("profile gameId does not match")
-            if not readback["profile_features_ok"]:
-                failures.append(
-                    "profile values.features do not match the selected profile-data flags: "
-                    f"{readback['profile_features_mismatches']}"
-                )
-            if missing_profile:
-                failures.append(f"{len(missing_profile)} Vortex mod keys missing from profile.modState: {', '.join(missing_profile[:10])}")
-            if not readback["mod_records_verified"]:
-                failures.append(
-                    "persistent.mods read-back could not be verified; the missing-mod count is unknown: "
-                    + str(readback.get("mod_records_verification_error") or "no parser/reader result")
-                )
-            elif missing_records:
-                failures.append(f"{len(missing_records)} Vortex mod keys missing from persistent.mods[{game_id}]: {', '.join(missing_records[:10])}")
-            if readback["dependency_mismatches"]:
-                failures.append(
-                    f"{len(readback['dependency_mismatches'])} mod dependency records differ or are missing: "
-                    + ", ".join(readback["dependency_mismatches"][:10])
-                )
-            if readback.get("mod_rule_mismatches"):
-                failures.append(
-                    f"{len(readback['mod_rule_mismatches'])} Vortex mod rule records differ from the expected dependency/ordering rules: "
-                    + ", ".join(readback["mod_rule_mismatches"][:10])
-                )
-            if readback.get("mod_metadata_mismatches"):
-                failures.append(
-                    f"{len(readback['mod_metadata_mismatches'])} Vortex dependency metadata fields differ from the expected source values: "
-                    + ", ".join(readback["mod_metadata_mismatches"][:10])
-                )
-            edge_missing = readback.get("order_rule_edge_mismatches") or []
-            edge_unexpected = readback.get("order_rule_edge_unexpected") or []
-            if edge_missing or edge_unexpected:
-                failures.append(
-                    f"Vortex direct before/after rule read-back differs: missing={len(edge_missing)} "
-                    f"{edge_missing[:10]}, unexpected={len(edge_unexpected)} {edge_unexpected[:10]}"
-                )
-            raise DirectVortexMigrationError(
-                "Vortex --merge returned successfully, but read-back verification found inconsistencies: "
-                + "; ".join(failures)
-                + ". The database backup and created staging folders will be restored automatically."
-            )
-
-        if runner is subprocess.run and (platform_name or os.name) == "nt":
-            clear_stale_vortex_leveldb_lock(
-                target_root, logger, runner=runner, platform_name=platform_name or os.name
-            )
-        active_profile_path = "settings.profiles.activeProfileId"
-        active_game_path = "settings.gameMode.current"
-        last_active_profile_path = f"settings.profiles.lastActiveProfile.{game_id}"
-
-        def _read_and_verify_preserved_setting(path: str, expected_value: Any) -> tuple[Any, str, bool]:
-            # Do not start another Vortex/Electron process just to read settings.
-            # The merge process was already checked as closed above; state.v2 is
-            # the authoritative source for preserving the user's current choice.
-            if runner is subprocess.run and (platform_name or os.name) == "nt":
-                try:
-                    ensure_mod_managers_closed(runner=runner, platform_name="nt", manager_names=required_manager_set)
-                    clear_stale_vortex_leveldb_lock(
-                        target_root, logger, runner=runner, platform_name="nt"
-                    )
-                    value = _read_vortex_setting_value_from_leveldb(
-                        target_root, path, logger, db_factory=db_factory,
-                    )
-                    source = "state.v2 read-only verification"
-                except Exception as exc:
-                    logger.warning(
-                        "Could not verify preserved Vortex setting %s directly from state.v2: %s",
-                        path, exc,
-                    )
-                    return None, "state.v2 unavailable", False
-                return value, source, value == expected_value
-
-            check = runner(
-                _vortex_get_command(executable, target_root, path),
-                capture_output=True, text=True, timeout=60, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            value, _text, parsed = _decode_vortex_cli_value(check, path)
-            source = "vortex-cli"
-            if not parsed or value != expected_value:
-                try:
-                    value = _read_vortex_setting_value_from_leveldb(
-                        target_root, path, logger, db_factory=db_factory,
-                    )
-                    source = "state.v2 read-only fallback"
-                except Exception as exc:
-                    logger.warning(
-                        "Could not verify preserved Vortex setting %s via state.v2 fallback: %s",
-                        path, exc,
-                    )
-                    return value, source, False
-            return value, source, value == expected_value
-
-        active_profile_value, active_profile_source, active_profile_ok = _read_and_verify_preserved_setting(
-            active_profile_path, previous_active_profile_id,
-        )
-        active_game_value, active_game_source, active_game_ok = _read_and_verify_preserved_setting(
-            active_game_path, previous_current_game,
-        )
-        last_active_value, last_active_source, last_active_ok = _read_and_verify_preserved_setting(
-            last_active_profile_path, previous_last_active_profile_id,
-        )
-        if not active_profile_ok or not active_game_ok or not last_active_ok:
-            raise DirectVortexMigrationError(
-                "The profile and mods were merged, but the Bridge could not verify that Vortex's previous "
-                "active profile/game selection remained unchanged. "
-                f"active_profile_preserved={active_profile_ok} (source={active_profile_source}), "
-                f"last_active_profile_preserved={last_active_ok} (source={last_active_source}), "
-                f"active_game_preserved={active_game_ok} (source={active_game_source}). "
-                "The database backup will be restored automatically."
-            )
-        logger.info(
-            "Verified manual profile-selection policy: previous active profile, per-game last-active profile "
-            "and active game were preserved (sources=%s/%s/%s)",
-            active_profile_source, last_active_source, active_game_source,
-        )
-        logger.info(
-            "Verified new Vortex profile and mod records while preserving the previous active selection; "
-            "the imported profile must be selected manually and deployed from Vortex",
-        )
-        trace_sample = report.get("transferTraceSample")
-        trace_target_key = str(trace_sample.get("targetKey") or "") if isinstance(trace_sample, dict) else ""
-        trace_target_record = (readback.get("mod_records", {}).get(trace_target_key)
-                               if trace_target_key and isinstance(readback.get("mod_records"), dict) else None)
-        _log_transfer_sample_trace(
-            logger, trace_sample, trace_target_record,
-            source_manager=source_manager, target_manager="Vortex",
-            verification_phase="Vortex CLI --get readback",
-        )
-
-        # Profile Transfer performs a separate quick structure-only manifest
-        # check in its final progress phase. The exhaustive per-file inspector
-        # remains reserved for Delete & Clean.
-        final_patch_info = {
-            "status": "created",
-            "operation": "direct_mo2_to_vortex",
-            "targetProfile": safe_name,
-            "targetProfileId": report["profileId"],
-            "targetUserData": str(target_root),
-            "gameDirectory": str(game_entry.get("path") or ""),
-            "stagingFolder": str(staging_root),
-            "backupFolder": str(backup_root),
-            "modsCreated": report["modsCreated"],
-            "modsReused": report["modsReused"],
-            "modsUpdated": report.get("modsUpdated", 0),
-            "duplicateModsRemoved": report.get("duplicateModCleanup", {}).get("removedCount", 0),
-            "modsDeduplicatedInTransfer": report.get("modsDeduplicatedInTransfer", 0),
-            "duplicateModKeysRemoved": list(report.get("duplicateModCleanup", {}).get("removedModKeys", [])),
-            "modsSkippedNoFileTransfer": report.get("modsSkippedNoFileTransfer", 0),
-            "modFilesIncluded": report.get("modFilesIncluded", False),
-            "modsInProfile": report["modsInProfile"],
-            "categoriesCreated": report.get("categoriesCreated", 0),
-            "categoriesReused": report.get("categoriesReused", 0),
-            "sourceActiveMods": report.get("sourceActiveMods", report["modsInProfile"]),
-            "sourceDisabledMods": report.get("sourceDisabledMods", 0),
-            "sourceProfileMembers": report.get("sourceProfileMembers", report["modsInProfile"]),
-            "modsSkipped": report.get("modsSkipped", 0),
-            "filesLinked": report["filesLinked"],
-            "filesCopied": report["filesCopied"],
-            "bytesStaged": report["bytesStaged"],
-            "conflictRulesCreated": report["conflictRulesCreated"],
-            "preservedVortexRulesAdded": report.get("preservedVortexRulesAdded", 0),
-            "preservedVortexRulesSkipped": report.get("preservedVortexRulesSkipped", 0),
-            "vortexRuleRebuildDiagnostics": report.get("vortexRuleRebuildDiagnostics", {}),
-            "mo2OverwriteRulesSkippedByRuleConflict": report.get("mo2OverwriteRulesSkippedByRuleConflict", 0),
-            "archiveDownloadRowsCreated": report.get("archiveDownloadRowsCreated", 0),
-            "archiveDownloadRowsQueued": report.get("archiveDownloadRowsQueued", 0),
-            "archiveDownloadRowsInvalid": report.get("archiveDownloadRowsInvalid", 0),
-            "archiveDownloadRowsUpdated": report.get("archiveDownloadRowsUpdated", 0),
-            "archiveLinksCreated": report.get("archiveLinksCreated", 0),
-            "archiveLinksReused": report.get("archiveLinksReused", 0),
-            "archiveFilesCopied": report.get("archiveFilesCopied", 0),
-            "archiveFilesReused": report.get("archiveFilesReused", 0),
-            "archiveFilesMissingOrUnverified": report.get("archiveFilesMissingOrUnverified", 0),
-            "archiveFileMappings": deepcopy(report.get("archiveFileMappings", {})),
-            "vortexDownloadDirectory": report.get("vortexDownloadDirectory"),
-            "dependenciesSelected": report.get("dependenciesSelected", False),
-            "dependenciesKnownMods": report.get("dependenciesKnownMods", 0),
-            "dependenciesKnownEntries": report.get("dependenciesKnownEntries", 0),
-            "dependencyResolution": deepcopy(report.get("dependencyResolution", {})),
-            "dependencyReconciliationFiles": deepcopy(report.get("dependencyReconciliationFiles", {})),
-            "dependenciesVerified": readback.get("dependencies_verified", 0),
-            "dependencyMismatches": list(readback.get("dependency_mismatches", [])),
-            "dependenciesUnverifiedMods": report.get("dependenciesUnverifiedMods", 0),
-            "conflictRulesAlreadyRepresented": report.get("conflictRulesAlreadyRepresented", 0),
-            "conflictRulesSkippedExistingCycle": report.get("conflictRulesSkippedExistingCycle", 0),
-            "conflictingFilePaths": report["conflictingFilePaths"],
-            "mo2OverwriteAnalysisStatus": (report.get("mo2OverwriteAnalysis") or {}).get("status"),
-            "mo2OverwriteAnalyzedPairs": len((report.get("mo2OverwriteAnalysis") or {}).get("pairs", [])),
-            "mo2OverwriteConflictingFilePaths": (report.get("mo2OverwriteAnalysis") or {}).get("conflictingFilePaths", 0),
-            "mo2OverwriteRulesCreated": report.get("mo2OverwriteRulesCreated", 0),
-            "mo2OverwriteRulesAlreadyRepresented": report.get("mo2OverwriteRulesAlreadyRepresented", 0),
-            "preservedVortexRulesSkippedByMo2OverwriteEvidence": report.get("preservedVortexRulesSkippedByMo2OverwriteEvidence", 0),
-            "mo2OverwriteRuleConflicts": deepcopy(report.get("mo2OverwriteRuleConflicts", [])),
-            "pluginOrderWritten": plugin_order_written,
-            "pluginActivationImported": plugins_txt_written,
-            "pluginActivationVerified": bool(profile_data_restore.get("pluginActivationVerified")),
-            "pluginOrderVerified": bool(profile_data_restore.get("pluginOrderVerified")),
-            "profileDataRestore": dict(profile_data_restore),
-            "lootImport": loot_import_result,
-            "lootRulesWritten": bool(loot_import_result.get("written")),
-            "lootRulesTarget": loot_import_result.get("target"),
-            "lootRulesEnabledForProfile": bool(
-                _profile_feature_values(
-                    patch.get("persistent", {}).get("profiles", {}).get(report["profileId"], {})
-                ).get("local_loot_rules")
-            ),
-            "unrepresentedConflictPairs": report["unrepresentedConflictPairs"],
-            "hiddenMO2FilesExcluded": report["skippedMoHidden"],
-            "skippedReparsePoints": report["skippedLinks"],
-            "vortexStateModified": True,
-            "vortexMergeVerified": True,
-            "cliMergeReadbackRepairRows": readback_repair_rows,
-            "cliMergeReadbackRepairUsed": bool(readback_repair_rows),
-            "activeProfileVerificationSource": active_profile_source,
-            "activeGameVerificationSource": active_game_source,
-            "manualVortexStepsRequired": True,
-            "manualDeploymentRequired": True,
-            "manualProfileSelectionRequired": True,
-            "profileActivationDeferredToUser": True,
-            "previousActiveProfileIdPreserved": previous_active_profile_id,
-            "previousLastActiveProfileIdPreserved": previous_last_active_profile_id,
-            "previousGameModePreserved": previous_current_game,
-            "notes": [
-                (
-                    "A complete merged JSON state based on the fresh Vortex backup was applied by Vortex.exe --merge; "
-                    "no direct LevelDB repair was needed."
-                    if not readback_repair_rows else
-                    f"Vortex.exe --merge was followed by a guarded atomic LevelDB repair of {readback_repair_rows} "
-                    "rows from this transfer's validated patch; the final state.v2 read-back passed."
-                ),
-                "The Bridge preserves the previously active Vortex profile/game and never selects the imported profile automatically. Select the imported profile manually in Vortex, then run Deploy Mods and review unresolved conflicts.",
-                "MO2 Overwrite content and MO2-only hidden files are not migrated as deployable files.",
-                "MO2 overwrite analysis scans every available deployable file from active mods in the selected MO2 source profile, including mods that could not be mapped into the destination Vortex profile. It lists each shared relative path, the MO2-priority winner and the overwritten mod, and provides per-mod overwrite/overwritten-by summaries. Only pairs with two distinct, uniquely mapped Vortex targets can create ordering rules. These source-proven winner/loser edges are applied before preserved historical Vortex before/after rules; historical rules that oppose actual MO2 file evidence are skipped. Existing destination Vortex rules that already oppose MO2 evidence are not rewritten because mod rules are global and may affect other profiles; these conflicts are listed in mo2OverwriteRuleConflicts. Missing source folders, unmapped targets and ambiguous priorities are explicitly listed and are not guessed.",
-                "Vortex mod conflict rules are global to the mod, not profile-specific. Pairs where both target mods already existed are left unchanged to avoid changing other Vortex profiles and are identified in the overwrite analysis.",
-                "MO2 .mohidden files are excluded from Vortex staging; they are not renamed into ordinary deployable files.",
-                "Selected LOOT custom rules/groups are applied to the new Vortex profile's own userlist.yaml and local_loot_rules feature; plugins.txt/loadorder.txt remain separate profile files.",
-            ],
-            "report": report,
-        }
-        if loot_import_result.get("status") in {"target_not_found", "merge_failed", "cycle_detected"}:
-            final_patch_info.setdefault("warnings", []).append(
-                "Selected LOOT rules could not be applied to the new Vortex profile's local userlist.yaml: "
-                + loot_import_issue_message(loot_import_result)
-            )
-        if isinstance(report.get("mo2OverwriteAnalysis"), dict) and report.get("mo2OverwriteAnalysis", {}).get("status") != "not_applicable":
-            try:
-                final_patch_info["mo2OverwriteAnalysisFiles"] = _write_mo2_overwrite_analysis_files(
-                    backup_root, now, report["mo2OverwriteAnalysis"], logger,
-                )
-            except OSError as exc:
-                final_patch_info.setdefault("warnings", []).append(
-                    f"MO2 overwrite analysis was calculated but its separate JSON/CSV files could not be written: {exc}"
-                )
-                logger.warning("Could not write separate MO2 overwrite analysis files: %s", exc)
-        report_path = backup_root / f"mo2_to_vortex_{now}_report.json"
-        report_path.write_text(json.dumps(final_patch_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if launch_after:
-            launch_command = [str(executable), "--user-data", str(target_root)]
-            try:
-                launcher(launch_command, close_fds=True,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                final_patch_info["vortexLaunched"] = True
-                logger.info("Opened Vortex without changing the active profile; the user must select the imported profile manually")
-            except OSError as exc:
-                final_patch_info["vortexLaunched"] = False
-                final_patch_info.setdefault("warnings", []).append(
-                    f"Profile was created, but Vortex could not be launched automatically: {exc}"
-                )
-                logger.warning("Profile created but automatic Vortex launch failed: %s", exc)
-        else:
-            final_patch_info["vortexLaunched"] = False
-        report_path.write_text(json.dumps(final_patch_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        logger.info("Direct MO2 -> Vortex migration completed: profile=%s mods=%d created=%d reused=%d",
-                    safe_name, report["modsInProfile"], report["modsCreated"], report["modsReused"])
-        return final_patch_info
-    except Exception as exc:
-        logger.exception("Direct MO2 -> Vortex migration failed; starting rollback")
-        safe_to_rollback = bool(getattr(exc, "process_stopped", True))
-        if safe_to_rollback and runner is subprocess.run and (platform_name or os.name) == "nt":
-            try:
-                still_running = find_running_mod_managers(platform_name="nt")
-                if "Vortex" in still_running:
-                    safe_to_rollback = False
-                    logger.critical(
-                        "Rollback skipped because Vortex is still running after the merge attempt. "
-                        "Do not replace state.v2 while Vortex is open. Backup retained: %s", backup_root,
-                    )
-            except Exception:
-                safe_to_rollback = False
-                logger.exception(
-                    "Rollback skipped because the tool could not confirm that Vortex has closed. "
-                    "Backup retained: %s", backup_root,
-                )
-        if not safe_to_rollback:
-            logger.critical(
-                "SAFETY STOP: Vortex may still be using state.v2. The database, profile files, and staged mod folders "
-                "were left in place. Close Vortex completely, then use Backup / Restore or the retained rollback "
-                "folder: %s", backup_root,
-            )
-        else:
-            if backup_created and (state_backup_copy.is_dir() or state_backup_copy.is_file()):
-                try:
-                    _restore_vortex_state_database_backup(state_backup_copy, db_dir)
-                    logger.warning("Restored Vortex state.v2 from rollback backup: %s", state_backup_copy)
-                except Exception:
-                    logger.exception("CRITICAL: automatic Vortex database rollback failed. Backup remains at %s", backup_root)
-            if created_profile_dir is not None:
-                shutil.rmtree(created_profile_dir, ignore_errors=True)
-            if replaced_profile_dir_backup is not None and replaced_profile_dir_backup.is_dir():
-                try:
-                    restore_profile_dir = target_root / game_id / "profiles" / report["profileId"]
-                    if restore_profile_dir.exists():
-                        shutil.rmtree(restore_profile_dir)
-                    shutil.copytree(replaced_profile_dir_backup, restore_profile_dir, symlinks=True)
-                    logger.warning("Restored previous Vortex profile files after failed overwrite: %s", restore_profile_dir)
-                except Exception:
-                    logger.exception("Could not restore the previous Vortex profile files; backup remains at %s", replaced_profile_dir_backup)
-            _rollback_staged_mod_folders(created_folders, replaced_staging_folders, logger)
-        raise
-    finally:
-        for temporary in temporary_folders:
-            shutil.rmtree(temporary, ignore_errors=True)
-        try:
-            patch_file.unlink(missing_ok=True)
-            if patch_file.parent.is_dir() and not any(patch_file.parent.iterdir()):
-                patch_file.parent.rmdir()
-        except OSError:
-            logger.warning("Could not remove temporary Vortex merge patch: %s", patch_file)
-
-
-def migrate_mo2_profile_to_vortex_direct_db(
-    bundle_path: str | Path,
-    source_instance: str | Path,
-    target_user_data: str | Path,
-    target_profile_name: str,
-    game_id: str,
-    logger: logging.Logger,
-    vortex_executable: str | Path | None = None,
-    use_hardlinks: bool = True,
-    launch_after: bool = False,
-    *,
-    runner: Callable[..., Any] = subprocess.run,
-    launcher: Callable[..., Any] = subprocess.Popen,
-    platform_name: str | None = None,
-    now_ms: int | None = None,
-    include_mod_rules: bool = True,
-    include_mod_files: bool = False,
-    db_factory: Callable[..., Any] | None = None,
-    progress_callback: Callable[[int, int, str, str], None] | None = None,
-    overwrite_existing_profile: bool = False,
-    selection: dict[str, bool] | None = None,
-    source_mods_root: str | Path | None = None,
-    matching_rows: list[list[str]] | None = None,
-    bundle_data: tuple[dict[str, Any], dict[str, bytes]] | None = None,
-    source_download_directory: str | Path | None = None,
-    include_mo2_file_conflict_rules: bool | None = None,
-    required_managers: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Migrate a verified profile bundle using the direct Vortex LevelDB path.
-
-    The complete profile/mod records, including final mod rule arrays, are
-    written in one LevelDB batch while Vortex and MO2 are closed. The Bridge
-    verifies the database directly after closing the writer. Existing active-profile
-    and game settings are preserved; the imported profile is not auto-activated.
-    """
-    if (platform_name or os.name) != "nt":
-        raise DirectVortexMigrationError(
-            "Direct Vortex LevelDB migration is only supported on Windows. "
-            "Select the Vortex CLI method or use the .mvtb handoff on this system."
-        )
-    game_id = str(game_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", game_id):
-        raise ValueError(f"Invalid Vortex game ID: {game_id!r}")
-    source_root = (
-        Path(source_instance).expanduser().resolve()
-        if source_mods_root is not None else resolve_mo2_instance(source_instance)
-    )
-    source_mods_root_path = (
-        Path(source_mods_root).expanduser().resolve()
-        if source_mods_root is not None else Path(mo2_instance_paths(source_root)["mods"]).resolve()
-    )
-    target_root = resolve_vortex_user_data_folder(target_user_data)
-    if not target_root.is_dir():
-        raise FileNotFoundError(f"Vortex user-data folder does not exist: {target_root}")
-    if "programdata" in str(target_root).casefold():
-        raise DirectVortexMigrationError(
-            "Vortex Shared mode is not supported by direct migration. Select the normal per-user Vortex data folder."
-        )
-    db_dir = target_root / "state.v2"
-    if db_dir.is_file():
-        raise DirectVortexMigrationError(
-            f"Vortex state.v2 is a file-backed database, not a LevelDB directory: {db_dir}. "
-            "The direct LevelDB method is not compatible with this Vortex build; use Vortex CLI --merge instead."
-        )
-    if not db_dir.is_dir():
-        raise FileNotFoundError(f"Vortex state database folder was not found: {db_dir}")
-
-    platform = platform_name or os.name
+    malformed_excluded = sum(1 for item in entries if not isinstance(item, dict))
+    profile["mods"] = retained
     logger.info(
-        "Direct Vortex LevelDB migration preflight: source=%s source_mods=%s VortexUserData=%s game=%s",
-        source_root, source_mods_root_path, target_root, game_id,
+        "Source profile membership prefilter: retained=%d disabled_excluded=%d malformed_excluded=%d transfer_deactivated_mods=%s",
+        len(retained), disabled_excluded, malformed_excluded, include_deactivated,
     )
-    required_manager_set = {
-        str(name).strip().casefold() for name in (required_managers or ("MO2", "Vortex"))
-        if str(name).strip()
+    return {
+        "retained": len(retained),
+        "disabledExcluded": disabled_excluded,
+        "malformedExcluded": malformed_excluded,
     }
-    ensure_mod_managers_closed(runner=runner, platform_name=platform, manager_names=required_manager_set)
-    if runner is subprocess.run and platform == "nt":
-        clear_stale_vortex_leveldb_lock(target_root, logger, runner=runner, platform_name=platform)
-
-    # Read the live Vortex DB instead of requiring a manual JSON backup / CLI.
-    try:
-        state = load_vortex_leveldb_state(target_root, logger, db_factory=db_factory)
-    except VortexLevelDBError as exc:
-        raise DirectVortexMigrationError(str(exc)) from exc
-    if not isinstance(state.get("persistent"), dict) or not isinstance(state.get("settings"), dict):
-        raise DirectVortexMigrationError(
-            "The direct Vortex database read did not return valid persistent/settings hives. "
-            "No files or Vortex records were changed."
-        )
-
-    persistent = state.get("persistent", {})
-    profiles = persistent.get("profiles", {}) if isinstance(persistent.get("profiles"), dict) else {}
-    settings = state.get("settings", {})
-    ensure_vortex_profile_management_enabled(state)
-    previous_profile_settings = settings.get("profiles", {}) if isinstance(settings.get("profiles"), dict) else {}
-    previous_active_profile_id = previous_profile_settings.get("activeProfileId")
-    previous_last_active_profiles = previous_profile_settings.get("lastActiveProfile", {})
-    if not isinstance(previous_last_active_profiles, dict):
-        previous_last_active_profiles = {}
-    previous_last_active_profile_id = previous_last_active_profiles.get(game_id)
-    previous_game_mode = settings.get("gameMode", {}) if isinstance(settings.get("gameMode"), dict) else {}
-    previous_current_game = previous_game_mode.get("current")
-
-    game_mode = settings.get("gameMode", {}) if isinstance(settings.get("gameMode"), dict) else {}
-    discovered = game_mode.get("discovered", {}) if isinstance(game_mode.get("discovered"), dict) else {}
-    game_entry = discovered.get(game_id, {}) if isinstance(discovered.get(game_id), dict) else {}
-    resolved_bundle_path = Path(bundle_path).expanduser().resolve()
-    if bundle_data is None:
-        manifest = _extract_manifest(resolved_bundle_path, logger)
-        bundle_members = _extract_bundle_members(resolved_bundle_path)
-    else:
-        manifest, bundle_members = bundle_data
-        if not isinstance(manifest, dict) or not isinstance(bundle_members, dict):
-            raise ValueError("The prevalidated bundle data is malformed.")
-    manifest_game = str((manifest.get("game") or {}).get("domain") or "")
-    game_id = _resolve_vortex_game_id(state, game_id, manifest_game)
-    previous_last_active_profile_id = previous_last_active_profiles.get(game_id)
-    game_entry = discovered.get(game_id, {}) if isinstance(discovered.get(game_id), dict) else {}
-    configured_game_path = str(game_entry.get("path") or "").strip()
-    if not configured_game_path:
-        raise DirectVortexMigrationError(
-            f"Vortex has not registered a game installation path for {game_id}. "
-            "Start Vortex once, let it detect the game, close Vortex, and retry."
-        )
-    if not Path(configured_game_path).expanduser().is_dir():
-        raise DirectVortexMigrationError(
-            f"Vortex has a game path for {game_id}, but it does not exist: {configured_game_path}"
-        )
-    logger.info("Resolved Vortex internal game ID from LevelDB: %s (MO2 domain=%s)", game_id, manifest_game)
-    # Exclude explicitly disabled source-profile entries before applying the
-    # optional activation-status selection, which may replace their state with
-    # None. This keeps profile membership strictly active-only in both directions.
-    source_profiles = manifest.get("profiles") if isinstance(manifest.get("profiles"), list) else []
-    source_profile = next((item for item in source_profiles if isinstance(item, dict)), None)
-    if source_profile is not None:
-        raw_source_entries = source_profile.get("mods") if isinstance(source_profile.get("mods"), list) else []
-        filtered_source_entries = [item for item in raw_source_entries
-                                   if isinstance(item, dict) and item.get("enabled") is not False]
-        removed_disabled = sum(1 for item in raw_source_entries
-                               if isinstance(item, dict) and item.get("enabled") is False)
-        removed_malformed = sum(1 for item in raw_source_entries if not isinstance(item, dict))
-        source_profile["mods"] = filtered_source_entries
-        logger.info("Source active-only prefilter before Vortex target selection: retained=%d disabled_excluded=%d malformed_excluded=%d",
-                    len(filtered_source_entries), removed_disabled, removed_malformed)
-    if selection is not None:
-        from .selection import apply_manifest_selection
-        manifest = apply_manifest_selection(
-            manifest, selection, logger, preserve_matching_identity=True,
-        )
-    loot_member = selected_loot_userlist_member(manifest, bundle_members)
-    loot_userlist_document = load_selected_loot_userlist_document(manifest, bundle_members, logger)
-    raw_transfer_selection = manifest.get("extensions", {}).get("transferSelection", {})
-    transfer_selection = normalize_selection(raw_transfer_selection if isinstance(raw_transfer_selection, dict) else {})
-    loot_rules_selected = transfer_selection["loot_userlist"]
-    if loot_member is not None:
-        logger.info(
-            "Profile Transfer > Profile and rules > Loot rules is selected and userlist.yaml is present; "
-            "the file will be imported and features.local_loot_rules enabled: %s", loot_member
-        )
-    elif loot_rules_selected:
-        logger.info(
-            "Profile Transfer > Profile and rules > Loot rules is selected, but no userlist.yaml is present; "
-            "features.local_loot_rules will still be enabled. No custom LOOT userlist will be copied."
-        )
-    else:
-        logger.info(
-            "Profile Transfer > Profile and rules > Loot rules is not selected; "
-            "features.local_loot_rules will be disabled."
-        )
-    safe_name = _safe_profile_name(target_profile_name)
-    executable_for_staging = discover_vortex_executable(vortex_executable)
-    staging_root = _resolve_staging_folder(state, target_root, game_id)
-    staging_root = _validate_staging_folder_outside_vortex_installation(
-        staging_root, executable_for_staging, logger, game_directory=configured_game_path,
-        vortex_user_data=target_root,
-    )
-    source_manager = str((manifest.get("source") or {}).get("manager") or "mo2").casefold()
-    source_mods_root = source_mods_root_path
-    if source_manager == "mo2":
-        try:
-            staging_resolved = staging_root.resolve()
-            if (staging_resolved == source_mods_root
-                    or source_mods_root in staging_resolved.parents
-                    or staging_resolved in source_mods_root.parents):
-                raise DirectVortexMigrationError(
-                    "Vortex staging folder and the source MO2 mods directory must not overlap. "
-                    "Choose a separate Vortex staging path before migrating."
-                )
-        except OSError as exc:
-            raise DirectVortexMigrationError(f"Could not validate the source/destination staging paths: {exc}") from exc
-    else:
-        logger.info("Vortex -> Vortex source staging directory: %s", source_mods_root)
-
-    timestamp_ms = now_ms or int(datetime.now(tz=timezone.utc).timestamp() * 1000)
-    patch, report, temporary_folders, _new_mods = _prepare_mod_entries(
-        manifest, source_root, state, game_id, staging_root, safe_name,
-        use_hardlinks, logger, timestamp_ms=timestamp_ms,
-        include_mod_rules=include_mod_rules,
-        include_mod_files=include_mod_files, progress_callback=progress_callback,
-        defer_profile_activation=True,
-        overwrite_existing_profile=overwrite_existing_profile,
-        source_mods_root_override=source_mods_root,
-        matching_rows=matching_rows,
-        loot_userlist_document=loot_userlist_document,
-        target_user_data_root=target_root,
-        source_download_directory=source_download_directory,
-        include_mo2_file_conflict_rules=include_mo2_file_conflict_rules,
-        cancel_check=cancel_check,
-    )
-    if report.get("overwroteExistingProfile"):
-        patch = _profile_overwrite_patch(state, patch, str(report["profileId"]))
-
-
-    now = datetime.now().strftime("%Y%m%d_%H%M%S")
-    from .backup_manager import default_backup_directory
-    backup_root = default_backup_directory() / f"before_mo2_transfer_direct_db_{now}"
-    state_backup_copy = backup_root / "state.v2"
-    created_folders: list[Path] = []
-    replaced_staging_folders: list[tuple[Path, Path]] = []
-    created_profile_dir: Path | None = None
-    replaced_profile_dir_backup: Path | None = None
-    backup_created = False
-    database_write_attempted = False
-    try:
-        backup_root.mkdir(parents=True, exist_ok=False)
-
-        def ignore_leveldb_runtime_files(_directory: str, names: list[str]) -> set[str]:
-            return {name for name in names if name.casefold() in {"lock", "log", "log.old"}}
-
-        shutil.copytree(db_dir, state_backup_copy, ignore=ignore_leveldb_runtime_files)
-        backup_created = True
-        logger.info("Created direct LevelDB rollback backup: %s", backup_root)
-
-        staging_root.mkdir(parents=True, exist_ok=True)
-        created_folders, replaced_staging_folders = _commit_staged_mod_folders(
-            temporary_folders, report, staging_root, backup_root, logger,
-        )
-
-        # Replace the profile folder only when the selected transfer contains
-        # profile-scoped payload. This matches the CLI path and avoids deleting
-        # existing saves/settings/plugin files when those data categories were
-        # not included in the MO2 export.
-        profile_dir = target_root / game_id / "profiles" / report["profileId"]
-        source_profile = (manifest.get("profiles") or [{}])[0]
-        profile_settings = source_profile.get("settings") if isinstance(source_profile.get("settings"), dict) else {}
-        profile_meta = profile_data_metadata(source_profile)
-        has_profile_payload = bool(
-            profile_meta.get("saveFiles") or profile_meta.get("gameSettingsFiles")
-            or profile_meta.get("pluginOrderFiles") or source_profile.get("pluginOrder")
-            or (isinstance(profile_settings.get("pluginsTxt"), str) and profile_settings.get("pluginsTxt").strip())
-            or bool(loot_member)
-        )
-        profile_data_restore: dict[str, Any] = {"saveFilesWritten": 0, "gameSettingsWritten": 0}
-        if has_profile_payload:
-            profile_dir.parent.mkdir(parents=True, exist_ok=True)
-            if profile_dir.exists():
-                if not overwrite_existing_profile:
-                    raise FileExistsError(f"Vortex profile files already exist; refusing to overwrite: {profile_dir}")
-                replaced_profile_dir_backup = backup_root / "replaced_profile_files"
-                shutil.copytree(profile_dir, replaced_profile_dir_backup, symlinks=True)
-                shutil.rmtree(profile_dir)
-                logger.info("Backed up existing Vortex profile files before overwrite: %s", replaced_profile_dir_backup)
-            profile_dir.mkdir(parents=False, exist_ok=False)
-            created_profile_dir = profile_dir
-            profile_data_restore = write_profile_payload_to_vortex(
-                target_root, game_id, str(game_entry.get("name") or game_id), report["profileId"],
-                profile_dir, source_profile, bundle_members,
-                manifest.get("extensions", {}).get("transferSelection", {}), logger,
-                loot_member=loot_member,
-            )
-        else:
-            logger.info(
-                "No profile-scoped payload was selected or present; existing Vortex profile files were left untouched: profile=%s",
-                report["profileId"],
-            )
-        plugin_order_written = int(profile_data_restore.get("pluginOrderWritten", 0) or 0)
-        plugins_txt_written = bool(profile_data_restore.get("pluginActivationImported"))
-        plugin_state_diagnostics = report.get("pluginState", {}) if isinstance(report.get("pluginState"), dict) else {}
-        logger.info(
-            "Prepared Vortex profile-scoped plugin files: plugins.txt=%s enabled_plugins=%d loadorder_entries=%d files=%d; "
-            "Vortex native profile activation/sync is deferred until the target profile is selected",
-            plugins_txt_written,
-            int(plugin_state_diagnostics.get("pluginsTxtEnabledPlugins", 0) or 0),
-            plugin_order_written,
-            int(profile_data_restore.get("pluginOrderFilesWritten", 0) or 0),
-        )
-
-        loot_import_result = (profile_data_restore.get("lootImport")
-                              if isinstance(profile_data_restore.get("lootImport"), dict)
-                              else {"status": "not_selected_or_not_in_bundle", "written": False})
-        if loot_import_result.get("status") in {"target_not_found", "merge_failed", "cycle_detected"}:
-            profile_record = patch.get("persistent", {}).get("profiles", {}).get(profile_id, {})
-            _set_profile_feature(profile_record, "local_loot_rules", False)
-            logger.warning(
-                "LOOT Rules could not be applied; features.local_loot_rules was disabled on the target profile: %s",
-                loot_import_issue_message(loot_import_result),
-            )
-
-        # Do not write if another process started after the preflight check.
-        ensure_mod_managers_closed(runner=runner, platform_name=platform, manager_names=required_manager_set)
-        if runner is subprocess.run and platform == "nt":
-            clear_stale_vortex_leveldb_lock(target_root, logger, runner=runner, platform_name=platform)
-        database_write_attempted = True
-        database_write_started = time.perf_counter()
-        try:
-            duplicate_cleanup = report.get("duplicateModCleanup") if isinstance(report.get("duplicateModCleanup"), dict) else {}
-            delete_prefixes = [str(value) for value in duplicate_cleanup.get("deletePrefixes", []) if str(value)]
-            if report.get("overwroteExistingProfile"):
-                delete_prefixes.append("persistent###profiles")
-            if duplicate_cleanup.get("patch"):
-                combined_patch = deepcopy(duplicate_cleanup.get("patch"))
-                _merge_vortex_transfer_state(combined_patch, patch, replace_profiles=bool(report.get("overwroteExistingProfile")))
-            else:
-                combined_patch = patch
-            if delete_prefixes:
-                row_count = write_vortex_leveldb_cleanup(
-                    target_root, combined_patch, delete_prefixes, logger, db_factory=db_factory,
-                )
-                logger.info(
-                    "Atomically replaced the full Vortex profiles hive (preserving unrelated profile records) and selected mod key ranges: "
-                    "deleted_prefixes=%d duplicate_mod_records_removed=%d",
-                    len(delete_prefixes), len(duplicate_cleanup.get("removedModKeys", [])),
-                )
-            else:
-                row_count = write_vortex_leveldb_patch(
-                    target_root, combined_patch, logger, db_factory=db_factory,
-                )
-        except VortexLevelDBError as exc:
-            raise DirectVortexMigrationError(str(exc)) from exc
-        logger.info(
-            "Direct Vortex LevelDB write completed in one batch: profile=%s mods=%d database_rows=%d elapsed=%.3fs",
-            report["profileId"], report["modsInProfile"], row_count,
-            time.perf_counter() - database_write_started,
-        )
-
-
-        # Re-open the database after the write handle is closed. Verification is
-        # local LevelDB read-back, not Vortex CLI --get or API calls.
-        ensure_mod_managers_closed(runner=runner, platform_name=platform, manager_names=required_manager_set)
-        database_readback_started = time.perf_counter()
-        try:
-            verified_state = load_vortex_leveldb_state(target_root, logger, db_factory=db_factory)
-        except VortexLevelDBError as exc:
-            raise DirectVortexMigrationError(
-                f"The direct LevelDB write completed, but the database could not be reopened for verification: {exc}"
-            ) from exc
-
-        logger.info(
-            "Direct Vortex LevelDB state read-back loaded: elapsed=%.3fs",
-            time.perf_counter() - database_readback_started,
-        )
-        profile_id = report["profileId"]
-        profile_data = verified_state.get("persistent", {}).get("profiles", {}).get(profile_id, {})
-        installed_mods = verified_state.get("persistent", {}).get("mods", {}).get(game_id, {})
-        duplicate_cleanup = report.get("duplicateModCleanup") if isinstance(report.get("duplicateModCleanup"), dict) else {}
-        removed_duplicate_keys = [str(value) for value in duplicate_cleanup.get("removedModKeys", []) if str(value)]
-        lingering_duplicates = [key for key in removed_duplicate_keys if key in installed_mods]
-        if lingering_duplicates:
-            raise DirectVortexMigrationError(
-                "Direct LevelDB read-back found duplicate mod records which should have been removed: "
-                + ", ".join(lingering_duplicates[:12])
-            )
-        logger.info("Duplicate Vortex mod cleanup read-back verified: removed=%d lingering=%d", len(removed_duplicate_keys), len(lingering_duplicates))
-        expected_ids = set(report["modStorageKeyBySourceRef"].values())
-        actual_profile_ids = set(profile_data.get("modState", {})) if isinstance(profile_data, dict) else set()
-        missing_profile_ids = sorted(expected_ids - actual_profile_ids)
-        unexpected_profile_ids = sorted(actual_profile_ids - expected_ids) if report.get("overwroteExistingProfile") else []
-        missing_mod_ids = sorted(expected_ids - set(installed_mods if isinstance(installed_mods, dict) else {}))
-        expected_profile_status = report.get("profileModStateByModKey", {}) if isinstance(report.get("profileModStateByModKey"), dict) else {}
-        profile_status_mismatches: list[str] = []
-        for mod_key, expected_enabled in expected_profile_status.items():
-            actual_state = (profile_data.get("modState", {}).get(mod_key)
-                            if isinstance(profile_data, dict) and isinstance(profile_data.get("modState"), dict) else None)
-            actual_enabled = actual_state.get("enabled") if isinstance(actual_state, dict) else None
-            if actual_enabled is not expected_enabled:
-                profile_status_mismatches.append(str(mod_key))
-        expected_enabled_times = report.get("profileEnabledTimeByModKey", {}) if isinstance(report.get("profileEnabledTimeByModKey"), dict) else {}
-        profile_enabled_time_mismatches: list[str] = []
-        for mod_key, expected_time in expected_enabled_times.items():
-            actual_state = (profile_data.get("modState", {}).get(mod_key)
-                            if isinstance(profile_data, dict) and isinstance(profile_data.get("modState"), dict) else None)
-            if not isinstance(actual_state, dict) or actual_state.get("enabledTime") != expected_time:
-                profile_enabled_time_mismatches.append(str(mod_key))
-        expected_profile_rules = report.get("profileRulesExpected")
-        profile_rules_ok = (expected_profile_rules is None or
-                            (isinstance(profile_data, dict) and profile_data.get("rules") == expected_profile_rules))
-        downloads_after = verified_state.get("persistent", {}).get("downloads", {}).get("files", {})
-        downloads_after = downloads_after if isinstance(downloads_after, dict) else {}
-        expected_archive_links = report.get("archiveIdByModKey", {}) if isinstance(report.get("archiveIdByModKey"), dict) else {}
-        archive_link_mismatches: list[str] = []
-        for mod_key, archive_id in expected_archive_links.items():
-            mod_record = installed_mods.get(mod_key) if isinstance(installed_mods, dict) else None
-            download_record = downloads_after.get(str(archive_id))
-            if not isinstance(mod_record, dict) or str(mod_record.get("archiveId") or "") != str(archive_id) or not isinstance(download_record, dict):
-                archive_link_mismatches.append(str(mod_key))
-                continue
-            installed_info = download_record.get("installed") if isinstance(download_record.get("installed"), dict) else {}
-            if str(installed_info.get("modId") or "") != str(mod_key) or str(installed_info.get("gameId") or "") != game_id:
-                archive_link_mismatches.append(str(mod_key))
-        metadata_expectations = report.get("modMetadataByModKey", {}) if isinstance(report.get("modMetadataByModKey"), dict) else {}
-        mod_metadata_mismatches: list[str] = []
-        for mod_key, expected_fields in metadata_expectations.items():
-            actual_mod = installed_mods.get(mod_key) if isinstance(installed_mods, dict) else None
-            actual_attrs = actual_mod.get("attributes") if isinstance(actual_mod, dict) and isinstance(actual_mod.get("attributes"), dict) else {}
-            for field, expected_value in (expected_fields.items() if isinstance(expected_fields, dict) else []):
-                if not _vortex_expected_value_matches(expected_value, actual_attrs.get(field)):
-                    mod_metadata_mismatches.append(f"{mod_key}:{field}")
-        expected_overrides = report.get("fileOverridesByModKey", {}) if isinstance(report.get("fileOverridesByModKey"), dict) else {}
-        file_override_mismatches: list[str] = []
-        for mod_key, expected_value in expected_overrides.items():
-            actual_mod = installed_mods.get(mod_key) if isinstance(installed_mods, dict) else None
-            if not isinstance(actual_mod, dict) or actual_mod.get("fileOverrides", []) != expected_value:
-                file_override_mismatches.append(str(mod_key))
-        expected_mod_rules = report.get("modRulesByModKey", {}) if isinstance(report.get("modRulesByModKey"), dict) else {}
-        mod_rule_mismatches: list[str] = []
-        for mod_key, expected_value in expected_mod_rules.items():
-            actual_mod = installed_mods.get(mod_key) if isinstance(installed_mods, dict) else None
-            if not isinstance(actual_mod, dict) or actual_mod.get("rules", []) != expected_value:
-                mod_rule_mismatches.append(str(mod_key))
-        order_rule_edge_verification = _vortex_order_rule_edge_verification(
-            expected_mod_rules, installed_mods, actual_available=isinstance(installed_mods, dict),
-        )
-        expected_dependencies = report.get("dependenciesByModKey", {}) if isinstance(report.get("dependenciesByModKey"), dict) else {}
-        dependency_mismatches: list[str] = []
-        for mod_key, expected_value in expected_dependencies.items():
-            actual_mod = installed_mods.get(str(mod_key)) if isinstance(installed_mods, dict) else None
-            actual_attrs = actual_mod.get("attributes") if isinstance(actual_mod, dict) and isinstance(actual_mod.get("attributes"), dict) else {}
-            actual_value = actual_attrs.get("dependencies")
-            if not _dependencies_match(expected_value, actual_value):
-                dependency_mismatches.append(str(mod_key))
-        expected_download_rows = report.get("downloadRowsToVerify", {}) if isinstance(report.get("downloadRowsToVerify"), dict) else {}
-        download_metadata_mismatches: list[str] = []
-        for archive_id, expected_row in expected_download_rows.items():
-            actual_row = downloads_after.get(str(archive_id))
-            if not isinstance(expected_row, dict) or not isinstance(actual_row, dict):
-                download_metadata_mismatches.append(str(archive_id))
-                continue
-            for field, expected_value in expected_row.items():
-                if not _vortex_expected_value_matches(expected_value, actual_row.get(field)):
-                    download_metadata_mismatches.append(f"{archive_id}:{field}")
-        settings_after = verified_state.get("settings", {})
-        profile_settings_after = settings_after.get("profiles", {}) if isinstance(settings_after.get("profiles"), dict) else {}
-        game_settings_after = settings_after.get("gameMode", {}) if isinstance(settings_after.get("gameMode"), dict) else {}
-        last_active_after = profile_settings_after.get("lastActiveProfile", {}) if isinstance(profile_settings_after.get("lastActiveProfile"), dict) else {}
-        profile_ok = isinstance(profile_data, dict) and profile_data.get("id") == profile_id
-        name_ok = profile_data.get("name") == safe_name if profile_ok else False
-        game_ok = str(profile_data.get("gameId") or "").casefold() == game_id.casefold() if profile_ok else False
-        profile_features = _profile_feature_values(profile_data) if isinstance(profile_data, dict) else {}
-        expected_profile_data = report.get("profileData", {}) if isinstance(report.get("profileData"), dict) else {}
-        expected_local_saves = bool(expected_profile_data.get("localSaves"))
-        expected_local_game_settings = bool(expected_profile_data.get("localSettings"))
-        saves_feature_ok = profile_features.get("local_saves") is expected_local_saves
-        game_settings_feature_ok = profile_features.get("local_game_settings") is expected_local_game_settings
-        expected_target_profile = patch.get("persistent", {}).get("profiles", {}).get(profile_id, {})
-        expected_local_loot_rules = bool(_profile_feature_values(expected_target_profile).get("local_loot_rules"))
-        loot_feature_ok = profile_features.get("local_loot_rules") is expected_local_loot_rules
-        # The local LOOT feature is verified separately from plugin activation/order files.
-        active_profile_ok = profile_settings_after.get("activeProfileId") == previous_active_profile_id
-        last_active_ok = last_active_after.get(game_id) == previous_last_active_profile_id
-        active_game_value = game_settings_after.get("current")
-        active_game_ok = active_game_value == previous_current_game
-        logger.info(
-            "Direct Vortex LevelDB readback: profile_ok=%s name_ok=%s game_ok=%s "
-            "profile_mod_refs=%d/%d unexpected_profile_mod_refs=%d mod_records=%d/%d mod_status_mismatches=%d enabled_time_mismatches=%d "
-            "archive_link_mismatches=%d download_metadata_mismatches=%d metadata_mismatches=%d "
-            "file_override_mismatches=%d mod_rule_mismatches=%d order_rule_edges=%d/%d missing_order_edges=%d dependency_mismatches=%d profile_rules_ok=%s "
-            "previous_active_profile_preserved=%s previous_last_active_preserved=%s previous_game_preserved=%s",
-            profile_ok, name_ok, game_ok,
-            len(expected_ids - set(missing_profile_ids)), len(expected_ids), len(unexpected_profile_ids),
-            len(expected_ids - set(missing_mod_ids)), len(expected_ids),
-            len(profile_status_mismatches), len(profile_enabled_time_mismatches),
-            len(archive_link_mismatches), len(download_metadata_mismatches), len(mod_metadata_mismatches),
-            len(file_override_mismatches), len(mod_rule_mismatches),
-            order_rule_edge_verification["verified_count"], order_rule_edge_verification["expected_count"],
-            len(order_rule_edge_verification["missing"]), len(dependency_mismatches), profile_rules_ok,
-            active_profile_ok, last_active_ok, active_game_ok,
-        )
-        if (not profile_ok or not name_ok or not game_ok or missing_profile_ids or unexpected_profile_ids or missing_mod_ids
-                or profile_status_mismatches or profile_enabled_time_mismatches or not profile_rules_ok
-                or archive_link_mismatches or download_metadata_mismatches or mod_metadata_mismatches
-                or file_override_mismatches or mod_rule_mismatches or dependency_mismatches
-                or order_rule_edge_verification["missing"] or order_rule_edge_verification["unexpected"]
-                or not saves_feature_ok or not game_settings_feature_ok or not loot_feature_ok
-                or not active_profile_ok or not last_active_ok or not active_game_ok):
-            raise DirectVortexMigrationError(
-                "Direct Vortex LevelDB read-back verification found inconsistencies: "
-                f"profile_ok={profile_ok}, name_ok={name_ok}, game_ok={game_ok}, "
-                f"missing_profile_refs={len(missing_profile_ids)}, unexpected_profile_refs={len(unexpected_profile_ids)}, missing_mod_records={len(missing_mod_ids)}, "
-                f"mod_status_mismatches={len(profile_status_mismatches)}, enabled_time_mismatches={len(profile_enabled_time_mismatches)}, "
-                f"profile_rules_ok={profile_rules_ok}, archive_link_mismatches={len(archive_link_mismatches)}, "
-                f"download_metadata_mismatches={len(download_metadata_mismatches)} {download_metadata_mismatches[:10]}, "
-                f"metadata_mismatches={len(mod_metadata_mismatches)}, file_override_mismatches={len(file_override_mismatches)}, "
-                f"mod_rule_mismatches={len(mod_rule_mismatches)}, "
-                f"dependency_mismatches={len(dependency_mismatches)} {dependency_mismatches[:10]}, "
-                f"saves_feature_ok={saves_feature_ok}, game_settings_feature_ok={game_settings_feature_ok}, "
-                f"loot_feature_ok={loot_feature_ok}, expected_local_loot_rules={expected_local_loot_rules}, "
-                f"previous_active_profile_preserved={active_profile_ok}, "
-                f"previous_last_active_preserved={last_active_ok}, previous_game_preserved={active_game_ok}. "
-                "The database backup and staged folders will be restored."
-            )
-
-        trace_sample = report.get("transferTraceSample")
-        trace_target_key = str(trace_sample.get("targetKey") or "") if isinstance(trace_sample, dict) else ""
-        trace_target_record = installed_mods.get(trace_target_key) if trace_target_key else None
-        _log_transfer_sample_trace(
-            logger, trace_sample, trace_target_record,
-            source_manager=str((manifest.get("source") or {}).get("manager") or "MO2"),
-            target_manager="Vortex",
-            verification_phase="state.v2 LevelDB readback",
-        )
-
-        # Profile Transfer performs a separate quick structure-only manifest
-        # check in its final progress phase. The exhaustive per-file inspector
-        # remains reserved for Delete & Clean.
-        final_info = {
-            "status": "created",
-            "operation": "direct_mo2_to_vortex_leveldb",
-            "writeMethod": "direct_leveldb",
-            "targetProfile": safe_name,
-            "targetProfileId": profile_id,
-            "overwroteExistingProfile": bool(report.get("overwroteExistingProfile", False)),
-            "targetUserData": str(target_root),
-            "gameDirectory": str(game_entry.get("path") or ""),
-            "stagingFolder": str(staging_root),
-            "backupFolder": str(backup_root),
-            "modsCreated": report["modsCreated"],
-            "modsReused": report["modsReused"],
-            "modsUpdated": report.get("modsUpdated", 0),
-            "duplicateModsRemoved": report.get("duplicateModCleanup", {}).get("removedCount", 0),
-            "modsDeduplicatedInTransfer": report.get("modsDeduplicatedInTransfer", 0),
-            "duplicateModKeysRemoved": list(report.get("duplicateModCleanup", {}).get("removedModKeys", [])),
-            "modsSkippedNoFileTransfer": report.get("modsSkippedNoFileTransfer", 0),
-            "modFilesIncluded": report.get("modFilesIncluded", False),
-            "modsInProfile": report["modsInProfile"],
-            "categoriesCreated": report.get("categoriesCreated", 0),
-            "categoriesReused": report.get("categoriesReused", 0),
-            "sourceActiveMods": report.get("sourceActiveMods", report["modsInProfile"]),
-            "sourceDisabledMods": report.get("sourceDisabledMods", 0),
-            "sourceProfileMembers": report.get("sourceProfileMembers", report["modsInProfile"]),
-            "modsSkipped": report.get("modsSkipped", 0),
-            "filesLinked": report["filesLinked"],
-            "filesCopied": report["filesCopied"],
-            "bytesStaged": report["bytesStaged"],
-            "conflictRulesCreated": report["conflictRulesCreated"],
-            "preservedVortexRulesAdded": report.get("preservedVortexRulesAdded", 0),
-            "preservedVortexRulesSkipped": report.get("preservedVortexRulesSkipped", 0),
-            "vortexRuleRebuildDiagnostics": report.get("vortexRuleRebuildDiagnostics", {}),
-            "mo2OverwriteRulesSkippedByRuleConflict": report.get("mo2OverwriteRulesSkippedByRuleConflict", 0),
-            "archiveDownloadRowsCreated": report.get("archiveDownloadRowsCreated", 0),
-            "archiveDownloadRowsQueued": report.get("archiveDownloadRowsQueued", 0),
-            "archiveDownloadRowsInvalid": report.get("archiveDownloadRowsInvalid", 0),
-            "archiveDownloadRowsUpdated": report.get("archiveDownloadRowsUpdated", 0),
-            "archiveLinksCreated": report.get("archiveLinksCreated", 0),
-            "archiveLinksReused": report.get("archiveLinksReused", 0),
-            "archiveFilesCopied": report.get("archiveFilesCopied", 0),
-            "archiveFilesReused": report.get("archiveFilesReused", 0),
-            "archiveFilesMissingOrUnverified": report.get("archiveFilesMissingOrUnverified", 0),
-            "archiveFileMappings": deepcopy(report.get("archiveFileMappings", {})),
-            "vortexDownloadDirectory": report.get("vortexDownloadDirectory"),
-            "profileModStatesVerified": len(expected_profile_status) - len(profile_status_mismatches),
-            "profileEnabledTimesVerified": len(expected_enabled_times) - len(profile_enabled_time_mismatches),
-            "profileRulesVerified": int(expected_profile_rules is None or profile_rules_ok),
-            "modMetadataFieldsVerified": sum(len(fields) for fields in metadata_expectations.values() if isinstance(fields, dict)) - len(mod_metadata_mismatches),
-            "fileOverridesVerified": len(expected_overrides) - len(file_override_mismatches),
-            "modRulesVerified": len(expected_mod_rules) - len(mod_rule_mismatches),
-            "modOrderRuleEdgesExpected": order_rule_edge_verification["expected_count"],
-            "modOrderRuleEdgesVerified": order_rule_edge_verification["verified_count"],
-            "modOrderRuleEdgesMissing": list(order_rule_edge_verification["missing"]),
-            "modOrderRuleEdgesUnexpected": list(order_rule_edge_verification["unexpected"]),
-            "dependenciesSelected": report.get("dependenciesSelected", False),
-            "dependenciesKnownMods": report.get("dependenciesKnownMods", 0),
-            "dependenciesKnownEntries": report.get("dependenciesKnownEntries", 0),
-            "dependencyResolution": deepcopy(report.get("dependencyResolution", {})),
-            "dependencyReconciliationFiles": deepcopy(report.get("dependencyReconciliationFiles", {})),
-            "dependenciesVerified": len(expected_dependencies) - len(dependency_mismatches),
-            "dependencyMismatches": list(dependency_mismatches),
-            "dependenciesUnverifiedMods": report.get("dependenciesUnverifiedMods", 0),
-            "downloadMetadataRowsVerified": len(expected_download_rows) - len({item.split(":", 1)[0] for item in download_metadata_mismatches}),
-            "archiveLinksVerified": len(expected_archive_links) - len(archive_link_mismatches),
-            "conflictRulesAlreadyRepresented": report.get("conflictRulesAlreadyRepresented", 0),
-            "conflictRulesSkippedExistingCycle": report.get("conflictRulesSkippedExistingCycle", 0),
-            "unrepresentedConflictPairs": report.get("unrepresentedConflictPairs", 0),
-            "conflictingFilePaths": report["conflictingFilePaths"],
-            "mo2OverwriteAnalysisStatus": (report.get("mo2OverwriteAnalysis") or {}).get("status"),
-            "mo2OverwriteAnalyzedPairs": len((report.get("mo2OverwriteAnalysis") or {}).get("pairs", [])),
-            "mo2OverwriteConflictingFilePaths": (report.get("mo2OverwriteAnalysis") or {}).get("conflictingFilePaths", 0),
-            "mo2OverwriteRulesCreated": report.get("mo2OverwriteRulesCreated", 0),
-            "mo2OverwriteRulesAlreadyRepresented": report.get("mo2OverwriteRulesAlreadyRepresented", 0),
-            "preservedVortexRulesSkippedByMo2OverwriteEvidence": report.get("preservedVortexRulesSkippedByMo2OverwriteEvidence", 0),
-            "mo2OverwriteRuleConflicts": deepcopy(report.get("mo2OverwriteRuleConflicts", [])),
-            "pluginOrderWritten": plugin_order_written,
-            "pluginActivationImported": plugins_txt_written,
-            "pluginActivationVerified": bool(profile_data_restore.get("pluginActivationVerified")),
-            "pluginOrderVerified": bool(profile_data_restore.get("pluginOrderVerified")),
-            "pluginState": dict(report.get("pluginState", {})),
-            "profileDataRestore": dict(profile_data_restore),
-            "lootImport": loot_import_result,
-            "lootRulesWritten": bool(loot_import_result.get("written")),
-            "lootRulesTarget": loot_import_result.get("target"),
-            "lootRulesEnabledForProfile": bool(
-                _profile_feature_values(
-                    patch.get("persistent", {}).get("profiles", {}).get(profile_id, {})
-                ).get("local_loot_rules")
-            ),
-            "saveGamesEnabledForProfile": bool(profile_features.get("local_saves") is True),
-            "gameSettingsEnabledForProfile": bool(profile_features.get("local_game_settings") is True),
-            "databaseRowsWritten": row_count,
-            "vortexStateModified": True,
-            "vortexMergeVerified": True,
-            "manualVortexStepsRequired": True,
-            "manualDeploymentRequired": True,
-            "profileActivationDeferredToVortex": True,
-            "manualProfileSelectionRequired": True,
-            "profileActivationDeferredToUser": True,
-            "previousActiveProfileIdPreserved": previous_active_profile_id,
-            "previousLastActiveProfileIdPreserved": previous_last_active_profile_id,
-            "previousGameModePreserved": previous_current_game,
-            "vortexLaunched": False,
-            "notes": [
-                "Vortex state.v2 was read and updated directly using LevelDB key paths (###); no Vortex CLI/API was used.",
-                "The state patch was committed as one LevelDB write batch and verified by reopening state.v2.",
-                "The Bridge intentionally preserves the previously active profile/game and never uses --profile to select the imported profile. Select the new profile manually in Vortex so Vortex performs its native profile-switch synchronization for plugins.txt and loadorder.txt.",
-                "After the target profile is activated, run Deploy Mods. Vortex only lists deployed plugin files and performs plugin sorting through its built-in LOOT integration.",
-                "MO2 overwrite analysis scans every available deployable file from active mods in the selected MO2 source profile, including mods that could not be mapped into the destination Vortex profile. It lists each shared relative path, the MO2-priority winner and the overwritten mod, and provides per-mod overwrite/overwritten-by summaries. Only pairs with two distinct, uniquely mapped Vortex targets can create ordering rules. These source-proven winner/loser edges are applied before preserved historical Vortex before/after rules; historical rules that oppose actual MO2 file evidence are skipped. Existing destination Vortex rules that already oppose MO2 evidence are not rewritten because mod rules are global and may affect other profiles; these conflicts are listed in mo2OverwriteRuleConflicts. Missing source folders, unmapped targets and ambiguous priorities are explicitly listed and are not guessed.",
-                "Vortex mod conflict rules are global to the mod, not profile-specific. Pairs where both target mods already existed are left unchanged to avoid changing other Vortex profiles and are identified in the overwrite analysis.",
-                "Profile-specific plugins.txt/loadorder.txt carry plugin activation and order. Selected LOOT custom rules/groups are stored separately in the new Vortex profile's userlist.yaml and the profile's local_loot_rules feature is enabled.",
-                "MO2 Overwrite, MO2-only hidden files and tool registrations are not migrated by this operation.",
-            ],
-            "report": report,
-        }
-        if isinstance(report.get("mo2OverwriteAnalysis"), dict) and report.get("mo2OverwriteAnalysis", {}).get("status") != "not_applicable":
-            try:
-                final_info["mo2OverwriteAnalysisFiles"] = _write_mo2_overwrite_analysis_files(
-                    backup_root, now, report["mo2OverwriteAnalysis"], logger,
-                )
-            except OSError as exc:
-                final_info.setdefault("warnings", []).append(
-                    f"MO2 overwrite analysis was calculated but its separate JSON/CSV files could not be written: {exc}"
-                )
-                logger.warning("Could not write separate MO2 overwrite analysis files: %s", exc)
-        report_path = backup_root / f"mo2_to_vortex_{now}_report.json"
-        report_path.write_text(json.dumps(final_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        if launch_after:
-            try:
-                executable = discover_vortex_executable(vortex_executable)
-                launch_command = [str(executable), "--user-data", str(target_root)]
-                launcher(launch_command, close_fds=True,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                final_info["vortexLaunched"] = True
-                logger.info("Opened Vortex with the new profile after direct LevelDB migration")
-            except (OSError, FileNotFoundError) as exc:
-                final_info.setdefault("warnings", []).append(
-                    f"The profile was saved successfully, but Vortex could not be launched automatically: {exc}"
-                )
-                logger.warning("Profile saved directly, but Vortex could not be launched: %s", exc)
-        report_path.write_text(json.dumps(final_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if loot_import_result.get("status") in {"target_not_found", "merge_failed", "cycle_detected"}:
-            final_info.setdefault("warnings", []).append(
-                "Selected LOOT rules could not be applied to the new Vortex profile's local userlist.yaml: "
-                + loot_import_issue_message(loot_import_result)
-            )
-        report_path.write_text(json.dumps(final_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        logger.info(
-            "Direct MO2 -> Vortex LevelDB migration completed: profile=%s mods=%d created=%d reused=%d",
-            safe_name, report["modsInProfile"], report["modsCreated"], report["modsReused"],
-        )
-        return final_info
-    except Exception as exc:
-        logger.exception("Direct MO2 -> Vortex LevelDB migration failed; starting rollback")
-        rollback_safe = True
-        try:
-            ensure_mod_managers_closed(runner=runner, platform_name=platform, manager_names=required_manager_set)
-        except Exception:
-            rollback_safe = False
-            logger.exception("Rollback blocked because a mod manager may still be using state.v2")
-        if rollback_safe:
-            if backup_created and state_backup_copy.is_dir():
-                try:
-                    if db_dir.exists():
-                        shutil.rmtree(db_dir)
-                    shutil.copytree(state_backup_copy, db_dir)
-                    logger.warning("Restored Vortex state.v2 from direct LevelDB rollback backup: %s", state_backup_copy)
-                except Exception:
-                    logger.exception("CRITICAL: direct Vortex LevelDB rollback failed; backup remains at %s", backup_root)
-            if created_profile_dir is not None:
-                shutil.rmtree(created_profile_dir, ignore_errors=True)
-            if replaced_profile_dir_backup is not None and replaced_profile_dir_backup.is_dir():
-                try:
-                    restore_profile_dir = target_root / game_id / "profiles" / report["profileId"]
-                    if restore_profile_dir.exists():
-                        shutil.rmtree(restore_profile_dir)
-                    shutil.copytree(replaced_profile_dir_backup, restore_profile_dir, symlinks=True)
-                    logger.warning("Restored previous Vortex profile files after failed direct overwrite: %s", restore_profile_dir)
-                except Exception:
-                    logger.exception("Could not restore the previous Vortex profile files; backup remains at %s", replaced_profile_dir_backup)
-            _rollback_staged_mod_folders(created_folders, replaced_staging_folders, logger)
-        else:
-            logger.critical(
-                "SAFETY STOP: Vortex/MO2 may still be using its data. No database rollback was performed. "
-                "Close both managers and restore from: %s", backup_root,
-            )
-        raise
-    finally:
-        for temporary in temporary_folders:
-            shutil.rmtree(temporary, ignore_errors=True)

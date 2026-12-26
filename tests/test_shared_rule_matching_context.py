@@ -12,13 +12,25 @@ from mo2_vortex_bridge.mod_order import (
 from mo2_vortex_bridge.transfer import (
     _apply_preserved_mo2_priority_order, _build_vortex_requires_modlist_entries,
 )
-from mo2_vortex_bridge.vortex_direct import _log_vortex_rule_cycle_details, _map_preserved_vortex_rules
+from mo2_vortex_bridge.vortex_direct import _log_vortex_rule_cycle_details, _map_preserved_vortex_rules as _map_preserved_vortex_rules_impl
 from mo2_vortex_bridge.companion import (EXPORT_FORMAT, vortex_export_to_manifest,
                                          _enrich_preserved_vortex_rule_references)
 
+def _map_preserved_vortex_rules(records_by_ref, legacy_projection, *args, **kwargs):
+    """Adapt historical unit-test fixtures to the current central-map API."""
+    if "mod_mapping_by_ref" not in kwargs:
+        kwargs["mod_mapping_by_ref"] = {
+            str(source_ref): {"target": {"storageKey": str(target_key)}}
+            for source_ref, target_key in (legacy_projection or {}).items()
+            if target_key not in (None, "")
+        }
+    kwargs.setdefault("include_requires_recommends", bool(kwargs.get("include_dependencies", True)))
+    return _map_preserved_vortex_rules_impl(records_by_ref, *args, **kwargs)
+
+
 LOGGER = logging.getLogger("test.shared-rule-matching")
 LOGGER.addHandler(logging.NullHandler())
-DEFAULT_ROWS = [["name", "version"], ["archive_filename"]]
+DEFAULT_ROWS = [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
 
 
 def _manifest_mod(name, version, archive, *, key=None, nexus_id=None, file_id=None, vortex_key=None, rules=None, game_id=None):
@@ -64,13 +76,13 @@ def _vortex_target(name, version, archive, *, nexus_id=None, file_id=None, game_
 
 class SharedRuleMatchingContextTests(unittest.TestCase):
 
-    def test_mo2_vortex_preflight_uses_game_and_file_id_before_configured_rows(self):
+    def test_mo2_vortex_preflight_uses_nexus_file_and_mod_id_first(self):
         source = _manifest_mod(
             "(Body) PAN_NPCs", "1.4", "PAN_NPCs-19012-1-4-1632324450.rar",
             nexus_id=19012, file_id=229960, game_id="skyrimse",
         )
-        # The target label and archive may have changed; the exact file identity
-        # still identifies the installed Vortex record without editing the MO2 name.
+        # The target label and archive may have changed; the configured AND row
+        # still finds the exact Nexus file without using a local Vortex key.
         target = _vortex_target(
             "Pandorable's NPCs", "1.4", "different-local-name.rar",
             nexus_id=19012, file_id=229960, game_id="skyrimspecialedition",
@@ -78,21 +90,18 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
         context.add_vortex_targets({"PAN_NPCs-19012-1-4-1632324450": target})
 
-        result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
-        )
+        result = context.find_candidates_across_rows(source)
 
         self.assertEqual([item[0] for item in result], ["PAN_NPCs-19012-1-4-1632324450"])
-        self.assertEqual(context.last_identity_resolution, "gameId+fileId")
-        self.assertEqual(context.last_match_row, 0)
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
         self.assertTrue(context.last_source_matching_fields["file_id"]["usedForMatching"])
-        self.assertTrue(context.last_source_matching_fields["file_id"]["automaticallyUsedForIdentity"])
-        self.assertEqual(context.last_source_matching_fields["name"]["value"], "(Body) PAN_NPCs")
-        self.assertTrue(context.last_source_matching_fields["name"]["selectedForMatching"])
-        self.assertFalse(context.last_source_matching_fields["name"]["usedForMatching"])
-        self.assertFalse(context.last_source_matching_fields["name"]["automaticallyUsedForIdentity"])
+        self.assertTrue(context.last_source_matching_fields["nexus_mod_id"]["usedForMatching"])
+        self.assertFalse(context.last_source_matching_fields["file_id"]["automaticallyUsedForIdentity"])
+        # All configured OR rows are evaluated; Name is available in its own
+        # fallback row even though the first successful result is the Nexus pair.
+        self.assertTrue(context.last_source_matching_fields["name"]["usedForMatching"])
 
-    def test_mo2_vortex_preflight_uses_exact_preserved_vortex_key_when_ids_agree(self):
+    def test_mo2_vortex_preflight_does_not_use_a_preserved_local_key(self):
         source = _manifest_mod(
             "(Body) PAN_NPCs", "1.4", "PAN_NPCs.rar",
             nexus_id=19012, file_id=229960, vortex_key="PAN_NPCs-19012-1-4-1632324450",
@@ -103,70 +112,50 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             nexus_id=19012, file_id=229960, game_id="skyrimse",
         )
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
-        context.add_vortex_targets({"PAN_NPCs-19012-1-4-1632324450": target})
+        context.add_vortex_targets({"actual-target-key": target})
+        result = context.find_candidates_across_rows(source)
+        self.assertEqual([item[0] for item in result], ["actual-target-key"])
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
+        self.assertNotIn("vortex_mod_id", context.last_source_matching_fields)
 
-        result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
-        )
-
-        self.assertEqual([item[0] for item in result], ["PAN_NPCs-19012-1-4-1632324450"])
-        self.assertEqual(context.last_identity_resolution, "preservedVortexModKey")
-        self.assertTrue(context.last_source_matching_fields["vortex_mod_id"]["usedForMatching"])
-        self.assertTrue(context.last_source_matching_fields["vortex_mod_id"]["automaticallyUsedForIdentity"])
-
-    def test_mo2_vortex_preflight_refuses_preserved_key_with_conflicting_file_id(self):
+    def test_mo2_vortex_preflight_rejects_name_match_when_nexus_file_id_conflicts(self):
         source = _manifest_mod(
             "(Body) PAN_NPCs", "1.4", "PAN_NPCs.rar",
-            nexus_id=19012, file_id=229960,
-            vortex_key="wrong-vortex-record", game_id="skyrimse",
+            nexus_id=19012, file_id=229960, game_id="skyrimse",
         )
-        wrong_key_target = _vortex_target(
-            "(Body) PAN_NPCs", "1.4", "PAN_NPCs.rar",
+        wrong_file_target = _vortex_target(
+            "(Body) PAN_NPCs", "1.4", "different-archive.rar",
             nexus_id=19012, file_id=129704, game_id="skyrimse",
         )
-        context = ModMatchingContext([["name", "version"]], LOGGER, game_id="skyrimse")
-        context.add_vortex_targets({"wrong-vortex-record": wrong_key_target})
-
-        result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
+        context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
+        context.add_vortex_targets({"wrong-file": wrong_file_target})
+        result = context.find_candidates_across_rows(source)
+        self.assertEqual(result, [])
+        self.assertEqual(context.last_outcome, "nexus_file_identity_conflict")
+        self.assertEqual(
+            context.last_row_diagnostics[-1]["fileIdentityConflictingCandidateKeys"],
+            ["wrong-file"],
         )
 
-        self.assertEqual(result, [])
-        self.assertEqual(context.last_outcome, "preserved_vortex_key_identity_conflict")
-        self.assertTrue(context.last_candidate_diagnostics)
-        self.assertEqual(context.last_candidate_diagnostics[0]["nexusFileId"], "129704")
-
-    def test_mo2_vortex_preflight_uses_exact_file_identity_when_preserved_key_is_stale(self):
+    def test_mo2_vortex_preflight_uses_portable_nexus_pair_when_source_key_is_stale(self):
         source = _manifest_mod(
             "(Body) PAN_NPCs", "1.4", "PAN_NPCs.rar",
             nexus_id=19012, file_id=229960,
             vortex_key="stale-old-key", game_id="skyrimse",
         )
-        stale_key_target = _vortex_target(
-            "(Body) PAN_NPCs", "1.4", "old-file.rar",
+        stale_target = _vortex_target(
+            "Different local label", "9.0", "old-file.rar",
             nexus_id=19012, file_id=129704, game_id="skyrimse",
         )
-        exact_file_target = _vortex_target(
-            "Different local label", "9.0", "new-file.rar",
+        exact_target = _vortex_target(
+            "Another target label", "1.4", "new-file.rar",
             nexus_id=19012, file_id=229960, game_id="skyrimse",
         )
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
-        context.add_vortex_targets({
-            "stale-old-key": stale_key_target,
-            "current-correct-file": exact_file_target,
-        })
-
-        result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
-        )
-
-        self.assertEqual([item[0] for item in result], ["current-correct-file"])
-        self.assertEqual(context.last_identity_resolution, "gameId+fileId")
-        self.assertIn(
-            "preserved_key_stale_exact_game_file_identity_available",
-            [item.get("reason") for item in context.last_identity_disambiguation["automaticIdentityChecks"]],
-        )
-        self.assertTrue(context.last_source_matching_fields["nexus_mod_id"]["automaticallyUsedForIdentity"])
+        context.add_vortex_targets({"stale-old-key": stale_target, "correct-target": exact_target})
+        result = context.find_candidates_across_rows(source)
+        self.assertEqual([item[0] for item in result], ["correct-target"])
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
 
     def test_nexus_mod_id_alone_does_not_create_an_automatic_match(self):
         source = _manifest_mod(
@@ -181,13 +170,13 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context.add_vortex_targets({"same-mod-page-different-file": target})
 
         result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
+            source,
         )
 
         self.assertEqual(result, [])
         self.assertEqual(context.last_outcome, "no_configured_matching_row")
 
-    def test_mo2_vortex_preflight_uses_nexus_mod_id_to_disambiguate_reused_file_id(self):
+    def test_mo2_vortex_preflight_uses_file_and_mod_id_as_one_and_row(self):
         source = _manifest_mod(
             "Low Priority Mod", "1.0", "low-100-1-0.7z",
             nexus_id=100, file_id=1, game_id="skyrimse",
@@ -201,22 +190,11 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             nexus_id=200, file_id=1, game_id="skyrimse",
         )
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
-        context.add_vortex_targets({
-            "target-low": correct_target,
-            "target-high": other_mod_same_file_number,
-        })
-
-        result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
-        )
-
+        context.add_vortex_targets({"target-low": correct_target, "target-high": other_mod_same_file_number})
+        result = context.find_candidates_across_rows(source)
         self.assertEqual([item[0] for item in result], ["target-low"])
-        identity = context.last_identity_disambiguation
-        self.assertEqual(identity["rawCandidateKeys"], ["target-low", "target-high"])
-        self.assertEqual(identity["exactNexusModIdCandidateKeys"], ["target-low"])
-        self.assertEqual(identity["nexusModIdConflictingCandidateKeys"], ["target-high"])
-        self.assertEqual(identity["identityConflicts"], {"target-high": ["nexus_mod_id"]})
-        self.assertTrue(context.last_source_matching_fields["nexus_mod_id"]["automaticallyUsedForIdentity"])
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
+        self.assertEqual(context.last_row_diagnostics[0]["intersectionCandidateCount"], 1)
 
     def test_mo2_vortex_preflight_keeps_duplicate_game_file_identity_ambiguous(self):
         source = _manifest_mod(
@@ -232,7 +210,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context.add_vortex_targets({"candidate-a": target, "candidate-b": dict(target)})
 
         result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
+            source,
         )
 
         self.assertEqual(result, [])
@@ -255,46 +233,40 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context.add_vortex_targets({"wrong-variant": wrong_variant})
 
         result = context.find_candidates_across_rows(
-            source, allow_automatic_identity=True,
+            source,
         )
 
         self.assertEqual(result, [])
         self.assertEqual(context.last_outcome, "nexus_file_identity_conflict")
-        self.assertEqual(
-            context.last_row_diagnostics[0]["fileIdentityConflictingCandidateKeys"],
-            ["wrong-variant"],
-        )
+        self.assertTrue(any(
+            "wrong-variant" in row.get("fileIdentityConflictingCandidateKeys", [])
+            for row in context.last_row_diagnostics
+        ))
 
-    def test_preserved_vortex_mod_key_resolves_configured_name_version_ambiguity(self):
+    def test_ambiguous_portable_matches_are_not_resolved_by_preserved_vortex_key(self):
         source = _manifest_mod(
             "(UI Mods) Quick inventory - ESL", "1.1",
             "Quick inventory - ESL-47165-1-1-1616711733.1.7z",
             nexus_id=47165, file_id=193606,
             vortex_key="Quick inventory - ESL-47165-1-1-1616711733.1",
         )
-        context = ModMatchingContext([["name", "version"], ["archive_filename"]], LOGGER, game_id="skyrimse")
+        context = ModMatchingContext([["name", "version"]], LOGGER, game_id="skyrimse")
         context.add_vortex_targets({
-            "(UI Mods) Quick inventory - ESL-47165-193606-1.1": _vortex_target(
+            "candidate-a": _vortex_target(
                 "(UI Mods) Quick inventory - ESL", "1.1",
                 "Quick inventory - ESL-47165-1-1-1616711733.1.7z",
                 nexus_id=47165, file_id=193606, game_id="skyrimse",
             ),
-            "Quick inventory - ESL-47165-1-1-1616711733.1": _vortex_target(
+            "candidate-b": _vortex_target(
                 "(UI Mods) Quick inventory - ESL", "1.1",
                 "Quick inventory - ESL-47165-1-1-1616711733.1.7z",
                 nexus_id=47165, file_id=193606, game_id="skyrimse",
             ),
         })
-
         result = context.find_candidates(source, configured_rules_only=True)
-
-        self.assertEqual([item[0] for item in result], ["Quick inventory - ESL-47165-1-1-1616711733.1"])
-        self.assertEqual(context.last_identity_resolution, "preserved_vortex_mod_key_after_configured_filters")
-        self.assertTrue(context.last_identity_disambiguation["resolved"])
-        self.assertEqual(
-            context.last_identity_disambiguation["candidateKeysBefore"],
-            ["(UI Mods) Quick inventory - ESL-47165-193606-1.1", "Quick inventory - ESL-47165-1-1-1616711733.1"],
-        )
+        self.assertEqual(result, [])
+        self.assertTrue(context.last_ambiguous)
+        self.assertIsNone(context.last_identity_disambiguation)
 
     def test_unmatched_preserved_vortex_key_does_not_guess_between_duplicate_candidates(self):
         source = _manifest_mod("Same Name", "1.0", "Same.7z", vortex_key="old-missing-key")
@@ -306,7 +278,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
 
         self.assertEqual(context.find_candidates(source, configured_rules_only=True), [])
         self.assertTrue(context.last_ambiguous)
-        self.assertEqual(context.last_identity_disambiguation["reason"], "preserved_vortex_mod_key_not_found")
+        self.assertIsNone(context.last_identity_disambiguation)
     def test_preserved_vortex_key_cannot_override_a_configured_name_and_version_row(self):
         source = _manifest_mod(
             "Same Name", "1.0", "Same.7z", nexus_id=123, file_id=456,
@@ -349,15 +321,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
 
         self.assertEqual(result, [])
         self.assertTrue(context.last_ambiguous)
-        self.assertEqual(
-            context.last_identity_disambiguation["reason"],
-            "preserved_vortex_mod_key_identity_conflict",
-        )
-        self.assertEqual(
-            context.last_identity_disambiguation["keyCandidateConflicts"]["candidate-wrong-version"],
-            ["version"],
-        )
-        self.assertTrue(context.last_identity_disambiguation["configuredFiltersRemainAuthoritative"])
+        self.assertIsNone(context.last_identity_disambiguation)
 
     def test_pre_import_cycle_details_are_diagnostic_not_error_level(self):
         stream = StringIO()
@@ -473,22 +437,23 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
         context.add_vortex_targets({
             "cbbe-outfits": _vortex_target(
-                "CBBE", "2.0.3", "outfits.7z", file_id=489055, game_id="skyrimse",
+                "CBBE", "2.0.3", "outfits.7z", nexus_id=198, file_id=489055, game_id="skyrimse",
             ),
             "cbbe-main": _vortex_target(
-                "CBBE", "2.0.3", "main.7z", file_id=489053, game_id="skyrimse",
+                "CBBE", "2.0.3", "main.7z", nexus_id=198, file_id=489053, game_id="skyrimse",
             ),
         })
         descriptor, reason = context.rule_descriptor({"reference": {
             "name": "CBBE", "version": "2.0.3",
-            "fileId": "489053", "gameId": "skyrimspecialedition",
+            "fileId": "489053", "modId": "198", "gameId": "skyrimspecialedition",
         }})
 
         self.assertEqual(reason, "rule_fields_extracted")
         self.assertEqual(descriptor["identifiers"]["nexusFileId"], "489053")
         self.assertEqual(descriptor["identifiers"]["other"]["gameId"], "skyrimse")
         self.assertEqual([item[0] for item in context.find_candidates(descriptor)], ["cbbe-main"])
-        self.assertEqual(context.last_identity_resolution, "gameId+fileId")
+        self.assertEqual(context.last_identity_resolution, "configured_matching_rows")
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
 
     def test_id_hint_is_never_promoted_to_a_mod_name(self):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
@@ -504,22 +469,19 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertIsNone(descriptor)
         self.assertEqual(reason, "no_fields_available_for_configured_matching")
 
-    def test_reference_id_is_read_only_when_vortex_id_filter_is_selected(self):
+    def test_reference_id_is_never_read_as_a_matching_field(self):
         class NoIdReadDict(dict):
             def get(self, key, default=None):
                 if key == "id":
-                    raise AssertionError("reference.id was read without the optional filter")
+                    raise AssertionError("reference.id is a local pointer, not a matching field")
                 return super().get(key, default)
 
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
         descriptor, _ = context.rule_descriptor({"reference": NoIdReadDict({"name": "Readable Name"})})
         self.assertEqual(descriptor["name"], "Readable Name")
-
-        selected = ModMatchingContext([["vortex_mod_id"]], LOGGER)
-        descriptor, reason = selected.rule_descriptor({"reference": {"id": "Vortex-Selected-Key"}})
-        self.assertEqual(reason, "rule_fields_extracted")
-        self.assertEqual(descriptor["identifiers"]["other"]["vortexModKey"], "Vortex-Selected-Key")
-
+        descriptor, reason = context.rule_descriptor({"reference": {"id": "Vortex-Local-Key"}})
+        self.assertIsNone(descriptor)
+        self.assertEqual(reason, "no_fields_available_for_configured_matching")
 
     def test_rows_use_and_within_each_row_and_or_between_rows(self):
         source = _manifest_mod("Preferred Name", "1.0", "Fallback.7z")
@@ -546,33 +508,26 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertTrue(context.last_ambiguous)
         self.assertEqual(context.last_match_row, 1)
 
-    def test_ambiguous_name_version_is_resolved_by_game_id_and_file_id(self):
+    def test_default_nexus_pair_row_matches_even_when_name_and_archive_differ(self):
         source = _manifest_mod(
-            "CBBE", "2.0.3", "CBBE-main.7z", file_id=489053, game_id="skyrimse",
+            "CBBE", "2.0.3", "CBBE-main.7z", nexus_id=198, file_id=489053, game_id="skyrimse",
         )
         outfits = _vortex_target(
-            "CBBE", "2.0.3", "CBBE-outfits.7z", file_id=489055, game_id="skyrimspecialedition",
+            "CBBE", "2.0.3", "CBBE-outfits.7z", nexus_id=198, file_id=489055, game_id="skyrimspecialedition",
         )
-        outfits["attributes"]["modName"] = "CBBE AE-CC Outfits"
         main = _vortex_target(
-            "CBBE", "2.0.3", "CBBE-main.7z", file_id=489053, game_id="skyrimse",
+            "Different main label", "9.9", "Different-main.7z", nexus_id=198, file_id=489053, game_id="skyrimse",
         )
-        main["attributes"]["modName"] = "CBBE Hauptmod"
-
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimspecialedition")
         context.add_vortex_targets({"cbbe-outfits": outfits, "cbbe-main": main})
         candidates = context.find_candidates(source)
-
         self.assertEqual([item[0] for item in candidates], ["cbbe-main"])
         self.assertFalse(context.last_ambiguous)
-        self.assertEqual(context.last_identity_resolution, "gameId+fileId")
-        self.assertEqual(context.last_identity_disambiguation["sourceFileId"], "489053")
-        self.assertEqual(context.last_identity_disambiguation["matchingCandidateKeys"], ["cbbe-main"])
-        self.assertTrue(context.last_row_diagnostics[0]["automaticIdentityPass"])
-        self.assertEqual(context.last_row_diagnostics[0]["filters"], ["gameId", "file_id"])
-        self.assertEqual(context.last_row_diagnostics[0]["activeProfileCandidateCount"], 1)
+        self.assertEqual(context.last_identity_resolution, "configured_matching_rows")
+        self.assertEqual(context.last_match_row, 1)
+        self.assertEqual(context.last_match_filters, ["file_id", "nexus_mod_id"])
 
-    def test_global_game_file_identity_matches_even_when_all_configured_fields_differ(self):
+    def test_default_nexus_pair_requires_both_ids(self):
         source = _manifest_mod(
             "Old display name", "1.0", "old-archive.7z",
             nexus_id=1001, file_id=990001, game_id="skyrimse",
@@ -582,16 +537,9 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             nexus_id=2002, file_id=990001, game_id="skyrimse",
         )
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
-        context.add_vortex_targets({"exact-file-target": target})
-
-        candidates = context.find_candidates(source)
-
-        self.assertEqual([item[0] for item in candidates], ["exact-file-target"])
-        self.assertEqual(context.last_identity_resolution, "gameId+fileId")
-        self.assertEqual(context.last_match_filters, ["gameId", "file_id"])
-        self.assertTrue(context.last_row_diagnostics[0]["automaticIdentityPass"])
-        self.assertTrue(context.last_source_matching_fields["file_id"]["usedForMatching"])
-        self.assertTrue(context.last_candidate_diagnostics[0]["matchingFields"]["file_id"]["automaticallyUsedForIdentity"])
+        context.add_vortex_targets({"wrong-mod-page": target})
+        self.assertEqual(context.find_candidates(source), [])
+        self.assertEqual(context.last_outcome, "no_configured_matching_row")
 
     def test_known_different_nexus_file_id_blocks_weaker_name_version_fallback(self):
         source = _manifest_mod(
@@ -609,10 +557,10 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
 
         self.assertEqual(candidates, [])
         self.assertEqual(context.last_outcome, "nexus_file_identity_conflict")
-        self.assertEqual(
-            context.last_row_diagnostics[0]["fileIdentityConflictingCandidateKeys"],
-            ["wrong-variant"],
-        )
+        self.assertTrue(any(
+            row.get("fileIdentityConflictingCandidateKeys") == ["wrong-variant"]
+            for row in context.last_row_diagnostics
+        ))
 
     def test_missing_target_file_id_still_allows_configured_fallback(self):
         source = _manifest_mod(
@@ -782,21 +730,19 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context.add_vortex_targets({"Target-Key": target})
         self.assertEqual([item[0] for item in context.find_candidates(source)], ["Target-Key"])
 
-    def test_vortex_mod_id_is_a_normal_optional_row_criterion(self):
+    def test_local_vortex_mod_id_is_not_a_matching_criterion(self):
         key = "Vortex-Source-Key"
         source = _manifest_mod("Source display name", "1.0", "source.7z", key=key, vortex_key=key)
         target = _vortex_target("Different display name", "9.0", "different.7z")
         context = ModMatchingContext([["vortex_mod_id"]], LOGGER)
         context.add_vortex_targets({key: target})
         descriptor, _ = context.rule_descriptor({"reference": {"id": key}})
-        self.assertEqual([item[0] for item in context.find_candidates(descriptor)], [key])
+        self.assertIsNone(descriptor)
+        self.assertNotIn("vortex_mod_id", context.last_source_matching_fields)
 
     def test_trailing_side_by_side_version_tag_is_ignored_only_for_name_matching(self):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
-        context.add_target(
-            "SkyUI [v6.11]", {}, name_aliases=["SkyUI [v6.11]"], version="6.11",
-            archive_file_name="SkyUI-6.11.7z",
-        )
+        context.add_target('SkyUI [v6.11]', {}, name_aliases=['SkyUI [v6.11]'], version='6.11', archive_file_metadata={'fileName': 'SkyUI-6.11.7z', 'format': None, 'sizeBytes': None})
 
         same_release = {
             "name": "SkyUI", "version": "6.11",
@@ -1148,7 +1094,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
                     "vortexAttributes": {"customFileName": "Target B"},
                 },
             ],
-        }, None, LOGGER)
+        }, LOGGER)
         records_by_ref = {str(record["id"]): record for record in exported["mods"]}
         active_refs = {
             str(entry["modRef"]) for entry in exported["profiles"][0]["mods"]
@@ -1171,7 +1117,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertEqual((added, skipped), (1, 0))
         self.assertEqual(new_mods[new_owner]["rules"], [])
         self.assertEqual(new_mods[new_target]["rules"], [{
-            "type": "after", "reference": {"id": new_owner},
+            "type": "after", "reference": {"id": new_owner, "modRef": new_owner},
         }])
 
     def test_reverse_restores_before_as_after_with_swapped_endpoints_in_empty_vortex_database(self):
@@ -1309,6 +1255,258 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertEqual(stats["matchingRows"], DEFAULT_ROWS)
 
 
+
+    def test_native_vortex_recommends_is_a_weak_within_group_preference(self):
+        owner_key = "recommender-a"
+        target_key = "recommended-b"
+        owner = _manifest_mod("Recommender A", "1.0", "A.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": target_key}},
+        ])
+        target = _manifest_mod("Recommended B", "1.0", "B.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 A"},
+            {"modRef": target_key, "targetName": "MO2 B"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [target_key, owner_key])
+        self.assertEqual(stats["nativeVortexRecommendsRulesAnalyzed"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsRulesRecognized"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsOverriddenByStrongerConstraints"], 0)
+        self.assertIn("native_vortex_recommends_soft_preferences", stats["orderBasis"])
+
+    def test_native_vortex_recommends_skips_file_scoped_rules(self):
+        owner_key = "recommend-file-scoped-owner"
+        target_key = "recommend-file-scoped-target"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": target_key}, "file": "meshes\\armor\\body.nif"},
+        ])
+        target = _manifest_mod("Target", "1.0", "Target.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": target_key, "targetName": "MO2 Target"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [owner_key, target_key])
+        self.assertEqual(stats["nativeVortexRecommendsRulesAnalyzed"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsRulesRecognized"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsSkippedFileScoped"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
+
+    def test_native_vortex_recommends_cannot_cross_requirement_groups(self):
+        owner_key = "recommend-group-owner"
+        target_key = "recommend-group-target"
+        required_key = "recommend-group-required"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": target_key}},
+            {"type": "requires", "reference": {
+                "id": required_key, "customFileName": "Required", "version": "1.0",
+            }},
+        ])
+        target = _manifest_mod("Target", "1.0", "Target.7z", key=target_key)
+        required = _manifest_mod("Required", "1.0", "Required.7z", key=required_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": target_key, "targetName": "MO2 Target"},
+            {"modRef": required_key, "targetName": "MO2 Required"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target, required_key: required}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key, required_key},
+        )
+
+        final_refs = [item["modRef"] for item in ordered]
+        self.assertLess(final_refs.index(owner_key), final_refs.index(target_key))
+        self.assertLess(final_refs.index(required_key), final_refs.index(target_key))
+        self.assertEqual(stats["nativeVortexRecommendsRulesRecognized"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsOverriddenByStrongerConstraints"], 1)
+        self.assertTrue(any(
+            item.get("reason") == "stronger_group_order"
+            for item in stats["nativeVortexRecommendsDiagnostics"]
+        ))
+
+    def test_native_vortex_recommends_never_overrides_explicit_before_after(self):
+        owner_key = "strong-owner-a"
+        target_key = "strong-target-b"
+        owner = _manifest_mod("Owner A", "1.0", "A.7z", key=owner_key, rules=[
+            {"type": "before", "reference": {
+                "id": target_key, "customFileName": "Target B", "version": "1.0",
+            }},
+            {"type": "recommends", "reference": {"id": target_key}},
+        ])
+        target = _manifest_mod("Target B", "1.0", "B.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 A"},
+            {"modRef": target_key, "targetName": "MO2 B"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [owner_key, target_key])
+        self.assertEqual(stats["orderingEdgesApplied"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsOverriddenByStrongerConstraints"], 1)
+
+    def test_native_vortex_recommends_never_overrides_actual_file_winner(self):
+        owner_key = "recommend-file-winner-owner"
+        target_key = "recommend-file-winner-target"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": target_key}},
+        ])
+        target = _manifest_mod("Target", "1.0", "Target.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": target_key, "targetName": "MO2 Target"},
+        ]
+        file_winner = {
+            "status": "complete",
+            "pairs": [{
+                "leftVortexModId": target_key,
+                "rightVortexModId": owner_key,
+                "leftName": "Target",
+                "rightName": "Owner",
+                "inventoryComplete": True,
+                "sharedFileCount": 1,
+                "leftWinsCount": 1,
+                "rightWinsCount": 0,
+                "bothOverrideCount": 0,
+                "unresolvedCount": 0,
+            }],
+        }
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+            file_conflict_analysis=file_winner,
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [owner_key, target_key])
+        self.assertEqual(stats["fileConflictEdgesApplied"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsRulesRecognized"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsOverriddenByStrongerConstraints"], 1)
+
+    def test_native_vortex_recommends_rejects_duplicate_active_and_inactive_pointer_matches(self):
+        owner_key = "recommend-duplicate-owner"
+        active_target_key = "recommend-duplicate-active"
+        inactive_target_key = "recommend-duplicate-inactive"
+        shared_vortex_key = "duplicate-vortex-target-key"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": shared_vortex_key}},
+        ])
+        active_target = _manifest_mod(
+            "Target", "1.0", "Target-1.0.7z", key=active_target_key,
+            vortex_key=shared_vortex_key,
+        )
+        inactive_target = _manifest_mod(
+            "Target", "2.0", "Target-2.0.7z", key=inactive_target_key,
+            vortex_key=shared_vortex_key,
+        )
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": active_target_key, "targetName": "MO2 Active Target"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched,
+            {owner_key: owner, active_target_key: active_target, inactive_target_key: inactive_target},
+            LOGGER, matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, active_target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [owner_key, active_target_key])
+        self.assertEqual(stats["nativeVortexRecommendsRulesRecognized"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsSkippedAmbiguousReference"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
+
+    def test_native_vortex_recommends_cycle_keeps_stable_non_cyclic_result(self):
+        a_key = "recommend-cycle-a"
+        b_key = "recommend-cycle-b"
+        a = _manifest_mod("A", "1.0", "A.7z", key=a_key, rules=[
+            {"type": "recommends", "reference": {"id": b_key}},
+        ])
+        b = _manifest_mod("B", "1.0", "B.7z", key=b_key, rules=[
+            {"type": "recommends", "reference": {"id": a_key}},
+        ])
+        matched = [
+            {"modRef": a_key, "targetName": "MO2 A"},
+            {"modRef": b_key, "targetName": "MO2 B"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {a_key: a, b_key: b}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={a_key, b_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [b_key, a_key])
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 1)
+        self.assertEqual(stats["nativeVortexRecommendsSkippedForCycle"], 1)
+
+    def test_native_vortex_recommends_is_applied_when_explicit_rules_are_disabled(self):
+        owner_key = "recommend-disabled-owner"
+        target_key = "recommend-disabled-target"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
+            {"type": "recommends", "reference": {"id": target_key}},
+        ])
+        target = _manifest_mod("Target", "1.0", "Target.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": target_key, "targetName": "MO2 Target"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            enabled=False, matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [target_key, owner_key])
+        self.assertEqual(stats["orderingEdgesApplied"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 1)
+        self.assertIn("native_vortex_recommends_considered", stats["orderBasis"])
+
+    def test_non_native_recommendation_metadata_does_not_create_sort_edges(self):
+        owner_key = "external-recommendation-owner"
+        target_key = "external-recommendation-target"
+        owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key)
+        owner["dependencies"] = [{"type": "recommends", "reference": {"id": target_key}}]
+        owner["nexusModPageRecommendations"] = [{"modId": "123", "modName": "Target"}]
+        target = _manifest_mod("Target", "1.0", "Target.7z", key=target_key)
+        matched = [
+            {"modRef": owner_key, "targetName": "MO2 Owner"},
+            {"modRef": target_key, "targetName": "MO2 Target"},
+        ]
+
+        ordered, stats = vortex_rules_to_mo2_order(
+            matched, {owner_key: owner, target_key: target}, LOGGER,
+            matching_rows=DEFAULT_ROWS,
+            active_profile_refs={owner_key, target_key},
+        )
+
+        self.assertEqual([item["modRef"] for item in ordered], [owner_key, target_key])
+        self.assertEqual(stats["nativeVortexRecommendsRulesAnalyzed"], 0)
+        self.assertEqual(stats["nativeVortexRecommendsEdgesApplied"], 0)
 
     def test_vortex_requires_establishes_base_order_with_required_mod_first(self):
         required_key = "required-ref"
@@ -1930,12 +2128,6 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         )
 
     def test_configured_rules_only_does_not_bypass_rows_with_game_file_identity(self):
-        context = ModMatchingContext([["name"]], LOGGER, game_id="skyrimse")
-        context.add_target(
-            "target-mod", {}, name_aliases=["Different target name"], version="9.9",
-            archive_file_name="DifferentTarget.7z", nexus_mod_id=47165,
-            file_id=193606, game_id="skyrimse",
-        )
         source = {
             "name": "Source mod name", "version": "1.0",
             "archive": {"fileName": "SourceArchive.7z"},
@@ -1943,38 +2135,22 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             "identifiers": {"nexusModId": 47165, "nexusFileId": 193606,
                           "other": {"gameId": "skyrimse"}},
         }
-
-        # Legacy matcher behavior still supports the automatic identity pass.
-        self.assertEqual([item[0] for item in context.find_candidates(source)], ["target-mod"])
-
-        # MO2 -> Vortex uses this strict mode: the selected Name rule does not
-        # match, so an otherwise identical Nexus file ID cannot force reuse.
-        self.assertEqual(
-            context.find_candidates(source, configured_rules_only=True), [],
-        )
+        context = ModMatchingContext([["name"]], LOGGER, game_id="skyrimse")
+        context.add_target('target-mod', {}, name_aliases=['Different target name'], version='9.9', nexus_mod_id=47165, file_id=193606, game_id='skyrimse', archive_file_metadata={'fileName': 'DifferentTarget.7z', 'format': None, 'sizeBytes': None})
+        self.assertEqual(context.find_candidates(source, configured_rules_only=True), [])
         self.assertEqual(context.last_outcome, "no_configured_matching_row")
 
-        # The same target is reusable when the user explicitly selects File ID.
-        file_id_context = ModMatchingContext([["file_id"]], LOGGER, game_id="skyrimse")
-        file_id_context.add_target(
-            "target-mod", {}, name_aliases=["Different target name"], version="9.9",
-            archive_file_name="DifferentTarget.7z", nexus_mod_id=47165,
-            file_id=193606, game_id="skyrimse",
-        )
+        pair_context = ModMatchingContext([["file_id", "nexus_mod_id"]], LOGGER, game_id="skyrimse")
+        pair_context.add_target('target-mod', {}, name_aliases=['Different target name'], version='9.9', nexus_mod_id=47165, file_id=193606, game_id='skyrimse', archive_file_metadata={'fileName': 'DifferentTarget.7z', 'format': None, 'sizeBytes': None})
         self.assertEqual(
-            [item[0] for item in file_id_context.find_candidates(source, configured_rules_only=True)],
+            [item[0] for item in pair_context.find_candidates(source, configured_rules_only=True)],
             ["target-mod"],
         )
 
     def test_configured_rules_only_keeps_ambiguous_rows_ambiguous(self):
         context = ModMatchingContext([["name", "version"]], LOGGER, game_id="skyrimse")
         for key in ("candidate-a", "candidate-b"):
-            context.add_target(
-                key, {}, name_aliases=["Same Mod"], version="1.0",
-                archive_file_name=f"{key}.7z", nexus_mod_id=47165,
-                file_id=193606, game_id="skyrimse",
-                vortex_mod_id=key,
-            )
+            context.add_target(key, {}, name_aliases=['Same Mod'], version='1.0', nexus_mod_id=47165, file_id=193606, game_id='skyrimse', archive_file_metadata={'fileName': f'{key}.7z', 'format': None, 'sizeBytes': None})
         source = {
             "name": "Same Mod", "version": "1.0", "archive": {},
             "gameId": "skyrimse",
@@ -2001,16 +2177,8 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
         shared_name = "Native Hint Mod"
         shared_version = "1.0"
-        context.add_target(
-            "native-a", {}, name_aliases=[shared_name], version=shared_version,
-            archive_file_name="A.7z", archive_format="7z", vortex_mod_id="native-a",
-            file_md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", game_id="skyrimse",
-        )
-        context.add_target(
-            "native-b", {}, name_aliases=[shared_name], version=shared_version,
-            archive_file_name="B.7z", archive_format="7z", vortex_mod_id="native-b",
-            file_md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", game_id="skyrimse",
-        )
+        context.add_target('native-a', {}, name_aliases=[shared_name], version=shared_version, file_md5='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', game_id='skyrimse', archive_file_metadata={'fileName': 'A.7z', 'format': '7z', 'sizeBytes': None})
+        context.add_target('native-b', {}, name_aliases=[shared_name], version=shared_version, file_md5='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', game_id='skyrimse', archive_file_metadata={'fileName': 'B.7z', 'format': '7z', 'sizeBytes': None})
         descriptor = {
             "name": shared_name, "version": shared_version, "archive": {},
             "identifiers": {},
@@ -2026,19 +2194,15 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
     def test_native_vortex_id_hint_has_precedence_over_archive_md5_when_unique(self):
         context = ModMatchingContext(DEFAULT_ROWS, LOGGER, game_id="skyrimse")
         for key, md5 in (("native-a", "a" * 32), ("native-b", "b" * 32)):
-            context.add_target(
-                key, {}, name_aliases=["Native Hint Mod"], version="1.0",
-                archive_file_name=f"{key}.7z", archive_format="7z",
-                vortex_mod_id=key, file_md5=md5, game_id="skyrimse",
-            )
+            context.add_target(key, {}, name_aliases=['Native Hint Mod'], version='1.0', file_md5=md5, game_id='skyrimse', archive_file_metadata={'fileName': f'{key}.7z', 'format': '7z', 'sizeBytes': None})
         candidates = context.find_candidates(
             {"name": "Native Hint Mod", "version": "1.0", "archive": {}, "identifiers": {}},
             active_profile_keys={"native-a", "native-b"},
             mapped_target_keys={"native-a", "native-b"},
             native_reference={"idHint": "native-a", "fileMD5": "b" * 32},
         )
-        self.assertEqual([item[0] for item in candidates], ["native-a"])
-        self.assertEqual(context.last_identity_resolution, "vortex_idHint")
+        self.assertEqual([item[0] for item in candidates], ["native-b"])
+        self.assertEqual(context.last_identity_resolution, "vortex_fileMD5")
 
     def test_explicit_vortex_rules_override_saved_mo2_priority_baseline(self):
         a_key = "snapshot-a-ref"
@@ -2226,22 +2390,18 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             ["new-target-created-this-run"],
         )
 
-    def test_reference_id_remains_an_optional_match_filter_after_descriptor_enrichment(self):
+    def test_reference_id_is_not_available_as_an_optional_match_filter_after_enrichment(self):
         owner = _manifest_mod("Owner", "1.0", "Owner.7z", key="owner-key", rules=[
             {"type": "after", "reference": {"id": "old-target-key"}}
         ])
         target = _manifest_mod("Target", "2.0", "Target.7z", key="target-ref", vortex_key="old-target-key")
         _enrich_preserved_vortex_rule_references([owner, target], LOGGER)
         rule = owner["extensions"]["vortex"]["modRules"][0]
-        default_context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
-        default_descriptor, _ = default_context.rule_descriptor(rule)
-        self.assertNotIn("other", default_descriptor["identifiers"])
-        selected_context = ModMatchingContext([["vortex_mod_id"]], LOGGER)
-        selected_descriptor, _ = selected_context.rule_descriptor(rule)
-        self.assertEqual(
-            selected_descriptor["identifiers"]["other"]["vortexModKey"],
-            "old-target-key",
-        )
+        context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
+        descriptor, reason = context.rule_descriptor(rule)
+        self.assertEqual(reason, "rule_fields_extracted")
+        self.assertNotIn("other", descriptor["identifiers"])
+        self.assertNotIn("vortexModKey", descriptor["identifiers"].get("other", {}))
 
     def test_mo2_to_vortex_skips_rules_with_inactive_source_target_even_if_hints_match(self):
         owner = {
@@ -2390,11 +2550,15 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
                 "vortexAttributes": {"customFileName": "(Test) Owner"},
                 "modRules": [raw_rule],
             }],
-        }, None, LOGGER)
+        }, LOGGER)
         record = exported["mods"][0]
         preserved = record["extensions"]["vortex"]["modRules"]
         self.assertEqual(len(preserved), 1)
-        self.assertEqual(preserved[0]["reference"]["id"], "opaque-vortex-reference")
+        # An unknown source-local pointer cannot be shipped in a portable
+        # package. Preserve the rule and its version semantics, but not the
+        # unresolved Vortex-local ID.
+        self.assertNotIn("id", preserved[0]["reference"])
+        self.assertEqual(preserved[0]["reference"]["versionMatch"], "1.0")
         self.assertIs(preserved[0]["reference"]["mvtbTargetProfileMember"], False)
         export_meta = exported["extensions"]["vortexExport"]
         self.assertFalse(export_meta["ruleMetadataPreservedUnchanged"])
@@ -2419,7 +2583,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
                     "vortexAttributes": {"customFileName": "(Body) The New Gentleman"},
                 },
             ],
-        }, None, LOGGER)
+        }, LOGGER)
         owner = next(item for item in exported["mods"] if item["name"] == "Owner")
         rule = owner["extensions"]["vortex"]["modRules"][0]
         self.assertEqual(
@@ -2433,7 +2597,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertEqual(vortex_export_meta["ruleTargetDescriptorsEnriched"], 1)
         self.assertFalse(vortex_export_meta["ruleMetadataPreservedUnchanged"])
 
-    def test_vortex_to_mo2_id_only_rule_requires_explicit_vortex_id_filter(self):
+    def test_vortex_to_mo2_id_only_rule_cannot_match_by_local_key(self):
         owner_key = "vortex-owner"
         target_key = "vortex-target"
         owner = _manifest_mod("Owner", "1.0", "Owner.7z", key=owner_key, rules=[
@@ -2444,20 +2608,13 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             {"modRef": owner_key, "targetName": "MO2 Owner"},
             {"modRef": target_key, "targetName": "MO2 Target"},
         ]
-        ordered_default, stats_default = vortex_rules_to_mo2_order(
-            matched, {owner_key: owner, target_key: target}, LOGGER,
-            matching_rows=DEFAULT_ROWS,
-        )
-        self.assertEqual(stats_default["orderingEdgesApplied"], 0)
-        self.assertEqual([item["modRef"] for item in ordered_default], [owner_key, target_key])
-
-        ordered_selected, stats_selected = vortex_rules_to_mo2_order(
-            matched, {owner_key: owner, target_key: target}, LOGGER,
-            matching_rows=[["vortex_mod_id"]],
-        )
-        self.assertEqual(stats_selected["orderingEdgesApplied"], 1)
-        self.assertEqual([item["modRef"] for item in ordered_selected], [target_key, owner_key])
-
+        for rows in (DEFAULT_ROWS, [["vortex_mod_id"]]):
+            ordered, stats = vortex_rules_to_mo2_order(
+                matched, {owner_key: owner, target_key: target}, LOGGER,
+                matching_rows=rows,
+            )
+            self.assertEqual(stats["orderingEdgesApplied"], 0)
+            self.assertEqual([item["modRef"] for item in ordered], [owner_key, target_key])
 
     def test_rule_candidate_scope_prefers_only_active_transferred_profile_targets(self):
         owner_key = "owner-ref"
@@ -2537,7 +2694,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
             mapped_target_keys={"active-only-version"},
         )
         self.assertEqual([key for key, _ in found], ["active-only-version"])
-        self.assertTrue(context.last_row_diagnostics[0]["missingVersionUsesSelectedActiveEntry"])
+        self.assertTrue(context.last_row_diagnostics[-1]["missingVersionUsesSelectedActiveEntry"])
 
         duplicate = _manifest_mod(
             "(Body) Single Version", "3.1", "Single-3.1.7z", key="active-second-version",
@@ -2678,7 +2835,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertEqual([item["modRef"] for item in ordered], [owner_key])
 
     def test_rule_match_diagnostics_record_per_filter_and_candidate_details(self):
-        context = ModMatchingContext(DEFAULT_ROWS, LOGGER)
+        context = ModMatchingContext([["name", "version"]], LOGGER)
         context.add_vortex_manifest_targets({
             "in-profile": _manifest_mod("Target", "2.0", "Target.7z", key="in-profile"),
             "outside-profile": _manifest_mod("Target", "2.0", "Target.7z", key="outside-profile"),

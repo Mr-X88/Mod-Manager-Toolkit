@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -19,7 +20,6 @@ from mo2_vortex_bridge.collection_transfer import (
     extract_collection_mod_files_archive,
     _collection_7zip_thread_count,
     _run_collection_7zip_archive,
-    _run_collection_mklink_junction,
     _collection_7zip_member_from_log_line,
 )
 from mo2_vortex_bridge.worker_runtime import OperationCancelled
@@ -49,12 +49,31 @@ class _FakeSevenZipProcess:
         self.cwd = Path(cwd)
         self.return_code = 0
         self.stdout = io.BytesIO(b"  0%\r  45%\r 100%\r")
+        if command[1] == "rn":
+            self._rename_root(Path(command[-4]), command[-2], command[-1])
+            return
         archive_path = Path(command[-2])
         list_path = Path(command[-1][1:])
         entries = list_path.read_text(encoding="utf-8").splitlines()
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             for entry in entries:
                 archive.write(self.cwd / Path(entry), arcname=entry)
+
+    @staticmethod
+    def _rename_root(archive_path, old, new):
+        with zipfile.ZipFile(archive_path) as archive:
+            content = {item.filename: archive.read(item) for item in archive.infolist()}
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in content.items():
+                first, _separator, rest = name.partition("/")
+                archive.writestr(f"{new if first == old else first}/{rest}", data)
+
+    @property
+    def returncode(self):
+        return self.return_code
+
+    def communicate(self, timeout=None):
+        return b"", None
 
     def poll(self):
         return self.return_code
@@ -89,8 +108,8 @@ def test_7zip_processed_file_log_lines_match_inventory_paths():
     assert _collection_7zip_member_from_log_line(
         r"  + mods/Mod A/meshes/uber.txt", sizes,
     ) == ("mods/mod a/meshes/uber.txt", 600)
-    # Some Windows builds report the path through the temporary junction
-    # instead of the relative path that was supplied in the list file.
+    # Some Windows builds report the full path instead of the relative path
+    # that was supplied in the list file.
     assert _collection_7zip_member_from_log_line(
         r"+ C:\Users\Test\AppData\Local\Temp\mvtb\mods\Mod A\readme.txt", sizes,
     ) == ("mods/mod a/readme.txt", 400)
@@ -100,6 +119,9 @@ def test_7zip_processed_file_log_lines_match_inventory_paths():
     assert _collection_7zip_member_from_log_line(
         r"+ Compressing mods\Mod A\readme.txt", sizes,
     ) == ("mods/mod a/readme.txt", 400)
+    assert _collection_7zip_member_from_log_line(
+        r"+ skyrimse\Mod A\readme.txt", {"skyrimse/mod a/readme.txt": 400}, "skyrimse",
+    ) == ("skyrimse/mod a/readme.txt", 400)
     assert _collection_7zip_member_from_log_line(" 57%", sizes) is None
     assert _collection_7zip_member_from_log_line(
         "+ mods\\Mod A\\other.txt", sizes,
@@ -246,66 +268,163 @@ def test_7zip_is_primary_and_creates_one_compatible_sidecar(tmp_path):
     assert not (root / "extracted-none" / "mods" / "Mod A").exists()
 
 
-def test_7zip_is_used_when_vortex_staging_root_is_named_game_id(tmp_path):
-    root = tmp_path
-    staging = root / "skyrimse"
+@pytest.mark.parametrize("needed", [{"mod-a"}, set()])
+def test_vortex_profile_import_unpacks_the_mod_files_archive(tmp_path, needed):
+    from mo2_vortex_bridge import collection_transfer, vortex_database, vortex_direct
+
+    source = _create_source(tmp_path / "source")
+    bundle = tmp_path / "list.mvtb"
+    create_bundle(bundle, _test_manifest(), logger=LOGGER)
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=None), \
+         patch("mo2_vortex_bridge.collection_transfer._collection_mod_folder",
+               return_value=(source / "mods" / "Mod A", "Mod A")):
+        packed = attach_collection_mod_files_archive(bundle, "mo2_profile", source, {}, "skyrimse", LOGGER)
+    target = tmp_path / "vortex"
+    target.mkdir()
+    seen = []
+
+    def migrate(_bundle, instance, *_args, **_kwargs):
+        assert (instance / "profiles").is_dir()
+        seen.append({path.name for path in (instance / "mods").rglob("*") if path.is_file()})
+        return {"operation": "x", "modsInProfile": 1}
+
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=None), \
+         patch.object(collection_transfer, "resolve_vortex_user_data_folder", return_value=target), \
+         patch.object(vortex_direct, "plan_collection_vortex_mod_file_refs", return_value=needed), \
+         patch.object(vortex_database, "migrate_mo2_profile_to_vortex_direct_db", side_effect=migrate):
+        collection_transfer.import_bundle_to_vortex_profile(
+            bundle, target, "skyrimse", "New", LOGGER, include_mod_files=True,
+            sidecar_path=packed["modFilesArchive"], temporary_parent=tmp_path)
+    assert seen == [{"über.txt", "readme.txt"} if needed else set()]
+
+
+def _vortex_source(root: Path, folder: str = "skyrimse") -> tuple[Path, Path, Path]:
+    staging = root / folder
     mod_folder = staging / "Mod A"
     (mod_folder / "meshes").mkdir(parents=True)
     (mod_folder / "meshes" / "über.txt").write_bytes(b"vortex payload" * 50)
-
+    # The same folder name again inside the mod must stay untouched.
+    (mod_folder / "skyrimse").mkdir()
+    (mod_folder / "skyrimse" / "x.txt").write_text("x", encoding="utf-8")
     manifest = _test_manifest()
     manifest["source"]["manager"] = "vortex"
     bundle = root / "vortex-collection.mvtb"
     create_bundle(bundle, manifest, logger=LOGGER)
+    return staging, mod_folder, bundle
+
+
+def _pack_vortex(root, staging, mod_folder, bundle, seven_zip="7z.exe", **kwargs):
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=seven_zip), \
+         patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging), \
+         patch("mo2_vortex_bridge.collection_transfer._collection_mod_folder",
+               return_value=(mod_folder, "Mod A")), \
+         patch("os.symlink", side_effect=AssertionError("no link to the mod files may be created")):
+        return attach_collection_mod_files_archive(
+            bundle, "vortex_profile", root, {}, "skyrimse", LOGGER, **kwargs,
+        )
+
+
+VORTEX_MEMBERS = {
+    "mods/Mod A/meshes/über.txt", "mods/Mod A/skyrimse/x.txt", "collection-mod-files.json",
+}
+
+
+def _names(archive_path) -> set[str]:
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        assert archive.testzip() is None
+        return {item.filename for item in archive.infolist() if not item.is_dir()}
+
+
+def test_7zip_renames_a_staging_root_named_game_id_without_any_link(tmp_path):
+    staging, mod_folder, bundle = _vortex_source(tmp_path)
     commands = []
 
     def fake_popen(command, **kwargs):
         commands.append((command, kwargs))
         return _FakeSevenZipProcess(command, **kwargs)
 
-    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value="7z.exe"), \
-         patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging), \
-         patch("mo2_vortex_bridge.collection_transfer._collection_mod_folder",
-               return_value=(mod_folder, "Mod A")), \
-         patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", side_effect=fake_popen):
-        result = attach_collection_mod_files_archive(
-            bundle, "vortex_profile", root, {}, "skyrimse", LOGGER,
-        )
+    with patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", side_effect=fake_popen):
+        result = _pack_vortex(tmp_path, staging, mod_folder, bundle)
 
     assert result["archiveEngine"] == "7zip"
-    assert len(commands) == 1
-    archive_path = Path(result["modFilesArchive"])
-    with zipfile.ZipFile(archive_path, "r") as archive:
-        names = {item.filename for item in archive.infolist() if not item.is_dir()}
-    assert "mods/Mod A/meshes/über.txt" in names
+    # Only 7-Zip itself is started, as an argument list and never through cmd.exe.
+    assert [command[:2] for command, _kwargs in commands] == [["7z.exe", "a"], ["7z.exe", "rn"]]
+    assert Path(commands[0][1]["cwd"]) == staging.parent
     # The archive always uses the portable `mods/` root, never the game ID.
-    assert not any(name.startswith("skyrimse/") for name in names)
-    assert not list(root.glob(".mvtb-collection-7zip-work-*"))
+    assert _names(result["modFilesArchive"]) == VORTEX_MEMBERS
 
 
-def test_windows_mklink_uses_raw_cmd_line_and_preserves_quoted_paths():
-    from unittest.mock import Mock
+@pytest.mark.parametrize("folder", ["skyrimse", "Mods", "My Mods ü", "-odd", "@odd"])
+def test_real_7zip_export_from_any_folder_name_leaves_the_source_untouched(tmp_path, folder):
+    from mo2_vortex_bridge.vortex_files import _find_seven_zip_executable
 
-    completed = Mock(returncode=0, stdout="")
-    with patch("mo2_vortex_bridge.collection_transfer.subprocess.run", return_value=completed) as run, \
-         patch("mo2_vortex_bridge.vortex_files._archive_subprocess_kwargs", return_value={}):
-        result = _run_collection_mklink_junction(
-            r"C:\Windows\System32\cmd.exe",
-            r'mklink /J "C:\Temp Folder\mods" "D:\Game Mods"',
-        )
+    seven_zip = _find_seven_zip_executable()
+    if not seven_zip:
+        pytest.skip("7-Zip is not installed")
+    staging, mod_folder, bundle = _vortex_source(tmp_path, folder)
 
-    assert result is completed
-    args, kwargs = run.call_args
-    # CMD is deliberately given one raw command-line string, not an argv list
-    # that would backslash-escape the embedded path quotes.
-    assert isinstance(args[0], str)
-    assert args[0] == (
-        '"C:\\Windows\\System32\\cmd.exe" /d /s /c '
-        '"mklink /J "C:\\Temp Folder\\mods" "D:\\Game Mods""'
-    )
-    assert "\\\"" not in args[0]
-    assert kwargs["text"] is True
-    assert kwargs["encoding"] == "utf-8"
+    def snapshot():
+        return {str(path): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                for path in [staging, *staging.rglob("*")]}
+
+    before = snapshot()
+    result = _pack_vortex(tmp_path, staging, mod_folder, bundle, seven_zip)
+    assert result["archiveEngine"] == "7zip"
+    assert _names(result["modFilesArchive"]) == VORTEX_MEMBERS
+    assert snapshot() == before
+    assert not [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
+
+
+def test_too_little_disk_space_for_the_rename_falls_back_to_python_zip(tmp_path):
+    from collections import namedtuple
+
+    staging, mod_folder, bundle = _vortex_source(tmp_path)
+    usage = namedtuple("usage", "total used free")(100, 100, 0)
+    with patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", _FakeSevenZipProcess), \
+         patch("mo2_vortex_bridge.collection_transfer.shutil.disk_usage", return_value=usage):
+        result = _pack_vortex(tmp_path, staging, mod_folder, bundle)
+    assert result["archiveEngine"] == "python-zipfile"
+    assert _names(result["modFilesArchive"]) == VORTEX_MEMBERS
+
+
+def test_cancel_during_the_rename_stops_7zip_and_removes_temporary_files(tmp_path):
+    staging, mod_folder, bundle = _vortex_source(tmp_path)
+    renames = []
+
+    class RunningRename:
+        returncode = None
+
+        def __init__(self, command):
+            Path(command[-4] + ".tmp").write_bytes(b"partial")
+            renames.append(self)
+
+        def communicate(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("7z", timeout)
+            return b"", None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(command, **kwargs):
+        return RunningRename(command) if command[1] == "rn" else _FakeSevenZipProcess(command, **kwargs)
+
+    calls = {"count": 0}
+
+    def cancel(_current, _total, _label, _unit="mod_files"):
+        if renames:
+            calls["count"] += 1
+            if calls["count"] >= 3:
+                raise OperationCancelled("user cancelled")
+
+    with patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", side_effect=fake_popen):
+        with pytest.raises(OperationCancelled):
+            _pack_vortex(tmp_path, staging, mod_folder, bundle, progress_callback=cancel)
+    assert renames[0].returncode == -9
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["skyrimse", "vortex-collection.mvtb"]
 
 
 def test_7zip_progress_stream_updates_while_process_is_running(tmp_path):

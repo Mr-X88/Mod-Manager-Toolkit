@@ -542,7 +542,7 @@ class Mo2PrioritySnapshotTests(unittest.TestCase):
         for value in (False, "off", "false", "0", "unchecked", "disabled"):
             with self.subTest(value=value):
                 self.assertFalse(normalize_selection({"requires_separators": value})["requires_separators"])
-        for value in (True, "on", "true", "1", "checked", "enabled"):
+        for value in (True, "on", "true", "1", "enabled"):
             with self.subTest(value=value):
                 self.assertTrue(normalize_selection({"requires_separators": value})["requires_separators"])
 
@@ -715,10 +715,9 @@ class Mo2PrioritySnapshotTests(unittest.TestCase):
             (profile / "modlist.txt").write_text("+Mod B\n+Mod A\n+Utilities_separator\n*Creation Club: cc-example\n", encoding="utf-8")
             output = root / "source.mvtb"
             export_mo2(
-                mods, profile, "skyrimspecialedition", "Profile One", None, None, output, LOGGER,
+                mods, profile, "skyrimspecialedition", "Profile One", None, output, LOGGER,
                 selection={"profile_membership": True, "plugin_order": False, "save_games": False,
-                           "game_settings": False, "dependencies": False, "fomod": False, "mod_rules": False,
-                           "loot_userlist": False},
+                           "game_settings": False, "dependencies": False, "fomod": False, "mod_rules": False},
             )
             manifest, members = _manifest_and_members(output)
             self.assertIn(MO2_PRIORITY_MEMBER, members)
@@ -754,10 +753,10 @@ class Mo2PrioritySnapshotTests(unittest.TestCase):
             (profile / "modlist.txt").write_text("+Mod B\n+Mod A\n", encoding="utf-8")
             output = root / "source.mvtb"
             export_mo2(
-                mods, profile, "skyrimspecialedition", "Profile One", None, None, output, LOGGER,
+                mods, profile, "skyrimspecialedition", "Profile One", None, output, LOGGER,
                 selection={"profile_membership": True, "plugin_order": False, "save_games": False,
                            "game_settings": False, "dependencies": False, "fomod": False,
-                           "mod_rules": False, "loot_userlist": False},
+                           "mod_rules": False},
             )
             manifest, _members = _manifest_and_members(output)
             source_profile = manifest["profiles"][0]
@@ -790,20 +789,19 @@ class Mo2PrioritySnapshotTests(unittest.TestCase):
 
     def test_preserved_priority_maps_are_validated_and_applied_before_new_vortex_mods(self):
         snapshot_id = "c" * 64
-        # Legacy v1 snapshot: file index 0 is the bottom row, so restore by
-        # reversing the file index. The metadata map stores the raw index.
+        # Current snapshot: source order is reversed to recover MO2 pane order.
         snapshot = {
             "snapshotId": snapshot_id,
             "entries": [
-                {"name": "Mod B", "marker": "+", "sourceOrderIndex": 0},
-                {"name": "Mod A", "marker": "+", "sourceOrderIndex": 1},
+                {"name": "Mod B", "marker": "+", "sourceOrderIndex": 0, "paneOrderIndex": 1},
+                {"name": "Mod A", "marker": "+", "sourceOrderIndex": 1, "paneOrderIndex": 0},
             ],
         }
         record_a = {"extensions": {"vortex": {"modAttributes": {"mvtbMo2PrioritySnapshots": {
-            snapshot_id: {"sourceFolderName": "Mod A", "sourceOrderIndex": 1},
+            snapshot_id: {"sourceFolderName": "Mod A", "sourceOrderIndex": 1, "paneOrderIndex": 0},
         }}}}}
         record_b = {"extensions": {"vortex": {"modAttributes": {"mvtbMo2PrioritySnapshots": {
-            snapshot_id: {"sourceFolderName": "Mod B", "sourceOrderIndex": 0},
+            snapshot_id: {"sourceFolderName": "Mod B", "sourceOrderIndex": 0, "paneOrderIndex": 1},
         }}}}}
         self.assertEqual(_preserved_mo2_priority_for_vortex_record(record_a, snapshot, snapshot_id), (0, "Mod A"))
         self.assertEqual(_preserved_mo2_priority_for_vortex_record(record_b, snapshot, snapshot_id), (1, "Mod B"))

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from mo2_vortex_bridge.transfer_gui import _vortex_source_fingerprint
-from mo2_vortex_bridge.vortex_direct import _leveldb_activity_fingerprint, _leveldb_fingerprint
+from mo2_vortex_bridge.vortex_cli import _leveldb_activity_fingerprint, _leveldb_fingerprint
 
 
 class TransferPerformanceOptimizationTests(unittest.TestCase):

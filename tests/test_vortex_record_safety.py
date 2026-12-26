@@ -66,8 +66,18 @@ class VortexRecordSafetyTests(unittest.TestCase):
 
         self.assertEqual(result["type"], "")
 
-    def test_legacy_root_injector_dinput_type_is_preserved(self):
+    def test_legacy_mod_type_string_does_not_replace_current_root_injector_marker(self):
         record = {"id": "root-mod", "name": "Root Mod", "modType": "dinput"}
+
+        result = _build_new_vortex_mod_record(record, "root-mod-key", "skyrimse", 1_700_000_000_000, 0)
+
+        self.assertEqual(result["type"], "")
+
+    def test_current_explicit_root_injector_marker_sets_dinput_type(self):
+        record = {
+            "id": "root-mod", "name": "Root Mod",
+            "extensions": {"rootInjector": {"isRootMod": True}},
+        }
 
         result = _build_new_vortex_mod_record(record, "root-mod-key", "skyrimse", 1_700_000_000_000, 0)
 
@@ -203,7 +213,7 @@ class VortexRecordSafetyTests(unittest.TestCase):
             exe = app_dir / "Vortex.exe"
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"test")
-            staging = app_dir / "profile2" / "skyrimse" / "mods"
+            staging = app_dir / "Instance2" / "skyrimse" / "mods"
 
             with self.assertRaisesRegex(DirectVortexMigrationError, "inside the Vortex application directory"):
                 _validate_staging_folder_outside_vortex_installation(staging, exe, LOGGER)
@@ -259,7 +269,7 @@ class VortexRecordSafetyTests(unittest.TestCase):
             exe = app_dir / "Vortex.exe"
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"test")
-            staging = root / "Vortex" / "Vortex_Data" / "profile2" / "skyrimse" / "mods"
+            staging = root / "Vortex" / "Vortex_Data" / "Instance2" / "skyrimse" / "mods"
             game_dir = root / "Games" / "Skyrim"
             game_dir.mkdir(parents=True)
 
@@ -321,7 +331,7 @@ class VortexRecordSafetyTests(unittest.TestCase):
             app_dir.mkdir(parents=True)
             exe = app_dir / "Vortex.exe"
             exe.write_bytes(b"vortex")
-            user_data = root / "Vortex" / "Vortex_Data" / "profile2"
+            user_data = root / "Vortex" / "Vortex_Data" / "Instance2"
             staging = user_data / "skyrimse" / "mods"
             staging.mkdir(parents=True)
             log_time = datetime.now(tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -380,7 +390,7 @@ class VortexRecordSafetyTests(unittest.TestCase):
             }],
         }
 
-        manifest, _members = vortex_export_to_manifest(export, None, LOGGER)
+        manifest, _members = vortex_export_to_manifest(export, LOGGER)
         mod = manifest["mods"][0]
 
         self.assertIsNone(mod["modType"])
@@ -401,7 +411,7 @@ class VortexRecordSafetyTests(unittest.TestCase):
             }],
         }
 
-        manifest, _members = vortex_export_to_manifest(export, None, LOGGER)
+        manifest, _members = vortex_export_to_manifest(export, LOGGER)
         mod = manifest["mods"][0]
 
         self.assertEqual(mod["modType"], "dinput")

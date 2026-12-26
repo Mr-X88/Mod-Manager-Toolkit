@@ -127,6 +127,11 @@ def test_all_language_catalogues_have_clear_backup_sidecar_labels_and_no_default
         translations = data["translations"]
         assert required.issubset(translations.keys()), path.name
         restore_confirmation = translations["backup_restore_confirm_message"]
+        # Untranslated locales deliberately retain a registered LONGTEXT token
+        # until their human translation is completed. Do not treat that
+        # placeholder as a malformed format string.
+        if not restore_confirmation or restore_confirmation.startswith(("[[LONGTEXT_", "[[UITEXT_")):
+            continue
         assert set(re.findall(r"{([A-Za-z_][A-Za-z0-9_]*)}", restore_confirmation)) == {"mode", "manager", "roots"}, path.name
         assert "additional ZIP" not in restore_confirmation or "selected" in restore_confirmation, path.name
         assert "Zusatz-ZIP" not in restore_confirmation or "auswähl" in restore_confirmation, path.name

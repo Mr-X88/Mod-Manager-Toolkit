@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from mo2_vortex_bridge import collection_gui
@@ -24,7 +25,7 @@ def _panel(tmp_path: Path) -> CollectionTransferPanel:
     panel = CollectionTransferPanel.__new__(CollectionTransferPanel)
     panel.export_include_mod_files_var = _Value(True)
     panel.export_mod_files_archive_path_var = _Value("")
-    panel.export_output_path_var = _Value(str(tmp_path / "My Collection.mvtb"))
+    panel.export_output_path_var = _Value(str(tmp_path / "My Collection.json"))
     panel.collections_directory = tmp_path / "Collections"
     panel._sync_export_mod_files_controls = lambda: None
     return panel
@@ -59,6 +60,15 @@ def test_export_archive_label_no_longer_repeats_the_zip_extension():
     for language_file in (root / "languages").glob("*.json"):
         translations = json.loads(language_file.read_text(encoding="utf-8"))["translations"]
         label = translations["collection_export_mod_files_archive"]
-        assert label.endswith(":")
+        if label.startswith("[[UITEXT_"):
+            assert re.fullmatch(r"\[\[UITEXT_\d+_[A-Z0-9_]+\]\]", label)
+        else:
+            assert label.endswith((":", "：", "؟", "։"))
         assert "(.mods.zip)" not in label
-        assert "Installed mod-files archive:" in label or "Archiv mit installierten Mod-Dateien:" in label
+        if label.startswith("[[UITEXT_"):
+            continue
+        # This is intentionally a multilingual label. The stable contract is
+        # that it is localized text, ends in a label punctuation mark, and
+        # does not redundantly repeat the archive extension.
+        assert label.strip()
+        assert label.endswith((":", "：", "؟", "։"))

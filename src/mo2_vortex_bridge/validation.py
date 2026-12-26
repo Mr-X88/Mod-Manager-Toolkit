@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from . import FORMAT_ID, SCHEMA_VERSION
+from .interchange_schema import validate_interchange_schema_v2
 
 
 class ManifestValidationError(ValueError):
@@ -20,15 +21,30 @@ def _is_nonempty_string(value: Any) -> bool:
 
 
 def validate_manifest(manifest: Any) -> dict[str, Any]:
-    """Validate the supported Phase 1 manifest contract and return it unchanged."""
+    """Validate a canonical Schema 2 manifest and return it unchanged."""
     errors: list[str] = []
     if not isinstance(manifest, dict):
         raise ManifestValidationError(["root must be a JSON object"])
 
     if manifest.get("format") != FORMAT_ID:
         errors.append(f"format must be {FORMAT_ID!r}")
-    if manifest.get("schemaVersion") != SCHEMA_VERSION:
-        errors.append(f"schemaVersion must be {SCHEMA_VERSION!r} for this build")
+    schema_version = manifest.get("schemaVersion")
+    if schema_version != SCHEMA_VERSION:
+        errors.append(f"schemaVersion must be {SCHEMA_VERSION!r}; Schema 1 packages are not supported")
+    schema = manifest.get("interchangeSchema")
+    if not isinstance(schema, dict):
+        errors.append("Schema 2 manifests must contain the canonical interchangeSchema graph")
+        schema = {}
+    projection_fields = (
+        "mods", "archives", "installVariants", "installations", "profiles",
+        "relationships", "plugins", "profileRules", "collections", "sourceMetadata",
+    )
+    duplicated = [field for field in projection_fields if field in manifest]
+    if duplicated:
+        errors.append(
+            "Top-level manager projections are not permitted in a persisted Schema 2 manifest: "
+            + ", ".join(duplicated)
+        )
 
     package = manifest.get("package")
     if not isinstance(package, dict):
@@ -52,13 +68,13 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
             or source.get("manager") not in allowed_sources):
         errors.append(f"source.manager must be one of: {', '.join(sorted(allowed_sources))}")
 
-    mods = manifest.get("mods")
+    mods = schema.get("mods")
     if not isinstance(mods, list):
-        errors.append("mods must be an array")
+        errors.append("interchangeSchema.mods must be an array")
         mods = []
     seen_mod_ids: set[str] = set()
     for index, mod in enumerate(mods):
-        prefix = f"mods[{index}]"
+        prefix = f"interchangeSchema.mods[{index}]"
         if not isinstance(mod, dict):
             errors.append(f"{prefix} must be an object")
             continue
@@ -87,13 +103,13 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
                 if not isinstance(dep, dict) or not _is_nonempty_string(dep.get("modRef")):
                     errors.append(f"{prefix}.dependencies[{dep_index}].modRef must be a non-empty string")
 
-    profiles = manifest.get("profiles")
+    profiles = schema.get("profiles")
     if not isinstance(profiles, list):
-        errors.append("profiles must be an array")
+        errors.append("interchangeSchema.profiles must be an array")
         profiles = []
     seen_profile_ids: set[str] = set()
     for index, profile in enumerate(profiles):
-        prefix = f"profiles[{index}]"
+        prefix = f"interchangeSchema.profiles[{index}]"
         if not isinstance(profile, dict):
             errors.append(f"{prefix} must be an object")
             continue
@@ -109,7 +125,10 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         if (not isinstance(profile.get("manager"), str)
                 or profile.get("manager") not in {"mo2", "vortex", "neutral"}):
             errors.append(f"{prefix}.manager must be 'mo2', 'vortex' or 'neutral'")
-        entries = profile.get("mods", [])
+        if "mods" not in profile:
+            errors.append(f"{prefix}.mods is required and must be an array")
+            continue
+        entries = profile.get("mods")
         if not isinstance(entries, list):
             errors.append(f"{prefix}.mods must be an array")
             continue
@@ -122,6 +141,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     # Cross-reference validation is intentionally conservative: dependencies may
     # reference an external/unlisted prerequisite, which is recorded as a missing
     # dependency rather than making the package invalid.
+    errors.extend(validate_interchange_schema_v2(manifest))
     if errors:
         raise ManifestValidationError(errors)
     return manifest

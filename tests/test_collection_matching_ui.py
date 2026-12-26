@@ -26,29 +26,26 @@ def _settings_file(monkeypatch, tmp_path, initial):
     return settings_path
 
 
-def test_collections_migrates_former_shared_matching_rows_once(monkeypatch, tmp_path):
-    settings_path = _settings_file(monkeypatch, tmp_path, {
-        "mo2_matching_rows": [["name", "version"], ["archive_filename" ]],
-        "mo2_matching_rows_migration_version": 1,
-    })
-
-    rows, migrated = transfer_gui._load_saved_collection_matching_rows_with_info()
-
-    assert migrated is True
-    assert rows == [["name", "version"], ["archive_filename"]]
-    saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert saved["collections_matching_rows"] == rows
-    assert saved["collections_matching_rows_migration_version"] == 1
-
-
-def test_collections_matching_rows_are_independent_after_migration(monkeypatch, tmp_path):
+def test_collections_does_not_import_profile_transfer_matching_rows(monkeypatch, tmp_path):
     settings_path = _settings_file(monkeypatch, tmp_path, {
         "mo2_matching_rows": [["name", "version"], ["archive_filename"]],
-        "mo2_matching_rows_migration_version": 1,
+    })
+
+    rows = transfer_gui._load_saved_collection_matching_rows()
+
+    assert rows == [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert "collections_matching_rows" not in saved
+    assert "collections_matching_rows_migration_version" not in saved
+
+
+def test_collections_matching_rows_are_independent(monkeypatch, tmp_path):
+    settings_path = _settings_file(monkeypatch, tmp_path, {
+        "mo2_matching_rows": [["name", "version"], ["archive_filename"]],
     })
 
     collection_rows = transfer_gui._load_saved_collection_matching_rows()
-    collection_rows = [["file_id"], ["vortex_mod_id"]]
+    collection_rows = [["file_id"], ["archive_filename"]]
     transfer_gui._save_collection_matching_rows(collection_rows)
     transfer_gui._save_matching_rows([["nexus_mod_id"], ["archive_filename"]])
 
@@ -60,9 +57,7 @@ def test_collections_matching_rows_are_independent_after_migration(monkeypatch, 
 def test_collection_matching_add_and_remove_rows_use_only_collection_setting(monkeypatch, tmp_path):
     settings_path = _settings_file(monkeypatch, tmp_path, {
         "mo2_matching_rows": [["nexus_mod_id"]],
-        "mo2_matching_rows_migration_version": 1,
         "collections_matching_rows": [["name", "version"], ["archive_filename"]],
-        "collections_matching_rows_migration_version": 1,
     })
     panel = _panel()
     panel.matching_rows = transfer_gui._load_saved_collection_matching_rows()
@@ -72,9 +67,7 @@ def test_collection_matching_add_and_remove_rows_use_only_collection_setting(mon
     panel._remove_collection_matching_box(0, 2)
 
     saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert saved["collections_matching_rows"] == [
-        ["name", "version"], ["archive_filename"], ["nexus_mod_id"]
-    ]
+    assert saved["collections_matching_rows"] == [["name", "version"], ["archive_filename"], ["archive_hash"]]
     assert saved["mo2_matching_rows"] == [["nexus_mod_id"]]
     panel._render_collection_matching_rows.assert_called()
 
@@ -82,9 +75,7 @@ def test_collection_matching_add_and_remove_rows_use_only_collection_setting(mon
 def test_returning_to_collections_refreshes_its_own_rows_not_profile_transfer(monkeypatch, tmp_path):
     settings_path = _settings_file(monkeypatch, tmp_path, {
         "mo2_matching_rows": [["nexus_mod_id"]],
-        "mo2_matching_rows_migration_version": 1,
         "collections_matching_rows": [["file_id"], ["archive_filename"]],
-        "collections_matching_rows_migration_version": 1,
     })
     panel = _panel()
     panel.matching_rows = [["name"]]
@@ -102,15 +93,33 @@ def test_returning_to_collections_refreshes_its_own_rows_not_profile_transfer(mo
 def test_collection_import_gets_a_copy_of_its_own_saved_matching_rows(monkeypatch, tmp_path):
     _settings_file(monkeypatch, tmp_path, {
         "mo2_matching_rows": [["nexus_mod_id"]],
-        "mo2_matching_rows_migration_version": 1,
         "collections_matching_rows": [["name", "version"], ["file_id"]],
-        "collections_matching_rows_migration_version": 1,
     })
     panel = _panel()
     panel.matching_rows = transfer_gui._load_saved_collection_matching_rows()
     rows_for_import = [list(row) for row in panel.matching_rows]
-    rows_for_import[0][0] = "vortex_mod_id"
+    rows_for_import[0][0] = "archive_filename"
 
     assert panel.matching_rows == [["name", "version"], ["file_id"]]
     assert transfer_gui._load_saved_collection_matching_rows() == panel.matching_rows
     assert transfer_gui._load_saved_matching_rows() == [["nexus_mod_id"]]
+
+
+def test_current_matching_defaults_are_size_aware_without_migration(monkeypatch, tmp_path):
+    settings_path = _settings_file(monkeypatch, tmp_path, {})
+    expected = [["file_id", "nexus_mod_id"], ["archive_filename", "archive_file_size"], ["name", "version"]]
+
+    assert transfer_gui._load_saved_matching_rows() == expected
+    assert transfer_gui._load_saved_collection_matching_rows() == expected
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {}
+
+
+def test_custom_current_matching_rows_are_preserved(monkeypatch, tmp_path):
+    custom = [["name"], ["archive_hash", "archive_filename"]]
+    _settings_file(monkeypatch, tmp_path, {
+        "mo2_matching_rows": custom,
+        "collections_matching_rows": custom,
+    })
+
+    assert transfer_gui._load_saved_matching_rows() == custom
+    assert transfer_gui._load_saved_collection_matching_rows() == custom

@@ -4,6 +4,21 @@
 from __future__ import annotations
 
 import os
+import sys
+import threading
+import weakref
+
+_thread_state = threading.local()
+
+
+def keep_ui_responsive(interval: float = 0.0005) -> None:
+    """Let the Tk thread take over quickly while a worker runs Python code.
+
+    With Python's default of 5 ms the window needs up to one full interval for
+    every single event, so a calculating worker thread freezes the UI. On
+    Windows 1 ms is still too long because of the timer resolution.
+    """
+    sys.setswitchinterval(min(interval, sys.getswitchinterval()))
 
 
 def lower_current_thread_priority() -> bool:
@@ -42,3 +57,27 @@ def check_cancelled(cancel_event: object | None) -> None:
     is_set = getattr(cancel_event, "is_set", None)
     if callable(is_set) and is_set():
         raise OperationCancelled("Operation cancelled by user.")
+
+
+def set_thread_cancel_event(cancel_event: object | None) -> None:
+    """Remember the Cancel button's event for long calculations in this thread.
+
+    Only a weak reference is kept: the event ends with its operation and can
+    never cancel a later one.
+    """
+    try:
+        reference = None if cancel_event is None else weakref.ref(cancel_event)
+    except TypeError:  # a stand-in without weak reference support
+        reference = lambda: cancel_event  # noqa: E731
+    _thread_state.cancel_event = reference
+
+
+def thread_cancel_event() -> object | None:
+    """Return the Cancel button's event of this thread, to hand it to helper threads."""
+    reference = getattr(_thread_state, "cancel_event", None)
+    return None if reference is None else reference()
+
+
+def check_thread_cancelled() -> None:
+    """Raise :class:`OperationCancelled` when this worker's operation was cancelled."""
+    check_cancelled(thread_cancel_event())

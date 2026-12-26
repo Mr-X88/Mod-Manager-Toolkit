@@ -111,10 +111,7 @@ class VortexStorageKeyCollisionTests(unittest.TestCase):
 
         context = ModMatchingContext([["name", "version"]], logging.getLogger("test.no-nexus-fallback"), game_id="skyrimse")
         source = {"name": "Common Display Name", "version": "1.0", "identifiers": {"nexusModId": "100"}}
-        context.add_target(
-            "different-nexus-id", {"attributes": {"modId": "200"}},
-            name_aliases=["Other Name"], version="1.0", nexus_mod_id="200", game_id="skyrimse",
-        )
+        context.add_target('different-nexus-id', {'attributes': {'modId': '200'}}, name_aliases=['Other Name'], version='1.0', nexus_mod_id='200', game_id='skyrimse', archive_file_metadata={'fileName': None, 'format': None, 'sizeBytes': None})
         self.assertEqual(context.find_candidates_across_rows(source), [])
         self.assertFalse(context.last_ambiguous)
         self.assertEqual(context.last_outcome, "no_configured_matching_row")
@@ -127,16 +124,8 @@ class VortexStorageKeyCollisionTests(unittest.TestCase):
             [["name", "version"], ["archive_filename"]],
             logging.getLogger("test.all-matching-or-rows"), game_id="skyrimse",
         )
-        context.add_target(
-            "name-version-candidate", {"id": "name-version-candidate"},
-            name_aliases=[source["name"]], version=source["version"],
-            archive_file_name="not-the-source-archive.7z", game_id="skyrimse",
-        )
-        context.add_target(
-            "archive-candidate", {"id": "archive-candidate"},
-            name_aliases=["Different package"], version="9.9",
-            archive_file_name=source["archive"]["fileName"], game_id="skyrimse",
-        )
+        context.add_target('name-version-candidate', {'id': 'name-version-candidate'}, name_aliases=[source['name']], version=source['version'], game_id='skyrimse', archive_file_metadata={'fileName': 'not-the-source-archive.7z', 'format': None, 'sizeBytes': None})
+        context.add_target('archive-candidate', {'id': 'archive-candidate'}, name_aliases=['Different package'], version='9.9', game_id='skyrimse', archive_file_metadata={'fileName': source['archive']['fileName'], 'format': None, 'sizeBytes': None})
 
         self.assertEqual(context.find_candidates_across_rows(source), [])
         self.assertTrue(context.last_ambiguous)
@@ -384,11 +373,10 @@ class VortexStorageKeyCollisionTests(unittest.TestCase):
         friendly_key = "(UI Mods) Quick inventory - ESL-47165-193606-1.1"
         existing = {base_key: {}, friendly_key: {}}
 
-        key, fingerprint, owner = vortex_direct._allocate_vortex_mod_storage_key(
+        key, fingerprint = vortex_direct._allocate_vortex_mod_storage_key(
             record, base_key, existing, {},
         )
 
-        self.assertIsNone(owner)
         self.assertIsNotNone(fingerprint)
         self.assertNotIn(key, existing)
         self.assertIn("--mvtb-", key)
@@ -409,13 +397,12 @@ class VortexStorageKeyCollisionTests(unittest.TestCase):
         new_mods = {allocated_key: {"attributes": {"mvtbStorageKeyFingerprint": fingerprint}}}
         existing = {base_key: {}, friendly_key: {}}
 
-        key, actual_fingerprint, owner = vortex_direct._allocate_vortex_mod_storage_key(
+        key, actual_fingerprint = vortex_direct._allocate_vortex_mod_storage_key(
             record, base_key, existing, new_mods,
         )
 
         self.assertNotEqual(key, allocated_key)
         self.assertEqual(actual_fingerprint, fingerprint)
-        self.assertIsNone(owner)
         self.assertNotIn(key, existing)
         self.assertNotIn(key, new_mods)
 
@@ -426,26 +413,24 @@ class VortexStorageKeyCollisionTests(unittest.TestCase):
         friendly_key = "(UI Mods) Quick inventory - ESL-47165-193606-1.1"
         existing = {base_key: {}, friendly_key: {}}
 
-        first_key, first_fp, _ = vortex_direct._allocate_vortex_mod_storage_key(first, base_key, existing, {})
+        first_key, first_fp = vortex_direct._allocate_vortex_mod_storage_key(first, base_key, existing, {})
         first_record = {"attributes": {"mvtbStorageKeyFingerprint": first_fp}}
-        second_key, second_fp, owner = vortex_direct._allocate_vortex_mod_storage_key(
+        second_key, second_fp = vortex_direct._allocate_vortex_mod_storage_key(
             second, base_key, existing, {first_key: first_record},
         )
 
         self.assertNotEqual(first_fp, second_fp)
         self.assertNotEqual(first_key, second_key)
         self.assertNotIn(second_key, existing)
-        self.assertIsNone(owner)
 
     def test_existing_unregistered_folder_is_reserved_not_adopted(self):
         record = self._record()
         base_key = vortex_direct._vortex_mod_storage_key(record)
-        key, fingerprint, owner = vortex_direct._allocate_vortex_mod_storage_key(
+        key, fingerprint = vortex_direct._allocate_vortex_mod_storage_key(
             record, base_key, {}, {}, reserved_keys={base_key},
         )
         self.assertNotEqual(key, base_key)
         self.assertIsNotNone(fingerprint)
-        self.assertIsNone(owner)
 
     def test_profile_preparation_handles_real_mod_storage_key_collision_without_overwrite(self):
         record = self._record()

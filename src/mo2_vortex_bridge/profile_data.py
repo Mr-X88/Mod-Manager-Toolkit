@@ -23,6 +23,16 @@ import importlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .plugin_order_adapters import (
+    MORROWIND_BACKEND, MORROWIND_ORDER_MEMBER,
+    apply_mo2_morrowind_filetime_order, build_morrowind_entries, decode_morrowind_order_payload,
+    encode_morrowind_order_payload, normalize_morrowind_entries,
+    parse_morrowind_ini_game_files, parse_morrowind_loadorder_text,
+    plugin_backend_for_game, replace_morrowind_ini_game_files,
+    vortex_loadorder_for_morrowind, vortex_profile_loadorder,
+    read_safe_morrowind_ini,
+)
+
 PROFILE_DATA_EXTENSION = "transferBridge"
 MO2_PRIORITY_MEMBER = "profile-data/mo2-priority/snapshot.json"
 MO2_PRIORITY_RELATIVE_PATH = PurePosixPath("mvtb/mo2-priority.json")
@@ -39,19 +49,6 @@ _GAME_DOCUMENTS_NAMES: dict[str, tuple[str, ...]] = {
     "oblivion": ("Oblivion",),
     "starfield": ("Starfield",),
 }
-
-_LOOT_GAME_NAMES: dict[str, tuple[str, ...]] = {
-    "skyrimse": ("skyrim special edition", "skyrimspecialedition", "skyrimse"),
-    "skyrimspecialedition": ("skyrim special edition", "skyrimspecialedition", "skyrimse"),
-    "skyrimvr": ("skyrim vr", "skyrimvr"),
-    "skyrim": ("skyrim",),
-    "fallout4": ("fallout 4", "fallout4"),
-    "falloutnv": ("fallout new vegas", "falloutnv", "new vegas"),
-    "fallout3": ("fallout 3", "fallout3"),
-    "oblivion": ("oblivion",),
-    "starfield": ("starfield",),
-}
-
 
 def _truth(value: Any) -> bool:
     if isinstance(value, bool):
@@ -162,40 +159,6 @@ def _collect_top_level_game_inis(profile_dir: Path, logger: logging.Logger) -> d
 
 
 
-def selected_loot_userlist_member(
-    manifest: dict[str, Any], members: dict[str, bytes],
-) -> str | None:
-    """Return the selected, integrity-checked LOOT userlist bundle member.
-
-    LOOT rules are an independent profile-data category. They are not used to
-    reconstruct ``plugins.txt`` or ``loadorder.txt``; those files carry the
-    source profile's computed plugin activation and order directly.
-    """
-    extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
-    selection = extensions.get("transferSelection") if isinstance(extensions.get("transferSelection"), dict) else {}
-    if not selection.get("loot_userlist", True):
-        return None
-    loot = extensions.get("loot") if isinstance(extensions.get("loot"), dict) else {}
-    member = loot.get("userlistMember")
-    if member is None:
-        return None
-    if (not isinstance(member, str) or not member or "\\" in member
-            or member.startswith("/") or ":" in member.split("/", 1)[0]
-            or any(part in {"", ".", ".."} for part in member.split("/"))):
-        raise ValueError(f"Bundle declares an unsafe LOOT member path: {member!r}")
-    if member != "loot/userlist.yaml":
-        raise ValueError(f"Bundle declares an unsupported LOOT payload location: {member!r}")
-    if member not in members:
-        raise ValueError(f"Bundle manifest references a missing selected LOOT file: {member}")
-    payload = members[member]
-    if not isinstance(payload, (bytes, bytearray)):
-        raise ValueError(f"Selected LOOT payload has an invalid type: {member}")
-    expected = loot.get("sha256")
-    if expected:
-        actual = hashlib.sha256(bytes(payload)).hexdigest()
-        if not isinstance(expected, str) or actual.casefold() != expected.casefold():
-            raise ValueError(f"LOOT userlist SHA-256 verification failed: {member}")
-    return member
 
 def _member_relative(member: Any, prefix: str) -> PurePosixPath:
     if not isinstance(member, str) or not member.startswith(prefix + "/"):
@@ -268,7 +231,7 @@ def validate_profile_payload_members(
         seen_names: set[str] = set()
         for member in raw_plugin_files:
             relative = _member_relative(member, plugin_prefix)
-            if len(relative.parts) != 1 or relative.name.casefold() not in {"plugins.txt", "loadorder.txt"}:
+            if len(relative.parts) != 1 or relative.name.casefold() not in {"plugins.txt", "loadorder.txt", "morrowind-loadorder.json"}:
                 raise ValueError(f"Unsupported Vortex profile plugin-order file: {member}")
             name_key = relative.name.casefold()
             if member in seen_members or name_key in seen_names:
@@ -283,9 +246,11 @@ def validate_profile_payload_members(
     elif raw_plugin_files:
         raise ValueError("Profile bundle lists pluginOrderFiles but plugin_order is disabled.")
     declared_plugin_files = set(raw_plugin_files)
+    # A Collection package still contains the files of an option that was
+    # switched off for the import; they are simply not used.
     extra_plugin_files = [
         name for name in members
-        if isinstance(name, str) and name.startswith(plugin_prefix + "/") and name not in declared_plugin_files
+        if selection.get("plugin_order", True) and isinstance(name, str) and name.startswith(plugin_prefix + "/") and name not in declared_plugin_files
     ]
     if extra_plugin_files:
         raise ValueError(
@@ -312,7 +277,8 @@ def validate_profile_payload_members(
     elif raw_priority_files:
         raise ValueError("Profile bundle lists MO2 priority data but profile_membership is disabled.")
     declared_priority_files = set(raw_priority_files)
-    extra_priority_files = [name for name in members if isinstance(name, str)
+    extra_priority_files = [name for name in members
+                            if selection.get("profile_membership", True) and isinstance(name, str)
                             and name.startswith(priority_prefix + "/") and name not in declared_priority_files]
     if extra_priority_files:
         raise ValueError("Profile bundle contains unlisted MO2 priority data: " + ", ".join(sorted(extra_priority_files)[:5]))
@@ -460,11 +426,9 @@ def read_mo2_priority_snapshot(payload: bytes) -> dict[str, Any] | None:
         value = json.loads(bytes(payload).decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
-    if (not isinstance(value, dict) or value.get("schemaVersion") not in {1, 2}
-            or value.get("manager") != "mo2"):
-        return None
-    if (value.get("schemaVersion") == 2
-            and value.get("orderSemantics") != "mo2_modlist_file_order_reversed_from_left_pane"):
+    if (not isinstance(value, dict) or value.get("schemaVersion") != 2
+            or value.get("manager") != "mo2"
+            or value.get("orderSemantics") != "mo2_modlist_file_order_reversed_from_left_pane"):
         return None
     if not isinstance(value.get("snapshotId"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["snapshotId"]):
         return None
@@ -493,12 +457,11 @@ def read_mo2_priority_snapshot(payload: bytes) -> dict[str, Any] | None:
             return None
         if entry.get("sourceOrderIndex") != index:
             return None
-        if value.get("schemaVersion") == 2:
-            expected_pane_order = len(entries) - 1 - index
-            pane_order = entry.get("paneOrderIndex")
-            if (not isinstance(pane_order, int) or isinstance(pane_order, bool)
-                    or pane_order != expected_pane_order):
-                return None
+        expected_pane_order = len(entries) - 1 - index
+        pane_order = entry.get("paneOrderIndex")
+        if (not isinstance(pane_order, int) or isinstance(pane_order, bool)
+                or pane_order != expected_pane_order):
+            return None
         if not isinstance(entry.get("sourceLineIndex"), int) or isinstance(entry.get("sourceLineIndex"), bool) or entry["sourceLineIndex"] < 0:
             return None
         if entry.get("enabled") is not (marker == "+"):
@@ -507,11 +470,7 @@ def read_mo2_priority_snapshot(payload: bytes) -> dict[str, Any] | None:
             "foreign" if marker == "*"
             else ("separator" if name.casefold().endswith("_separator") else "mod")
         )
-        # Read legacy Bridge snapshots produced before the native MO2 marker
-        # distinction was corrected. New snapshots always use "foreign" for *.
-        if entry.get("kind") != expected_kind and not (
-            marker == "*" and entry.get("kind") == "separator"
-        ):
+        if entry.get("kind") != expected_kind:
             return None
         key = name.casefold()
         if key in seen:
@@ -524,7 +483,8 @@ def read_mo2_priority_snapshot(payload: bytes) -> dict[str, Any] | None:
 
 def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
                                 selection: dict[str, bool],
-                                logger: logging.Logger) -> tuple[dict[str, Any], dict[str, bytes]]:
+                                logger: logging.Logger, *,
+                                game_root: Path | None = None) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Capture only profile-local MO2 saves/INIs selected by the user."""
     parser = _read_profile_ini(profile_dir)
     general = parser["General"] if parser.has_section("General") else {}
@@ -549,10 +509,69 @@ def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
     else:
         logger.info("MO2 profile priority snapshot excluded because profile membership was not selected: %s", profile_dir.name)
 
-    # MO2 stores plugin activation and order in the selected profile folder.
-    # Capture the native files byte-for-byte so every cross-manager direction
-    # transfers profile state directly rather than reconstructing it from LOOT.
-    if selection.get("plugin_order", True):
+    # Standard Bethesda titles use profile-local plugins.txt/loadorder.txt.
+    # Morrowind has its own model: the complete order is MO2's profile
+    # loadorder.txt; activation is the [Game Files] section of the effective
+    # Morrowind.ini (profile-local when LocalSettings is enabled, otherwise
+    # from the explicitly resolved game root). Never infer activation when
+    # neither source is available.
+    is_morrowind = str(game_id or "").strip().casefold() == "morrowind"
+    plugin_order_unsupported_reason = None
+    if selection.get("plugin_order", True) and is_morrowind:
+        loadorder_path = profile_dir / "loadorder.txt"
+        order_names: list[str] = []
+        if loadorder_path.exists():
+            if not _is_safe_file(loadorder_path):
+                raise ValueError(f"MO2 Morrowind loadorder.txt is not a regular, safe file: {loadorder_path}")
+            try:
+                order_names = parse_morrowind_loadorder_text(loadorder_path.read_bytes())
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Could not read the selected MO2 Morrowind loadorder completely: {exc}") from exc
+        else:
+            logger.warning("MO2 Morrowind profile has no loadorder.txt; full plugin order is unavailable: %s", profile_dir)
+
+        ini_path = profile_dir / "Morrowind.ini" if local_settings else None
+        if ini_path is None and game_root is not None:
+            ini_path = Path(game_root).expanduser() / "Morrowind.ini"
+        elif ini_path is None:
+            # A profile may contain a private INI even if an old settings.ini
+            # flag is stale. Treat the actual profile-owned file as stronger
+            # evidence, just as the generic game-settings capture does.
+            candidate = profile_dir / "Morrowind.ini"
+            if candidate.exists():
+                ini_path = candidate
+        ini_payload = read_safe_morrowind_ini(ini_path) if ini_path is not None else None
+        active_names: list[str] | None = None
+        if ini_payload is not None:
+            active_names = parse_morrowind_ini_game_files(ini_payload)
+            if not local_settings:
+                # The source INI was global, but the portable target profile
+                # will receive its own copy so its activation remains isolated.
+                local_settings = True
+                logger.info("Captured MO2 Morrowind game-root Morrowind.ini and will restore it as profile-local settings.")
+        if order_names:
+            entries = build_morrowind_entries(order_names, active_names)
+            plugin_files[MORROWIND_ORDER_MEMBER] = encode_morrowind_order_payload(
+                entries, source=("mo2_profile_loadorder+profile_ini" if active_names is not None
+                                 else "mo2_profile_loadorder_activation_unknown"),
+                game_ini_payload=(ini_payload if selection.get("game_settings", True) else None),
+            )
+            logger.info(
+                "Captured MO2 Morrowind plugin order: entries=%d activation=%s order_source=profile/loadorder.txt ini=%s",
+                len(entries), "known" if active_names is not None else "unknown", str(ini_path) if ini_path else "unavailable",
+            )
+        if not order_names:
+            plugin_order_unsupported_reason = (
+                "Morrowind plugin order could not be captured because the selected MO2 profile has no readable "
+                "loadorder.txt. MMT will not infer the virtual plugin order from physical mod folders."
+            )
+        elif active_names is None:
+            plugin_order_unsupported_reason = (
+                "Morrowind plugin order was captured, but activation remains unknown because the effective "
+                "Morrowind.ini [Game Files] could not be resolved. Enable MO2 LocalSettings or provide the "
+                "selected game's installation directory to the source export."
+            )
+    elif selection.get("plugin_order", True):
         for filename in ("plugins.txt", "loadorder.txt"):
             file_path = profile_dir / filename
             if not file_path.exists():
@@ -602,6 +621,12 @@ def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
 
     if selection.get("game_settings", True):
         game_files = _collect_top_level_game_inis(profile_dir, logger)
+        if is_morrowind:
+            # The native Morrowind.ini is embedded in the dedicated adapter
+            # sidecar so plugin activation travels with plugin_order selection,
+            # independently of the general game-settings checkbox.
+            game_files = {member: payload for member, payload in game_files.items()
+                          if PurePosixPath(member).name.casefold() != "morrowind.ini"}
         if game_files and not local_settings:
             # Presence of profile-local game INIs proves that this profile has
             # its own settings, even if settings.ini has an outdated flag.
@@ -623,10 +648,10 @@ def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
         "pluginOrderFiles": sorted(plugin_files, key=str.casefold),
         "mo2PriorityFiles": sorted(priority_files, key=str.casefold),
         "mo2PrioritySnapshotId": priority_snapshot.get("snapshotId") if priority_snapshot else None,
-        "sourceManager": "mo2",
-        "sourceProfile": profile_dir.name,
-        "gameId": str(game_id or ""),
+        "pluginOrderBackend": plugin_backend_for_game(game_id),
     }
+    if plugin_order_unsupported_reason:
+        metadata["pluginOrderUnsupportedReason"] = plugin_order_unsupported_reason
     return metadata, {**plugin_files, **priority_files, **save_files, **game_files}
 
 
@@ -860,8 +885,8 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
 
     For Bethesda games Vortex keeps profile-specific ``plugins.txt`` and
     ``loadorder.txt`` beside the profile's INI files. These are the actual
-    profile files to transfer to MO2; a global LOOT userlist is not a
-    substitute for the computed profile load order.
+    profile files to transfer to MO2. The captured files remain the
+    authoritative profile-specific plugin activation and load order.
     """
     profile_dir = user_data / game_id / "profiles" / profile_id
     source_local_saves = _truth(features.get("local_saves"))
@@ -894,7 +919,55 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
     else:
         implicit_plugin_names, implicit_plugin_source = [], "not_selected"
 
-    if selection.get("plugin_order", True):
+    is_morrowind = str(game_id or "").strip().casefold() == "morrowind"
+    plugin_order_unsupported_reason = None
+    morrowind_game_settings_unsupported_reason = None
+    if selection.get("plugin_order", True) and is_morrowind:
+        profile_loadorder = vortex_profile_loadorder(state, profile_id)
+        if profile_loadorder is None:
+            plugin_order_unsupported_reason = (
+                "The selected Vortex Morrowind profile has no readable persistent.loadOrder[profileId] "
+                "record. MMT will not substitute the active profile's Morrowind.ini or generic profile files."
+            )
+            logger.warning("Vortex Morrowind profile order is unavailable for profileId=%s", profile_id)
+        else:
+            entries = normalize_morrowind_entries(profile_loadorder)
+            activation_known = all(isinstance(item.get("enabled"), bool) for item in entries)
+            base_ini: bytes | None = None
+            game_root: Path | None = None
+            try:
+                from .root_injector import resolve_vortex_game_root
+                game_root = resolve_vortex_game_root(state or {}, game_id)
+                if game_root is not None:
+                    base_ini = read_safe_morrowind_ini(game_root / "Morrowind.ini")
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read the Vortex Morrowind game INI; a Game Files-only profile INI will be generated: %s", exc)
+            # Keep the actual source INI as the optional game-settings payload.
+            # Do not synthesize a Game-Files-only INI when the Vortex game root
+            # cannot be read; the target needs a complete INI base to preserve
+            # unrelated settings when it materializes activation.
+            plugin_files[MORROWIND_ORDER_MEMBER] = encode_morrowind_order_payload(
+                entries, source="vortex_persistent.loadOrder[profileId]",
+                game_ini_payload=(base_ini if selection.get("game_settings", True) else None),
+            )
+            logger.info(
+                "Captured Vortex Morrowind profile load order from Redux state: profileId=%s entries=%d activation=%s game_ini_base=%s",
+                profile_id, len(entries), "known" if activation_known else "unknown",
+                "game_root/Morrowind.ini" if base_ini is not None else "unavailable",
+            )
+            if not activation_known:
+                plugin_order_unsupported_reason = (
+                    "The selected Vortex Morrowind profile order was captured, but at least one entry has no "
+                    "boolean enabled state. Activation was not inferred."
+                )
+            elif base_ini is None and selection.get("game_settings", True):
+                morrowind_game_settings_unsupported_reason = (
+                    "The selected Vortex profile's Redux load order contains activation states, but the game-root "
+                    "Morrowind.ini could not be read for the optional game-settings payload. The plugin activation "
+                    "states remain available in the adapter sidecar; no partial INI was generated."
+                )
+                logger.warning("Vortex Morrowind game settings were not captured because the game-root Morrowind.ini was unavailable; plugin activation remains in the selected profile Redux array.")
+    elif selection.get("plugin_order", True):
         for filename in ("plugins.txt", "loadorder.txt"):
             file_path = profile_dir / filename
             if not file_path.exists():
@@ -975,13 +1048,13 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
         "pluginOrderFiles": sorted(plugin_files, key=str.casefold),
         "mo2PriorityFiles": sorted(priority_files, key=str.casefold),
         "mo2PrioritySnapshotId": priority_snapshot_id,
-        "sourceManager": "vortex",
-        "sourceProfile": str(profile_id),
-        "gameId": str(game_id),
-        "gameName": str(game_name or game_id),
         "implicitPluginNames": implicit_plugin_names,
-        "implicitPluginSource": implicit_plugin_source,
+        "pluginOrderBackend": plugin_backend_for_game(game_id),
     }
+    if plugin_order_unsupported_reason:
+        metadata["pluginOrderUnsupportedReason"] = plugin_order_unsupported_reason
+    if morrowind_game_settings_unsupported_reason:
+        metadata["gameSettingsUnsupportedReason"] = morrowind_game_settings_unsupported_reason
     return metadata, {**plugin_files, **priority_files, **save_files, **game_files}
 
 
@@ -1115,8 +1188,41 @@ def _decode_plugin_text(payload: bytes | str, label: str) -> str:
     except UnicodeDecodeError as exc:
         raise ValueError(f"{label} is not valid UTF-8: {exc}") from exc
 
-def _parse_bethesda_plugins_text(payload: bytes | str, label: str) -> tuple[list[str], dict[str, bool]]:
-    """Read Bethesda plugins.txt: leading '*' means enabled, no marker means disabled."""
+def _vortex_plugins_txt_format(game_id: str | None) -> str:
+    """Resolve Vortex's native plugin format through the shared game registry.
+
+    ``None`` retains the historical explicit-marker compatibility default for
+    old manifests that predate a stored game identity. A present but unknown
+    game ID is never guessed. Morrowind is intentionally routed to its own
+    INI/File-Time backend, not through this text-file parser.
+    """
+    key = str(game_id or "").strip().casefold()
+    if not key:
+        return "fallout4"
+    backend = plugin_backend_for_game(key)
+    if backend == MORROWIND_BACKEND:
+        return "morrowind_game_files"
+    if backend == "classic_plugins_txt_filetime":
+        return "original"
+    if backend == "bethesda_explicit_marker":
+        return "fallout4"
+    return "unknown"
+
+
+def _parse_bethesda_plugins_text(
+    payload: bytes | str,
+    label: str,
+    *,
+    format: str = "fallout4",
+) -> tuple[list[str], dict[str, bool]]:
+    """Parse Bethesda ``plugins.txt`` using its manager/game-specific format.
+
+    In the Fallout 4 format, ``*`` marks enabled and an unmarked entry is
+    disabled. In the original Vortex format, bare entries are enabled and
+    disabled plugins are absent. An explicit ``-`` marker is always treated
+    as disabled. The default remains the explicit-marker convention for MO2
+    files and generated/read-back files.
+    """
     text = _decode_plugin_text(payload, label)
     names: list[str] = []
     states: dict[str, bool] = {}
@@ -1130,7 +1236,7 @@ def _parse_bethesda_plugins_text(payload: bytes | str, label: str) -> tuple[list
         if not name.casefold().endswith(_BETHESDA_PLUGIN_SUFFIXES):
             continue
         key = _plugin_name_key(name)
-        enabled = marker == "*"
+        enabled = marker == "*" or (not marker and str(format or "").casefold() == "original")
         if key in states:
             if states[key] != enabled:
                 raise ValueError(
@@ -1154,6 +1260,17 @@ def _normalize_mo2_plugins_for_vortex(
     MO2 uses explicit '*' activation markers there, so disabled entries must
     remain unmarked rather than being activated by assumption.
     """
+    target_format = _vortex_plugins_txt_format(game_id)
+    if target_format == "morrowind_game_files":
+        raise ValueError(
+            "Morrowind plugin order is stored in Morrowind.ini [Game Files] and Data Files timestamps, "
+            "not in a profile-local plugins.txt file."
+        )
+    if target_format == "unknown":
+        raise ValueError(
+            f"No verified Vortex plugins.txt target format is registered for game {game_id!r}; "
+            "plugin activation must not be guessed."
+        )
     original_bytes = bytes(payload) if isinstance(payload, (bytes, bytearray)) else None
     had_utf8_bom = bool(original_bytes and original_bytes.startswith(b"\xef\xbb\xbf"))
     text = _decode_plugin_text(payload, "MO2 plugins.txt")
@@ -1339,16 +1456,28 @@ def _build_mo2_plugin_payloads(
     loadorder_payload: bytes | str | list[Any] | None,
     fallback_order: list[Any] | None = None,
     implicit_active_names: list[str] | tuple[str, ...] | set[str] | None = None,
+    game_id: str | None = None,
 ) -> tuple[bytes, bytes, dict[str, Any]]:
     """Normalize Vortex's Bethesda plugin list into MO2's explicit activation form.
 
-    Vortex and MO2 both use Bethesda's leading '*' activation marker. This
-    function does not invent enabled states: it parses that marker, merges the
-    source order with the complete plugin-name list, and emits canonical MO2
-    files with an explicit '*' only for source-enabled plugins.
+    Vortex uses either its original active-only format or its Fallout 4
+    explicit-marker format, depending on the game. MO2's output is normalized
+    to its explicit activation convention. Disabled plugins omitted by Vortex's
+    original format remain disabled when they are present in loadorder.txt.
     """
+    source_plugin_format = _vortex_plugins_txt_format(game_id)
+    if source_plugin_format != "original" and source_plugin_format != "fallout4":
+        if source_plugin_format == "morrowind_game_files":
+            raise ValueError(
+                "Morrowind plugin order is stored in Morrowind.ini [Game Files] and file timestamps, "
+                "not in the Bethesda plugins.txt/loadorder.txt format. It must not be interpreted as a standard plugins.txt transfer."
+            )
+        raise ValueError(
+            f"No verified Vortex plugins.txt activation format is registered for game {game_id!r}; "
+            "plugin activation remains unknown rather than being guessed."
+        )
     activation_names, activation_states = _parse_bethesda_plugins_text(
-        plugins_payload, "Vortex plugins.txt"
+        plugins_payload, "Vortex plugins.txt", format=source_plugin_format,
     )
     source_order = _parse_bethesda_loadorder(loadorder_payload, "Vortex loadorder.txt")
     order_source = "selected_vortex_profile/loadorder.txt" if source_order else None
@@ -1406,6 +1535,7 @@ def _build_mo2_plugin_payloads(
         raise RuntimeError("Generated MO2 plugin activation/order files failed read-back verification.")
 
     diagnostics = {
+        "sourcePluginFormat": source_plugin_format,
         "sourcePluginEntries": len(activation_names),
         "sourceEnabledPlugins": len(enabled_keys),
         "sourceLoadOrderEntries": len(source_order),
@@ -1431,7 +1561,11 @@ def _build_mo2_plugin_payloads(
 
 def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
                                   members: dict[str, bytes], selection: dict[str, bool],
-                                  logger: logging.Logger, source_manager: str | None = None) -> dict[str, Any]:
+                                  logger: logging.Logger, source_manager: str | None = None,
+                                  game_id: str | None = None, *,
+                                  mo2_mods_root: Path | None = None,
+                                  mo2_overwrite_root: Path | None = None,
+                                  mo2_game_data_root: Path | None = None) -> dict[str, Any]:
     """Write all selected profile payloads, including exact per-profile plugin files."""
     meta = profile_data_metadata(profile)
     validated = validate_profile_payload_members(profile, members, selection)
@@ -1444,6 +1578,8 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
         "pluginActivationVerified": False,
         "pluginOrderVerified": False,
         "pluginOrderSource": None,
+        "pluginFileTimeOrderVerified": None,
+        "pluginFileTimeDiagnostics": None,
     }
     save_files = validated["save_games"] if _truth(meta.get("localSaves")) else []
     ini_files = validated["game_settings"] if _truth(meta.get("localSettings")) else []
@@ -1470,8 +1606,109 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
     # are compatibility fallbacks when profile-local files are absent.
     profile_settings = profile.get("settings") if isinstance(profile.get("settings"), dict) else {}
     source_manager_key = str(source_manager or profile.get("manager") or "").strip().casefold()
+    effective_game_id = str(game_id or profile.get("gameDomain") or "").strip().casefold()
     raw_plugin_payloads: dict[str, bytes] = {}
-    if selection.get("plugin_order", True):
+    morrowind_ini_written = False
+    if effective_game_id == "morrowind" and selection.get("plugin_order", True):
+        sidecar = next((members[member] for member, relative in validated["plugin_order"]
+                        if relative.name.casefold() == "morrowind-loadorder.json"), None)
+        if sidecar is None:
+            stats["pluginOrderUnsupportedReason"] = (
+                "Morrowind plugin order was not imported because the selected profile package has no "
+                "validated Morrowind INI/File-Time adapter payload."
+            )
+            logger.warning("Morrowind plugin state has no adapter payload; generic plugins.txt/loadorder.txt data was not used.")
+        else:
+            morrowind_state = decode_morrowind_order_payload(sidecar)
+            entries = morrowind_state["entries"]
+            ordered_names = [item["name"] for item in entries]
+            loadorder_payload = ("\r\n".join(ordered_names) + "\r\n").encode("utf-8") if ordered_names else b""
+            loadorder_target = profile_dir / "loadorder.txt"
+            _write_new_file(loadorder_target, loadorder_payload, profile_dir)
+            stats["pluginOrderFilesWritten"] += 1
+            stats["pluginOrderWritten"] = len(ordered_names)
+            stats["pluginOrderSource"] = "morrowind_adapter_payload"
+            stats["pluginOrderVerified"] = (
+                parse_morrowind_loadorder_text(loadorder_target.read_bytes()) == ordered_names
+            )
+            if not stats["pluginOrderVerified"]:
+                raise RuntimeError("Written Morrowind loadorder.txt failed read-back verification.")
+
+            if entries and all(isinstance(item.get("enabled"), bool) for item in entries):
+                # Preserve the selected source INI only when game settings were
+                # included. Otherwise use the target installation's existing
+                # INI as a base so only [Game Files] changes; never synthesize a
+                # partial Morrowind.ini that silently drops unrelated settings.
+                base_ini = morrowind_state.get("gameIniPayload")
+                ini_base_source = "selected_source_game_ini" if base_ini is not None else None
+                if base_ini is None and mo2_game_data_root is not None:
+                    target_ini_path = Path(mo2_game_data_root).expanduser() / "Morrowind.ini"
+                    base_ini = read_safe_morrowind_ini(target_ini_path)
+                    if base_ini is not None:
+                        ini_base_source = "target_game_root_ini"
+                if base_ini is None:
+                    stats["pluginActivationImported"] = False
+                    stats["pluginActivationVerified"] = False
+                    stats["pluginActivationUnsupportedReason"] = (
+                        "Morrowind activation was known in the source, but no complete source INI payload "
+                        "or safe target game-root Morrowind.ini was available as a base. MMT restored the "
+                        "full profile load order but did not synthesize a partial INI or discard unrelated settings."
+                    )
+                    logger.warning(
+                        "MO2 Morrowind activation not written: no complete source/target Morrowind.ini base is available; full order remains restored."
+                    )
+                else:
+                    ini_payload = replace_morrowind_ini_game_files(base_ini, entries)
+                    ini_target = profile_dir / "Morrowind.ini"
+                    _write_new_file(ini_target, ini_payload, profile_dir)
+                    morrowind_ini_written = True
+                    stats["morrowindIniWritten"] = True
+                    stats["morrowindIniBaseSource"] = ini_base_source
+                    stats["pluginActivationImported"] = True
+                    expected_active = [item["name"] for item in entries if item["enabled"] is True]
+                    actual_active = parse_morrowind_ini_game_files(ini_target.read_bytes())
+                    if actual_active != expected_active:
+                        raise RuntimeError("Written Morrowind.ini [Game Files] failed activation read-back verification.")
+                    stats["pluginActivationVerified"] = True
+            else:
+                stats["pluginActivationImported"] = False
+                stats["pluginActivationVerified"] = False
+                stats["pluginActivationUnsupportedReason"] = (
+                    "Morrowind full plugin order was restored, but activation remains unknown in the source "
+                    "profile. MMT did not create Morrowind.ini [Game Files] or guess enabled states."
+                )
+                logger.warning("MO2 Morrowind load order restored without activation: one or more enabled states are unknown.")
+
+            # The order belongs to the entire inventory, regardless of activation.
+            # Stamp every resolved MO2 virtual winner even when the source INI is
+            # unavailable; activation uncertainty must not suppress order transfer.
+            if mo2_mods_root is not None:
+                filetime_diagnostics = apply_mo2_morrowind_filetime_order(
+                    Path(mo2_mods_root), profile_dir, ordered_names,
+                    overwrite_root=Path(mo2_overwrite_root) if mo2_overwrite_root is not None else None,
+                    game_data_root=Path(mo2_game_data_root) if mo2_game_data_root is not None else None,
+                )
+                stats["pluginFileTimeDiagnostics"] = filetime_diagnostics
+                stats["pluginFileTimeOrderVerified"] = bool(filetime_diagnostics.get("fileTimeOrderVerified"))
+                if filetime_diagnostics.get("fileTimeIncomplete"):
+                    logger.warning(
+                        "MO2 Morrowind plugin origin timestamping is incomplete: resolved=%d/%d unresolved=%d ambiguous=%d failures=%d. Manager profile order/activation files were verified, but unresolved native/virtual origins were not stamped.",
+                        len(filetime_diagnostics.get("timestampsWritten", [])), len(ordered_names),
+                        len(filetime_diagnostics.get("unresolved", [])),
+                        len(filetime_diagnostics.get("ambiguous", [])),
+                        len(filetime_diagnostics.get("timestampFailures", [])),
+                    )
+            else:
+                stats["pluginFileTimeOrderVerified"] = False
+                stats["pluginFileTimeDiagnostics"] = {
+                    "backend": MORROWIND_BACKEND, "fileTimeOrderVerified": False,
+                    "reason": "MO2 mods root was not supplied; no plugin-origin timestamps were changed.",
+                }
+            logger.info(
+                "MO2 Morrowind adapter restored: ordered=%d activation=%s filetime_verified=%s",
+                len(entries), stats["pluginActivationVerified"], stats["pluginFileTimeOrderVerified"],
+            )
+    elif selection.get("plugin_order", True):
         for member, relative in validated["plugin_order"]:
             raw_plugin_payloads[relative.name.casefold()] = bytes(members[member])
 
@@ -1484,7 +1721,12 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
             if fallback_order:
                 raw_plugin_payloads["loadorder.txt"] = ("\r\n".join(str(item) for item in fallback_order) + "\r\n").encode("utf-8")
 
-    if source_manager_key == "vortex" and "plugins.txt" in raw_plugin_payloads:
+    if effective_game_id == "morrowind":
+        # The Morrowind adapter above wrote and verified loadorder.txt plus
+        # Morrowind.ini [Game Files]. Generic plugins.txt/loadorder.txt handling
+        # would overwrite those diagnostics with an intentionally empty payload.
+        pass
+    elif source_manager_key == "vortex" and "plugins.txt" in raw_plugin_payloads:
         fallback_order = profile.get("pluginOrder") if isinstance(profile.get("pluginOrder"), list) else None
         implicit_plugin_names = meta.get("implicitPluginNames") if isinstance(meta.get("implicitPluginNames"), list) else []
         converted_plugins, converted_order, plugin_diagnostics = _build_mo2_plugin_payloads(
@@ -1492,6 +1734,7 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
             raw_plugin_payloads.get("loadorder.txt"),
             fallback_order,
             implicit_active_names=implicit_plugin_names,
+            game_id=game_id or profile.get("gameDomain"),
         )
         plugins_target = profile_dir / "plugins.txt"
         loadorder_target = profile_dir / "loadorder.txt"
@@ -1509,7 +1752,8 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
             loadorder_target.read_bytes(), "written MO2 loadorder.txt"
         )
         _source_activation_names, source_activation_states = _parse_bethesda_plugins_text(
-            raw_plugin_payloads["plugins.txt"], "source Vortex plugins.txt"
+            raw_plugin_payloads["plugins.txt"], "source Vortex plugins.txt",
+            format=plugin_diagnostics.get("sourcePluginFormat", "fallout4"),
         )
         expected_disk_states = {
             _plugin_name_key(name): source_activation_states.get(_plugin_name_key(name), False)
@@ -1554,7 +1798,7 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
                 len(plugin_diagnostics["loadOrderEntriesMissingFromActivationFile"]),
                 ", ".join(plugin_diagnostics["loadOrderEntriesMissingFromActivationFile"][:20]),
             )
-    else:
+    elif effective_game_id != "morrowind":
         raw_written_payloads: dict[str, bytes] = {}
         for filename in ("loadorder.txt", "plugins.txt"):
             payload = raw_plugin_payloads.get(filename)
@@ -1579,8 +1823,11 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
         stats["pluginOrderVerified"] = bool(raw_readback.get("pluginOrderVerified"))
         stats["pluginActivationDiagnostics"] = raw_readback
 
-    enabled_saves = bool(selection.get("save_games", True) and meta.get("localSaves"))
-    enabled_settings = bool(selection.get("game_settings", True) and meta.get("localSettings"))
+    enabled_saves = own_profile_features(game_id or "", selection, meta)["local_saves"]
+    enabled_settings = bool(
+        (selection.get("game_settings", True) and meta.get("localSettings"))
+        or morrowind_ini_written
+    )
     if enabled_saves:
         (profile_dir / "saves").mkdir(parents=True, exist_ok=True)
     parser = _read_profile_ini(profile_dir)
@@ -1631,20 +1878,41 @@ def _patch_skyrim_save_path(data: bytes, profile_id: str) -> bytes:
     return text.encode("utf-8")
 
 
+def own_profile_features(
+    game_id: str, selection: dict[str, Any], meta: dict[str, Any], existing: dict[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Return the Vortex profile switches for the selected profile-owned data.
+
+    A selected option makes the target profile own that data, even when the
+    source profile has none yet: Vortex then starts with an empty save folder,
+    a copy of the current game INIs and a copy of the current LOOT rules. An
+    option that is switched off leaves an existing profile as it is.
+    """
+    bethesda = plugin_backend_for_game(game_id) not in {"unknown", "morrowind_ini_filetime"}
+    kept = existing if isinstance(existing, dict) else {}
+    features = {
+        name: bool(bethesda or meta.get(flag)) if selection.get(key, True) else kept.get(name) is True
+        for name, key, flag in (
+            ("local_saves", "save_games", "localSaves"),
+            ("local_game_settings", "game_settings", "localSettings"),
+        )
+    }
+    if bethesda and selection.get("plugin_order", True):
+        features["local_loot_rules"] = True
+    return features
+
+
 def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: str,
                                     profile_id: str, profile_dir: Path,
                                     profile: dict[str, Any], members: dict[str, bytes],
-                                    selection: dict[str, bool], logger: logging.Logger,
-                                    loot_member: str | None = None) -> dict[str, Any]:
+                                    selection: dict[str, bool], logger: logging.Logger) -> dict[str, Any]:
     """Write profile-local files, including native plugin activation and order, into Vortex.
 
     The selected MO2 ``plugins.txt`` is normalized to Vortex's leading-``*``
     activation format. For Gamebryo games each listed source entry is active;
     Starfield's explicit per-entry activation states remain intact. Source
     ``loadorder.txt`` order is retained. Older bundles fall back to equivalent
-    fields in the profile manifest. Selected LOOT custom rules/groups are a
-    separate profile feature, written to this profile's ``userlist.yaml`` with
-    the target profile's ``features.local_loot_rules`` flag enabled by the adapter.
+    fields in the profile manifest.
     """
 
     meta = profile_data_metadata(profile)
@@ -1652,6 +1920,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
     stats: dict[str, Any] = {
         "saveFilesWritten": 0,
         "gameSettingsWritten": 0,
+        "gameSettingsSkippedManagerNative": 0,
         "pluginOrderFilesWritten": 0,
         "pluginOrderWritten": 0,
         "pluginActivationImported": False,
@@ -1664,10 +1933,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
         "pluginEntriesNewlyMarkedActive": 0,
         "pluginEntriesLeftDisabled": 0,
         "pluginOrderSource": None,
-        "lootRulesFileWritten": 0,
-        "lootRulesPlugins": 0,
-        "lootRulesSource": None,
-        "lootImport": {"status": "not_selected_or_not_in_bundle", "written": False},
+        "vortexPersistentLoadOrder": None,
         "mo2PrioritySnapshotWritten": 0,
     }
     ini_files = validated["game_settings"] if _truth(meta.get("localSettings")) else []
@@ -1685,7 +1951,36 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
     written_plugin_names: set[str] = set()
     expected_plugin_payloads: dict[str, bytes] = {}
     plugin_activation_conversion: dict[str, Any] | None = None
-    plugin_files = validated["plugin_order"] if selection.get("plugin_order", True) else []
+    is_morrowind = str(game_id or "").strip().casefold() == "morrowind"
+    if selection.get("plugin_order", True) and is_morrowind:
+        sidecar_member = next((member for member, relative in validated["plugin_order"]
+                               if relative.name.casefold() == "morrowind-loadorder.json"), None)
+        if sidecar_member is None:
+            stats["pluginOrderUnsupportedReason"] = (
+                "Vortex Morrowind import has no validated profile-scoped load-order payload. "
+                "MMT will not create generic plugins.txt/loadorder.txt files for this game."
+            )
+        else:
+            morrowind_state = decode_morrowind_order_payload(
+                members[sidecar_member], require_activation=True,
+            )
+            vortex_order = vortex_loadorder_for_morrowind(morrowind_state["entries"])
+            stats["vortexPersistentLoadOrder"] = vortex_order
+            stats["pluginOrderFilesWritten"] = 1  # one manager-state payload, not a profile text file
+            stats["pluginOrderWritten"] = len(vortex_order)
+            stats["pluginOrderSource"] = "morrowind_profile_scoped_loadOrder"
+            stats["pluginActivationImported"] = True
+            stats["pluginOrderVerified"] = False  # direct Vortex caller must read state.v2 back
+            stats["pluginActivationVerified"] = False
+            stats["morrowindVortexLoadOrderPrepared"] = True
+            logger.info(
+                "Prepared Vortex Morrowind profile load order for persistent.loadOrder[profileId]: entries=%d enabled=%d; Vortex will synchronize Morrowind.ini [Game Files] and Data Files timestamps when this profile is activated",
+                len(vortex_order), sum(1 for item in vortex_order if item.get("enabled") is True),
+            )
+    plugin_files = (
+        validated["plugin_order"]
+        if selection.get("plugin_order", True) and not is_morrowind else []
+    )
     for member, relative in plugin_files:
         target = profile_dir / relative.name
         payload = bytes(members[member])
@@ -1718,7 +2013,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
     # carry profile-data/plugin-order files as separate bundle members.
     profile_settings = profile.get("settings") if isinstance(profile.get("settings"), dict) else {}
     fallback_plugin_files = 0
-    if selection.get("plugin_order", True):
+    if selection.get("plugin_order", True) and not is_morrowind:
         if "loadorder.txt" not in written_plugin_names:
             plugin_order = profile.get("pluginOrder") if isinstance(profile.get("pluginOrder"), list) else []
             if plugin_order:
@@ -1752,7 +2047,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
             plugin_activation_conversion["disabledPlugins"],
         )
 
-    if selection.get("plugin_order", True):
+    if selection.get("plugin_order", True) and not is_morrowind:
         plugin_readback = _verify_plugin_payload_readback(
             profile_dir, expected_plugin_payloads, "Vortex profile"
         )
@@ -1770,40 +2065,16 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
             plugin_readback["targetLoadOrderEntries"],
         )
 
-    # LOOT custom rules/groups are separate from the native plugin order.
-    # If selected, put them beside this profile's plugin files and let Vortex's
-    # local_loot_rules feature keep them isolated from other profiles.
-    if loot_member:
-        payload = bytes(members[loot_member])
-        loot_manifest = {"extensions": {
-            "transferSelection": {"loot_userlist": True},
-            "loot": {
-                "userlistMember": loot_member,
-                "sha256": hashlib.sha256(payload).hexdigest(),
-                "sourceScope": "profile",
-            },
-        }}
-        loot_import = apply_loot_member(
-            members, loot_manifest, game_id, game_name, profile_dir / "userlist.yaml", logger,
-        )
-        stats["lootImport"] = loot_import
-        stats["lootRulesFileWritten"] = int(bool(loot_import.get("written")))
-        stats["lootRulesSource"] = "selected_bundle_profile_userlist.yaml"
-        try:
-            yaml_module = _load_yaml_module(logger)
-            parsed_loot = _parse_loot_yaml_document(yaml_module, payload, "bundle userlist.yaml")
-            plugins = parsed_loot.get("plugins", []) if isinstance(parsed_loot, dict) else []
-            stats["lootRulesPlugins"] = len(plugins) if isinstance(plugins, list) else 0
-        except Exception:
-            # apply_loot_member already logged/returned a safe failure result.
-            stats["lootRulesPlugins"] = 0
-
     prepared_inis: list[tuple[Path, bytes]] = []
     for member, relative in ini_files:
+        if is_morrowind and relative.name.casefold() == "morrowind.ini":
+            stats["gameSettingsSkippedManagerNative"] += 1
+            logger.info("Morrowind.ini is not written as a Vortex profile file; the selected profile's persistent.loadOrder is authoritative and Vortex synchronizes the game-root INI on activation.")
+            continue
         target = profile_dir / Path(*relative.parts)
         payload = bytes(members[member])
         if (game_id.casefold() in {"skyrimse", "skyrimspecialedition", "skyrimvr", "skyrim"}
-                and relative.name.casefold() == "skyrim.ini" and meta.get("localSaves")):
+                and relative.name.casefold() == "skyrim.ini" and selection.get("save_games", True)):
             payload = _patch_skyrim_save_path(payload, profile_id)
         prepared_inis.append((target, payload))
 
@@ -1840,7 +2111,8 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
         _write_new_file(target, payload, save_dir)
         stats["saveFilesWritten"] += 1
 
-    if stats["saveFilesWritten"] != len(save_files) or stats["gameSettingsWritten"] != len(ini_files):
+    if (stats["saveFilesWritten"] != len(save_files)
+            or stats["gameSettingsWritten"] + stats["gameSettingsSkippedManagerNative"] != len(ini_files)):
         raise RuntimeError("Vortex profile-data restore count mismatch; refusing to report a complete import.")
     logger.info(
         "Vortex profile data restored and verified: save_files=%d game_setting_files=%d "
@@ -1851,720 +2123,44 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
     )
     return stats
 
-def _loot_default_folder_name(game_id: str, game_name: str | None = None) -> str | None:
-    """Return LOOT's normal per-game folder name when no settings entry exists."""
-    key = str(game_id or "").strip().casefold()
-    defaults = {
-        "skyrimse": "Skyrim Special Edition",
-        "skyrimspecialedition": "Skyrim Special Edition",
-        "skyrimvr": "Skyrim VR",
-        "skyrim": "Skyrim",
-        "fallout4": "Fallout 4",
-        "falloutnv": "Fallout New Vegas",
-        "fallout3": "Fallout 3",
-        "oblivion": "Oblivion",
-        "starfield": "Starfield",
-    }
-    if key in defaults:
-        return defaults[key]
-    cleaned = str(game_name or "").strip()
-    return cleaned or None
-
-
-def _normalise_loot_game_token(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
-
-
-def _read_loot_settings_games(settings_path: Path) -> dict[str, Any]:
-    """Read LOOT's settings.toml without requiring a TOML dependency on Python 3.10."""
-    if not settings_path.exists():
-        return {"status": "settings_missing", "games": [], "error": None}
-    try:
-        if not _is_safe_file(settings_path):
-            return {"status": "settings_unsafe", "games": [], "error": "settings.toml is not a regular safe file"}
-        raw = settings_path.read_text(encoding="utf-8-sig")
-        if len(raw) > 2 * 1024 * 1024:
-            return {"status": "settings_too_large", "games": [], "error": "settings.toml exceeds 2 MiB"}
-    except (OSError, UnicodeError) as exc:
-        return {"status": "settings_read_error", "games": [], "error": f"{type(exc).__name__}: {exc}"}
-
-    try:
-        try:
-            import tomllib  # Python 3.11+
-        except ImportError:
-            try:
-                import tomli as tomllib  # type: ignore[no-redef]
-            except ImportError:
-                tomllib = None  # type: ignore[assignment]
-        if tomllib is not None:
-            parsed = tomllib.loads(raw)
-            games = parsed.get("games", []) if isinstance(parsed, dict) else []
-            if not isinstance(games, list):
-                raise ValueError("settings.toml [[games]] entries are not an array")
-            return {"status": "settings_read", "games": [g for g in games if isinstance(g, dict)], "error": None}
-
-        # Python 3.10 fallback: the relevant LOOT fields are simple quoted
-        # strings inside [[games]] blocks.
-        games: list[dict[str, str]] = []
-        current: dict[str, str] | None = None
-        for line in raw.splitlines():
-            if re.match(r"^\s*\[\[games\]\]\s*(?:#.*)?$", line):
-                current = {}
-                games.append(current)
-                continue
-            if current is None:
-                continue
-            match = re.match(r"^\s*(type|name|folder)\s*=\s*(.+?)\s*(?:#.*)?$", line)
-            if not match:
-                continue
-            key, literal = match.groups()
-            try:
-                value = ast.literal_eval(literal)
-            except (SyntaxError, ValueError):
-                continue
-            if isinstance(value, str):
-                current[key] = value
-        return {"status": "settings_read_fallback", "games": games, "error": None}
-    except Exception as exc:
-        return {"status": "settings_parse_error", "games": [], "error": f"{type(exc).__name__}: {exc}"}
-
-
-def _safe_loot_folder_name(value: Any) -> str | None:
-    """Accept only a single safe folder component from LOOT settings."""
-    folder = str(value or "").strip()
-    if not folder or folder in {".", ".."} or Path(folder).name != folder:
-        return None
-    if any(char in folder for char in ("/", "\\", "\x00")):
-        return None
-    return folder
-
-
-def loot_userlist_search_diagnostics(game_id: str, game_name: str | None = None) -> dict[str, Any]:
-    """Resolve the per-game LOOT userlist path from settings.toml or safe defaults.
-
-    An absent userlist is not a lookup failure: LOOT allows creating it in the
-    configured game folder. Unrelated game userlists are never used as fallback.
-    """
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    aliases = set(_LOOT_GAME_NAMES.get(str(game_id or "").casefold(), ()))
-    if game_name and str(game_name).strip():
-        aliases.add(str(game_name).strip().casefold())
-    aliases = {value for value in aliases if value}
-    if not local_appdata:
-        return {
-            "status": "localappdata_not_set", "searchRoot": None, "lootDataRoot": None,
-            "settingsPath": None, "settingsStatus": "not_checked", "settingsError": None,
-            "gameId": str(game_id or ""), "gameName": str(game_name or ""),
-            "expectedPaths": [], "checkedPaths": [], "candidateFiles": [],
-            "matchingFiles": [], "configuredGameFolders": [], "destinationPath": None,
-            "resolvedPath": None, "scanError": "The LOCALAPPDATA environment variable is not set.",
-        }
-
-    # Official Windows default. LOOT's --loot-data-path is a launch argument,
-    # not stored in settings.toml; honour a process environment override if set.
-    loot_data_root = Path(os.environ.get("LOOT_DATA_PATH") or (Path(local_appdata) / "LOOT")).expanduser()
-    search_root = loot_data_root / "games"
-    settings_path = loot_data_root / "settings.toml"
-    settings = _read_loot_settings_games(settings_path)
-    tokens = {_normalise_loot_game_token(game_id)}
-    tokens.update(_normalise_loot_game_token(alias) for alias in aliases)
-    if game_name:
-        tokens.add(_normalise_loot_game_token(game_name))
-    tokens.discard("")
-
-    invalid_settings = {"settings_unsafe", "settings_too_large", "settings_read_error", "settings_parse_error"}
-    matching_entries: list[dict[str, Any]] = []
-    if settings.get("status") not in invalid_settings | {"settings_missing"}:
-        for entry in settings.get("games", []):
-            entry_tokens = {_normalise_loot_game_token(entry.get(k)) for k in ("type", "name") if entry.get(k)}
-            if entry_tokens & tokens:
-                matching_entries.append(entry)
-    configured_folders: list[str] = []
-    for entry in matching_entries:
-        folder = _safe_loot_folder_name(entry.get("folder"))
-        if folder and folder not in configured_folders:
-            configured_folders.append(folder)
-
-    diagnostics: dict[str, Any] = {
-        "status": "default_target_missing", "searchRoot": str(search_root),
-        "lootDataRoot": str(loot_data_root), "settingsPath": str(settings_path),
-        "settingsStatus": settings.get("status", "unknown"), "settingsError": settings.get("error"),
-        "gameId": str(game_id or ""), "gameName": str(game_name or ""),
-        "expectedPaths": [], "checkedPaths": [], "candidateFiles": [], "matchingFiles": [],
-        "configuredGameFolders": configured_folders,
-        "configuredGameEntries": [
-            {"type": str(e.get("type") or ""), "name": str(e.get("name") or ""), "folder": str(e.get("folder") or "")}
-            for e in matching_entries
-        ],
-        "destinationPath": None, "resolvedPath": None, "scanError": None,
-    }
-    if settings.get("status") in invalid_settings:
-        diagnostics.update({"status": settings["status"], "scanError": settings.get("error")})
-        return diagnostics
-    if len(configured_folders) > 1:
-        diagnostics.update({"status": "ambiguous_configured_games"})
-        diagnostics["expectedPaths"] = [str(search_root / folder / "userlist.yaml") for folder in configured_folders]
-        diagnostics["checkedPaths"] = list(diagnostics["expectedPaths"])
-        return diagnostics
-
-    candidate_files: list[Path] = []
-    child_dirs: list[Path] = []
-    if search_root.is_dir():
-        try:
-            child_dirs = sorted(
-                (p for p in search_root.iterdir() if p.is_dir() and not p.is_symlink()),
-                key=lambda p: p.name.casefold(),
-            )
-            candidate_files = [p / "userlist.yaml" for p in child_dirs
-                               if (p / "userlist.yaml").is_file() and not (p / "userlist.yaml").is_symlink()]
-        except OSError as exc:
-            diagnostics.update({"status": "scan_error", "scanError": f"{type(exc).__name__}: {exc}"})
-            diagnostics["candidateFiles"] = [str(p) for p in candidate_files]
-            return diagnostics
-
-    matching_names = set(tokens)
-    configured_folder = configured_folders[0] if configured_folders else None
-    if configured_folder:
-        matching_names.add(_normalise_loot_game_token(configured_folder))
-    matching_files = [p for p in candidate_files if _normalise_loot_game_token(p.parent.name) in matching_names]
-
-    expected_folders = [configured_folder] if configured_folder else []
-    if not expected_folders:
-        matching_dirs = [p for p in child_dirs if _normalise_loot_game_token(p.name) in matching_names]
-        if len(matching_dirs) == 1:
-            expected_folders = [matching_dirs[0].name]
-        elif len(matching_dirs) > 1:
-            diagnostics.update({"status": "ambiguous_game_folders"})
-            diagnostics["expectedPaths"] = [str(search_root / p.name / "userlist.yaml") for p in matching_dirs]
-            diagnostics["checkedPaths"] = diagnostics["expectedPaths"]
-            diagnostics["candidateFiles"] = [str(p) for p in candidate_files]
-            diagnostics["matchingFiles"] = [str(p) for p in matching_files]
-            return diagnostics
-    if not expected_folders:
-        default_folder = _safe_loot_folder_name(_loot_default_folder_name(game_id, game_name))
-        if default_folder:
-            expected_folders = [default_folder]
-    if not expected_folders:
-        diagnostics.update({"status": "no_safe_game_folder"})
-        return diagnostics
-
-    expected_paths = [str(search_root / folder / "userlist.yaml") for folder in expected_folders]
-    checked = [str(p / "userlist.yaml") for p in child_dirs]
-    diagnostics.update({
-        "expectedPaths": expected_paths,
-        "checkedPaths": list(dict.fromkeys(checked + expected_paths)),
-        "candidateFiles": [str(p) for p in candidate_files],
-        "matchingFiles": [str(p) for p in matching_files],
-    })
-    if len(matching_files) > 1:
-        diagnostics.update({"status": "ambiguous_candidates"})
-        return diagnostics
-    if len(matching_files) == 1:
-        destination = matching_files[0]
-        status = "matched_existing_target"
-    else:
-        destination = search_root / expected_folders[0] / "userlist.yaml"
-        status = "configured_target_missing" if configured_folder else "default_target_missing"
-        if destination.is_file():
-            status = "matched_existing_target"
-    diagnostics.update({"status": status, "destinationPath": str(destination), "resolvedPath": str(destination)})
-    return diagnostics
-
-
-def detect_loot_userlist(game_id: str, game_name: str | None = None) -> Path | None:
-    """Find an existing LOOT per-game userlist, not a future destination."""
-    diagnostics = loot_userlist_search_diagnostics(game_id, game_name)
-    resolved = diagnostics.get("resolvedPath")
-    if diagnostics.get("status") == "matched_existing_target" and isinstance(resolved, str):
-        return Path(resolved)
-    return None
-
-
-def vortex_userlist_path(user_data: str | Path, game_id: str) -> Path:
-    r"""Return Vortex's game-wide LOOT rules/groups path.
-
-    This is the fallback used when a Vortex profile does not have its own
-    ``local_loot_rules`` feature enabled.
-    """
-    game = str(game_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", game):
-        raise ValueError(f"Invalid Vortex game ID for userlist path: {game!r}")
-    root = Path(user_data).expanduser()
-    exact = root / game / "userlist.yaml"
-    if exact.is_file():
-        return exact
-    aliases = _LOOT_GAME_NAMES.get(game.casefold(), ())
-    existing = [root / alias / "userlist.yaml" for alias in aliases
-                if re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", alias)
-                and (root / alias / "userlist.yaml").is_file()]
-    if len(existing) == 1:
-        return existing[0]
-    return exact
-
-
-def vortex_profile_userlist_path(user_data: str | Path, game_id: str, profile_id: str) -> Path:
-    """Return the selected Vortex profile's local LOOT rules/groups file.
-
-    Vortex supports profile-local LOOT rules through the profile feature flag
-    ``local_loot_rules``. The file lives beside that profile's plugins.txt and
-    loadorder.txt, under ``<user-data>/<game>/profiles/<profile-id>``.
-    """
-    game = str(game_id or "").strip()
-    profile = str(profile_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", game):
-        raise ValueError(f"Invalid Vortex game ID for profile userlist path: {game!r}")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{3,80}", profile):
-        raise ValueError(f"Invalid Vortex profile ID for profile userlist path: {profile!r}")
-    return Path(user_data).expanduser() / game / "profiles" / profile / "userlist.yaml"
-
-
-def _load_yaml_module(logger: logging.Logger):
-    """Load PyYAML; install it into the per-user dependency cache only if needed."""
-    try:
-        return importlib.import_module("yaml")
-    except ImportError:
-        from .dependency_setup import ensure_pyyaml_available
-        available, diagnostic = ensure_pyyaml_available()
-        if not available:
-            raise RuntimeError(f"PyYAML is required to safely merge LOOT userlists: {diagnostic}")
-        logger.info("LOOT YAML support dependency ready: %s", diagnostic)
-        return importlib.import_module("yaml")
-
-
-def _loot_list_identity(item: Any) -> tuple[str, str] | None:
-    if isinstance(item, dict):
-        name = item.get("name")
-        if isinstance(name, str) and name.strip():
-            return ("name", name.strip().casefold())
-    if isinstance(item, str):
-        return ("value", item.casefold())
-    return None
-
-
-def _merge_loot_yaml_values(existing: Any, incoming: Any) -> Any:
-    """Merge LOOT YAML, preserving old entries while applying incoming source values."""
-    if isinstance(existing, dict) and isinstance(incoming, dict):
-        merged = copy.deepcopy(existing)
-        for key, value in incoming.items():
-            merged[key] = (_merge_loot_yaml_values(merged[key], value)
-                           if key in merged else copy.deepcopy(value))
-        return merged
-    if isinstance(existing, list) and isinstance(incoming, list):
-        merged = copy.deepcopy(existing)
-        positions: dict[tuple[str, str], int] = {}
-        for index, item in enumerate(merged):
-            identity = _loot_list_identity(item)
-            if identity is not None and identity not in positions:
-                positions[identity] = index
-        for item in incoming:
-            identity = _loot_list_identity(item)
-            if identity is not None and identity in positions:
-                index = positions[identity]
-                merged[index] = _merge_loot_yaml_values(merged[index], item)
-            elif item not in merged:
-                if identity is not None:
-                    positions[identity] = len(merged)
-                merged.append(copy.deepcopy(item))
-        return merged
-    return copy.deepcopy(incoming)
-
-
-def _parse_loot_yaml_document(yaml_module: Any, payload: bytes, label: str) -> Any:
-    try:
-        value = yaml_module.safe_load(payload.decode("utf-8-sig"))
-    except Exception as exc:
-        raise ValueError(f"Could not parse {label} as safe LOOT YAML: {type(exc).__name__}: {exc}") from exc
-    if value is None:
-        return {}
-    if not isinstance(value, (dict, list)):
-        raise ValueError(f"{label} has an unsupported LOOT YAML root type: {type(value).__name__}")
-    return value
-
-
-def load_selected_loot_userlist_document(
-    manifest: dict[str, Any], members: dict[str, bytes], logger: logging.Logger,
-) -> dict[str, Any] | None:
-    """Load the selected, hash-verified LOOT userlist for offline requirement analysis.
-
-    A malformed optional userlist must not prevent the mod/profile transfer; its
-    existing import path reports the userlist failure separately. The dependency
-    resolver simply omits this extra evidence source in that case.
-    """
-    member = selected_loot_userlist_member(manifest, members)
-    if member is None:
-        return None
-    try:
-        document = _parse_loot_yaml_document(_load_yaml_module(logger), bytes(members[member]), member)
-    except Exception as exc:
-        logger.warning("LOOT userlist could not be parsed for offline dependency analysis; continuing without LOOT req edges: %s", exc)
-        return None
-    if not isinstance(document, dict):
-        logger.warning("LOOT userlist root is not a mapping; continuing without offline LOOT req analysis")
-        return None
-    plugins = document.get("plugins")
-    if plugins is not None and not isinstance(plugins, list):
-        logger.warning("LOOT userlist plugins field is not a list; continuing without offline LOOT req analysis")
-        return None
-    return document
-
-
-def _loot_exact_rule_name(value: Any) -> str | None:
-    """Return an exact LOOT plugin filename; regex patterns are not guessed."""
-    if not isinstance(value, str):
-        return None
-    name = value.strip()
-    if not name or any(char in name for char in r":\*?|\\"):
-        return None
-    return name
-
-
-def _loot_group_name(value: Any) -> str | None:
-    """Return a literal LOOT group name (group labels are not plugin regexes)."""
-    if not isinstance(value, str):
-        return None
-    name = value.strip()
-    return name or None
-
-
-def _loot_file_rule_name(value: Any) -> str | None:
-    """Read a LOOT file-set item, excluding conditional and regex entries."""
-    if isinstance(value, str):
-        return _loot_exact_rule_name(value)
-    if isinstance(value, dict):
-        # Conditions are evaluated against installed files / plugin state. A
-        # static validator cannot safely decide whether such a rule applies.
-        if value.get("condition"):
-            return None
-        return _loot_exact_rule_name(value.get("name"))
-    return None
-
-
-def _loot_rule_values(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    return value if isinstance(value, list) else [value]
-
-
-def _loot_graph_cycles(adjacency: dict[str, set[str]]) -> list[list[str]]:
-    """Return deterministic cyclic SCCs using iterative Kosaraju traversal."""
-    nodes = sorted(set(adjacency) | {target for edges in adjacency.values() for target in edges},
-                   key=str.casefold)
-    visited: set[str] = set()
-    finish_order: list[str] = []
-    for root in nodes:
-        if root in visited:
-            continue
-        visited.add(root)
-        pending: list[tuple[str, Any]] = [(root, iter(sorted(adjacency.get(root, set()), key=str.casefold)))]
-        while pending:
-            node, children = pending[-1]
-            try:
-                target = next(children)
-            except StopIteration:
-                finish_order.append(node)
-                pending.pop()
-                continue
-            if target not in visited:
-                visited.add(target)
-                pending.append((target, iter(sorted(adjacency.get(target, set()), key=str.casefold))))
-
-    reverse: dict[str, set[str]] = {node: set() for node in nodes}
-    for source, targets in adjacency.items():
-        reverse.setdefault(source, set())
-        for target in targets:
-            reverse.setdefault(target, set()).add(source)
-
-    visited.clear()
-    components: list[list[str]] = []
-    for root in reversed(finish_order):
-        if root in visited:
-            continue
-        component: list[str] = []
-        todo = [root]
-        visited.add(root)
-        while todo:
-            node = todo.pop()
-            component.append(node)
-            for target in sorted(reverse.get(node, set()), key=str.casefold, reverse=True):
-                if target not in visited:
-                    visited.add(target)
-                    todo.append(target)
-        if len(component) > 1 or root in adjacency.get(root, set()):
-            components.append(sorted(component, key=str.casefold))
-    components.sort(key=lambda component: tuple(item.casefold() for item in component))
-    return components
-
-
-def _analyze_loot_rule_cycles(document: Any) -> dict[str, Any]:
-    """Detect cycles in explicit userlist group, after and req rules.
-
-    LOOT plugin master dependencies live in plugin headers, not userlist.yaml;
-    this check intentionally covers only the portable userlist constraints.
-    Conditional and regex rules are skipped because their applicability cannot
-    be determined safely without LOOT's runtime context.
-    """
-    if not isinstance(document, dict):
-        return {"groupCycles": [], "pluginCycles": [], "groupCount": 0, "pluginCount": 0,
-                "groupEdges": 0, "pluginEdges": 0}
-
-    groups_raw = document.get("groups", [])
-    plugins_raw = document.get("plugins", [])
-    groups_raw = groups_raw if isinstance(groups_raw, list) else []
-    plugins_raw = plugins_raw if isinstance(plugins_raw, list) else []
-
-    group_names: dict[str, str] = {}
-    group_graph: dict[str, set[str]] = {}
-    for entry in groups_raw:
-        if not isinstance(entry, dict) or entry.get("condition"):
-            continue
-        name = _loot_group_name(entry.get("name"))
-        if name is None:
-            continue
-        key = name.casefold()
-        group_names.setdefault(key, name)
-        group_graph.setdefault(key, set())
-        for dependency in _loot_rule_values(entry.get("after")):
-            earlier = _loot_group_name(dependency)
-            if earlier is None:
-                continue
-            earlier_key = earlier.casefold()
-            group_names.setdefault(earlier_key, earlier)
-            group_graph.setdefault(earlier_key, set()).add(key)
-            group_graph.setdefault(key, set())
-
-    plugin_names: dict[str, str] = {}
-    plugin_groups: dict[str, set[str]] = {}
-    plugin_graph: dict[str, set[str]] = {}
-    plugin_entries: list[tuple[str, dict[str, Any]]] = []
-    for entry in plugins_raw:
-        if not isinstance(entry, dict) or entry.get("condition"):
-            continue
-        name = _loot_exact_rule_name(entry.get("name"))
-        if name is None:
-            continue
-        plugin_key = name.casefold()
-        plugin_names.setdefault(plugin_key, name)
-        plugin_graph.setdefault(plugin_key, set())
-        plugin_entries.append((plugin_key, entry))
-        group_name = _loot_group_name(entry.get("group")) or "default"
-        group_key = group_name.casefold()
-        group_names.setdefault(group_key, group_name)
-        plugin_groups.setdefault(group_key, set()).add(plugin_key)
-        group_graph.setdefault(group_key, set())
-
-    for plugin_key, entry in plugin_entries:
-        for rule_key in ("after", "req"):
-            for raw_reference in _loot_rule_values(entry.get(rule_key)):
-                reference_name = _loot_file_rule_name(raw_reference)
-                if reference_name is None:
-                    continue
-                reference_key = reference_name.casefold()
-                # Only installed/explicitly represented plugin pairs can be
-                # checked. Missing files are left to LOOT's native diagnostics.
-                if reference_key not in plugin_names:
-                    continue
-                plugin_graph.setdefault(reference_key, set()).add(plugin_key)
-                plugin_graph.setdefault(plugin_key, set())
-
-    # Expand group ordering to plugin edges. LOOT group relationships are
-    # transitive, including through groups with no installed plugins.
-    group_nodes = sorted(group_graph, key=str.casefold)
-    for earlier_group in group_nodes:
-        reachable: set[str] = set()
-        pending = list(group_graph.get(earlier_group, set()))
-        while pending:
-            current = pending.pop()
-            if current in reachable:
-                continue
-            reachable.add(current)
-            pending.extend(group_graph.get(current, set()) - reachable)
-        for later_group in reachable:
-            for earlier_plugin in plugin_groups.get(earlier_group, set()):
-                for later_plugin in plugin_groups.get(later_group, set()):
-                    if earlier_plugin != later_plugin:
-                        plugin_graph.setdefault(earlier_plugin, set()).add(later_plugin)
-
-    group_cycles = [
-        [group_names.get(key, key) for key in component]
-        for component in _loot_graph_cycles(group_graph)
-    ]
-    plugin_cycles = [
-        [plugin_names.get(key, key) for key in component]
-        for component in _loot_graph_cycles(plugin_graph)
-    ]
-    return {
-        "groupCycles": group_cycles,
-        "pluginCycles": plugin_cycles,
-        "groupCount": len(group_names),
-        "pluginCount": len(plugin_names),
-        "groupEdges": sum(len(edges) for edges in group_graph.values()),
-        "pluginEdges": sum(len(edges) for edges in plugin_graph.values()),
-    }
-
-
-def loot_import_issue_message(result: dict[str, Any]) -> str:
-    """Build a concise, actionable description for incomplete LOOT imports."""
-    status = str(result.get("status") or "unknown")
-    if status == "cycle_detected":
-        diagnostics = result.get("ruleCycleDiagnostics") if isinstance(result.get("ruleCycleDiagnostics"), dict) else {}
-        details: list[str] = []
-        for cycle in diagnostics.get("groupCycles", []) if isinstance(diagnostics.get("groupCycles"), list) else []:
-            if isinstance(cycle, list):
-                details.append("group cycle component: " + ", ".join(str(item) for item in cycle))
-        for cycle in diagnostics.get("pluginCycles", []) if isinstance(diagnostics.get("pluginCycles"), list) else []:
-            if isinstance(cycle, list):
-                details.append("plugin cycle component: " + ", ".join(str(item) for item in cycle))
-        suffix = "; ".join(details) if details else "cycle details are in Dependencies.log"
-        return "Cyclic LOOT rules detected; userlist.yaml was left unchanged (" + suffix + ")."
-    return str(result.get("error") or status)
-
-
-def apply_loot_member(members: dict[str, bytes], manifest: dict[str, Any],
-                      game_id: str, game_name: str | None,
-                      explicit_target: Path | None, logger: logging.Logger) -> dict[str, Any]:
-    """Restore/merge a bundle LOOT userlist into the explicitly chosen LOOT target."""
-    extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
-    loot = extensions.get("loot") if isinstance(extensions.get("loot"), dict) else {}
-    member = loot.get("userlistMember")
-    if not member or member not in members:
-        return {"status": "not_in_bundle", "written": False}
-    search_diagnostics = None
-    if explicit_target is not None:
-        target = explicit_target
-        logger.info("LOOT target path was explicitly supplied: %s", target)
-    else:
-        search_diagnostics = loot_userlist_search_diagnostics(game_id, game_name)
-        target_value = search_diagnostics.get("destinationPath") or search_diagnostics.get("resolvedPath")
-        target = Path(target_value) if isinstance(target_value, str) and target_value else None
-        logger.info(
-            "LOOT target resolution: game_id=%r game_name=%r status=%s data_root=%s settings=%s",
-            game_id, game_name, search_diagnostics.get("status"),
-            search_diagnostics.get("lootDataRoot"), search_diagnostics.get("settingsPath"),
-        )
-        logger.info("LOOT settings status: %s; configured game entries: %s",
-                    search_diagnostics.get("settingsStatus"), search_diagnostics.get("configuredGameEntries", []))
-        logger.info("LOOT target lookup expected paths: %s", search_diagnostics.get("expectedPaths", []))
-        logger.info("LOOT target lookup checked paths: %s", search_diagnostics.get("checkedPaths", []))
-        logger.info("LOOT target lookup existing userlist.yaml files: %s", search_diagnostics.get("candidateFiles", []))
-        if search_diagnostics.get("scanError"):
-            logger.warning("LOOT target lookup encountered an error: %s", search_diagnostics["scanError"])
-    if target is None:
-        logger.warning(
-            "Bundle contains LOOT rules but a safe destination could not be resolved; status=%s settings=%s error=%s expected=%s candidates=%s",
-            (search_diagnostics or {}).get("status"), (search_diagnostics or {}).get("settingsPath"),
-            (search_diagnostics or {}).get("scanError"), (search_diagnostics or {}).get("expectedPaths", []),
-            (search_diagnostics or {}).get("candidateFiles", []),
-        )
-        return {"status": "target_not_found", "written": False, "searchDiagnostics": search_diagnostics or {}}
-
-    target = target.expanduser()
-    if target.is_symlink() or (target.exists() and not target.is_file()):
-        message = f"LOOT destination is not a regular file path: {target}"
-        logger.warning("LOOT userlist was not changed: %s", message)
-        return {"status": "merge_failed", "written": False, "target": str(target),
-                "error": message, "searchDiagnostics": search_diagnostics or {}}
-    target = target.resolve()
-    payload = bytes(members[member])
-    existing_document = None
-    merge_stats = {"existingPlugins": 0, "incomingPlugins": 0, "mergedPlugins": 0, "newPlugins": 0}
-    try:
-        yaml_module = _load_yaml_module(logger)
-        incoming_document = _parse_loot_yaml_document(yaml_module, payload, "source userlist.yaml")
-        merged_document = incoming_document
-        if target.is_file():
-            existing_bytes = target.read_bytes()
-            if hashlib.sha256(existing_bytes).digest() == hashlib.sha256(payload).digest():
-                existing_document = _parse_loot_yaml_document(
-                    yaml_module, existing_bytes, "existing target userlist.yaml"
-                )
-                merged_document = existing_document
-                existing_plugins = existing_document.get("plugins", []) if isinstance(existing_document, dict) else []
-                incoming_plugins = incoming_document.get("plugins", []) if isinstance(incoming_document, dict) else []
-                merge_stats["existingPlugins"] = len(existing_plugins) if isinstance(existing_plugins, list) else 0
-                merge_stats["incomingPlugins"] = len(incoming_plugins) if isinstance(incoming_plugins, list) else 0
-                merge_stats["mergedPlugins"] = len(existing_plugins) if isinstance(existing_plugins, list) else 0
-                merge_stats["newPlugins"] = 0
-            else:
-                existing_document = _parse_loot_yaml_document(yaml_module, existing_bytes, "existing target userlist.yaml")
-                existing_plugins = existing_document.get("plugins", []) if isinstance(existing_document, dict) else []
-                incoming_plugins = incoming_document.get("plugins", []) if isinstance(incoming_document, dict) else []
-                merge_stats["existingPlugins"] = len(existing_plugins) if isinstance(existing_plugins, list) else 0
-                merge_stats["incomingPlugins"] = len(incoming_plugins) if isinstance(incoming_plugins, list) else 0
-                merged_document = _merge_loot_yaml_values(existing_document, incoming_document)
-                merged_plugins = merged_document.get("plugins", []) if isinstance(merged_document, dict) else []
-                merge_stats["mergedPlugins"] = len(merged_plugins) if isinstance(merged_plugins, list) else 0
-                merge_stats["newPlugins"] = max(0, merge_stats["mergedPlugins"] - merge_stats["existingPlugins"])
-
-        cycle_diagnostics = _analyze_loot_rule_cycles(merged_document)
-        if cycle_diagnostics["groupCycles"] or cycle_diagnostics["pluginCycles"]:
-            for cycle in cycle_diagnostics["groupCycles"]:
-                logger.error("LOOT group-rule cycle component detected; target userlist.yaml was left unchanged; involved groups=%s",
-                             ", ".join(cycle))
-            for cycle in cycle_diagnostics["pluginCycles"]:
-                logger.error("LOOT plugin-rule cycle component detected; target userlist.yaml was left unchanged; involved plugins=%s",
-                             ", ".join(cycle))
-            return {
-                "status": "cycle_detected", "written": False, "target": str(target),
-                "ruleCycleDiagnostics": cycle_diagnostics, "mergeStats": merge_stats,
-                "searchDiagnostics": search_diagnostics or {},
-            }
-        logger.debug(
-            "LOOT userlist rule graph checked: groups=%d group_edges=%d plugins=%d plugin_edges=%d; "
-            "binary plugin master headers are outside userlist.yaml and remain subject to LOOT native validation",
-            cycle_diagnostics["groupCount"], cycle_diagnostics["groupEdges"],
-            cycle_diagnostics["pluginCount"], cycle_diagnostics["pluginEdges"],
-        )
-        if target.is_file() and merged_document == existing_document:
-            logger.info("Existing LOOT userlist already contains all incoming rules; no write required: %s", target)
-            return {"status": "already_identical", "written": False, "target": str(target),
-                    "mergeStats": merge_stats, "ruleCycleDiagnostics": cycle_diagnostics,
-                    "searchDiagnostics": search_diagnostics or {}}
-    except Exception as exc:
-        logger.warning("LOOT userlist was not changed because safe YAML validation/merge failed: %s", exc)
-        return {"status": "merge_failed", "written": False, "target": str(target),
-                "error": f"{type(exc).__name__}: {exc}", "searchDiagnostics": search_diagnostics or {}}
-
-    from .companion import _unique_backup_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    backup = None
-    output_payload = payload
-    if existing_document is not None:
-        backup = _unique_backup_path(target)
-        shutil.copy2(target, backup)
-        output_payload = yaml_module.safe_dump(
-            merged_document, allow_unicode=True, sort_keys=False, default_flow_style=False, width=120,
-        ).encode("utf-8")
-    temp = target.with_name(target.name + ".mvtb.tmp")
-    try:
-        temp.write_bytes(output_payload)
-        os.replace(temp, target)
-    finally:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
-    known_game_folders = {str(game_id).casefold()}
-    known_game_folders.update(
-        alias.casefold() for alias in _LOOT_GAME_NAMES.get(str(game_id or "").casefold(), ())
-        if re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", alias)
-    )
-    is_vortex_game_userlist = target.name.casefold() == "userlist.yaml" and target.parent.name.casefold() in known_game_folders
-    is_vortex_profile_userlist = (
-        target.name.casefold() == "userlist.yaml"
-        and target.parent.parent.name.casefold() == "profiles"
-        and bool(re.fullmatch(r"[A-Za-z0-9_-]{3,80}", target.parent.name))
-    )
-    if is_vortex_profile_userlist:
-        scope = "vortex_profile_local"
-    elif is_vortex_game_userlist:
-        scope = "vortex_game_global"
-    else:
-        scope = "loot_game_global"
-    operation = "merged" if existing_document is not None else "created"
-    logger.info("Imported LOOT userlist (%s) to %s; scope=%s backup=%s merge_stats=%s",
-                operation, target, scope, backup, merge_stats)
-    return {"status": "merged" if existing_document is not None else "imported",
-            "written": True, "target": str(target), "scope": scope, "operation": operation,
-            "backup": str(backup) if backup else None, "mergeStats": merge_stats,
-            "searchDiagnostics": search_diagnostics or {}}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 

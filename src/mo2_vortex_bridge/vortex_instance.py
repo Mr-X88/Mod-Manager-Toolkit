@@ -8,16 +8,15 @@ and a Windows shortcut launches that exact executable with ``--user-data``.
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from . import windows_native
 from .vortex_files import is_vortex_user_data_folder
 from .vortex_direct import _looks_like_vortex_executable
 
@@ -28,9 +27,6 @@ INSTANCE_NAME = "Instance2"
 DATA_FOLDER_NAME = "Vortex Data"
 SHORTCUT_NAME = "Vortex Instance2.lnk"
 MANIFEST_NAME = ".mvtb-vortex-instance2.json"
-LEGACY_INSTANCE_NAME = "profile2"
-LEGACY_SHORTCUT_NAME = "Vortex Profile2.lnk"
-LEGACY_MANIFEST_NAME = ".mvtb-vortex-profile2.json"
 
 
 def _validate_instance_number(instance_number: int) -> int:
@@ -68,9 +64,6 @@ class VortexInstanceSetup:
     def instance_name(self) -> str:
         return instance_name(self.instance_number)
 
-
-# Backwards-compatible type name for code/plugins that used the original API.
-VortexProfile2Setup = VortexInstanceSetup
 
 
 def _path_key(path: Path) -> str:
@@ -125,59 +118,29 @@ def _discover_executable_in_selection(selection: Path) -> Path | None:
     return None
 
 
-def _powershell_quote(value: str | Path) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
-
-
 def _create_windows_shortcut(
     shortcut_path: Path,
     executable: Path,
     user_data_root: Path,
     *,
-    runner: Callable[..., Any] = subprocess.run,
     platform_name: str | None = None,
 ) -> None:
-    """Create/update a real .lnk with the Windows Shell COM shortcut API."""
+    """Create/update a real .lnk with the Windows Shell link API."""
     if (platform_name or os.name) != "nt":
         raise OSError("Creating a Vortex .lnk shortcut is supported only on Windows.")
 
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
-    arguments = f'--user-data "{user_data_root}"'
-    script = "\n".join((
-        "$ErrorActionPreference = 'Stop'",
-        "$shell = New-Object -ComObject WScript.Shell",
-        f"$shortcut = $shell.CreateShortcut({_powershell_quote(shortcut_path)})",
-        f"$shortcut.TargetPath = {_powershell_quote(executable)}",
-        f"$shortcut.Arguments = {_powershell_quote(arguments)}",
-        f"$shortcut.WorkingDirectory = {_powershell_quote(executable.parent)}",
-        f"$shortcut.IconLocation = {_powershell_quote(str(executable) + ',0')}",
-        f"$shortcut.Description = {_powershell_quote('Vortex isolated user-data instance: ' + user_data_root.name)}",
-        "$shortcut.Save()",
-        "if (-not (Test-Path -LiteralPath " + _powershell_quote(shortcut_path) + ")) { throw 'Shortcut was not created.' }",
-    ))
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    command = [
-        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-EncodedCommand", encoded,
-    ]
     try:
-        result = runner(
-            command, capture_output=True, text=True, timeout=30, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        windows_native.create_shortcut(
+            shortcut_path, executable,
+            arguments=f'--user-data "{user_data_root}"',
+            working_directory=executable.parent,
+            description=f"Vortex isolated user-data instance: {user_data_root.name}",
         )
-    except Exception as exc:
-        raise OSError(f"Could not create the Vortex instance shortcut: {exc}") from exc
-    return_code = int(getattr(result, "returncode", 1))
-    if return_code != 0 or not shortcut_path.is_file():
-        output = "\n".join(part for part in (
-            str(getattr(result, "stdout", "") or "").strip(),
-            str(getattr(result, "stderr", "") or "").strip(),
-        ) if part)
-        detail = f" PowerShell output: {output}" if output else ""
-        raise OSError(
-            f"Windows could not create the shortcut '{shortcut_path}' "
-            f"(exit={return_code}).{detail}"
-        )
+    except OSError as exc:
+        raise OSError(f"Windows could not create the shortcut '{shortcut_path}': {exc}") from exc
+    if not shortcut_path.is_file():
+        raise OSError(f"Windows could not create the shortcut '{shortcut_path}'.")
 
 
 def _load_manifest(manifest_path: Path) -> dict[str, Any] | None:
@@ -236,101 +199,11 @@ def _instance_root_is_safe_to_reuse(user_data_root: Path, game_id: str) -> bool:
     return True
 
 
-def _migrate_legacy_profile2_to_instance2(data_container: Path, logger: logging.Logger | None = None) -> bool:
-    """Safely rename the exact MVTB-managed legacy profile2 folder to Instance2.
-
-    Unknown folders are never adopted. If both roots exist, or the LevelDB is
-    still locked, the migration is refused instead of merging or overwriting data.
-    """
-    legacy_manifest_path = data_container / LEGACY_MANIFEST_NAME
-    legacy_root = data_container / LEGACY_INSTANCE_NAME
-    target_root = data_container / "Instance2"
-    legacy_manifest = _load_manifest(legacy_manifest_path)
-    if legacy_manifest is None:
-        return False
-    try:
-        recorded = Path(str(legacy_manifest.get("userData") or "")).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if (str(legacy_manifest.get("instanceName") or "").casefold() != LEGACY_INSTANCE_NAME.casefold()
-            or _path_key(recorded) != _path_key(legacy_root)):
-        return False
-    if target_root.exists():
-        new_marker = data_container / instance_manifest_name(2)
-        managed_new = _load_manifest(new_marker)
-        if (isinstance(managed_new, dict)
-                and str(managed_new.get("instanceName") or "").casefold() == "instance2"
-                and _path_key(Path(str(managed_new.get("userData") or "")).expanduser().resolve())
-                == _path_key(target_root)):
-            # A separately prepared Instance2 is already authoritative. Leave
-            # the old profile2 folder untouched rather than merging or replacing.
-            return False
-        raise FileExistsError(
-            f"Both legacy Vortex data and an unrecognized/new Instance2 folder exist. Nothing was moved or merged: "
-            f"legacy={legacy_root}; new={target_root}. Choose which instance to keep manually."
-        )
-    if not legacy_root.is_dir():
-        return False
-    state_db = legacy_root / "state.v2"
-    lock_file = state_db / "LOCK" if state_db.is_dir() else None
-    if lock_file is not None and lock_file.exists():
-        raise RuntimeError(
-            f"The old Vortex instance appears to be running or still locked ({lock_file}). "
-            "Close Vortex completely before renaming profile2 to Instance2."
-        )
-    # The state.v2 file-backed format does not expose a LevelDB LOCK file, so
-    # also verify that Vortex itself is closed before moving the user-data root.
-    try:
-        from .vortex_direct import find_running_mod_managers
-        running = find_running_mod_managers()
-    except Exception as exc:
-        raise RuntimeError(
-            "Could not verify that Vortex is closed. The legacy profile2 folder was not renamed. "
-            f"Close Vortex and retry. Details: {exc}"
-        ) from exc
-    if any("vortex" in str(item).casefold() for item in (running or [])):
-        raise RuntimeError(
-            "Vortex is currently running. Close every Vortex window/process before renaming "
-            "the legacy user-data folder to Instance2. No files were moved."
-        )
-    executable = Path(str(legacy_manifest.get("executable") or "")).expanduser().resolve()
-    if not _looks_like_vortex_executable(executable):
-        raise FileNotFoundError(
-            f"The old Profile2 marker does not point to a valid Vortex.exe: {executable}"
-        )
-
-    data_container.mkdir(parents=True, exist_ok=True)
-    new_manifest_path = data_container / instance_manifest_name(2)
-    new_shortcut_path = data_container / instance_shortcut_name(2)
-    payload = {
-        "schemaVersion": 1,
-        "instanceName": "Instance2",
-        "executable": str(executable),
-        "userData": str(target_root),
-        "stagingTemplate": "{USERDATA}/{GAME}/mods",
-        "shortcut": str(new_shortcut_path),
-        "migratedFrom": str(legacy_root),
-    }
-    os.replace(legacy_root, target_root)
-    try:
-        _write_manifest(new_manifest_path, payload)
-        legacy_manifest_path.unlink(missing_ok=True)
-    except Exception:
-        # Restore the original folder name if the marker migration fails.
-        if target_root.exists() and not legacy_root.exists():
-            os.replace(target_root, legacy_root)
-        raise
-    if logger:
-        logger.info("Renamed the recognized legacy Vortex data folder: %s -> %s", legacy_root, target_root)
-    return True
-
-
 def _setup_from_manifest(
     selected: Path,
     *,
     instance_number: int,
     game_id: str,
-    runner: Callable[..., Any],
     platform_name: str | None,
     logger: logging.Logger | None,
     create_shortcut: bool,
@@ -371,8 +244,7 @@ def _setup_from_manifest(
         shortcut_path = container / instance_shortcut_name(number)
         if create_shortcut:
             _create_windows_shortcut(
-                shortcut_path, executable, user_data_root,
-                runner=runner, platform_name=platform_name,
+                shortcut_path, executable, user_data_root, platform_name=platform_name,
             )
         initialized = (user_data_root / "state.v2").exists() or is_vortex_user_data_folder(user_data_root)
         if logger:
@@ -393,7 +265,6 @@ def prepare_vortex_instance(
     instance_number: int = 2,
     game_id: str = "skyrimse",
     create_shortcut: bool = True,
-    runner: Callable[..., Any] = subprocess.run,
     platform_name: str | None = None,
     logger: logging.Logger | None = None,
 ) -> VortexInstanceSetup | None:
@@ -410,23 +281,8 @@ def prepare_vortex_instance(
     if not game or any(char in game for char in '\\/:*?"<>|'):
         raise ValueError(f"Invalid Vortex game ID for {name} staging: {game_id!r}")
 
-    # Migrate the previous Profile2 folder only when its exact MVTB marker proves
-    # ownership and the new Instance2 path is unused. It is never a blind rename.
-    if number == 2:
-        possible_containers: list[Path] = []
-        if selected.name.casefold() in {LEGACY_INSTANCE_NAME.casefold(), name.casefold()}:
-            possible_containers.append(selected.parent)
-        elif selected.name.casefold() == DATA_FOLDER_NAME.casefold():
-            possible_containers.append(selected)
-        else:
-            selected_executable = _discover_executable_in_selection(selected)
-            if selected_executable is not None:
-                possible_containers.append(selected_executable.parent.parent / DATA_FOLDER_NAME)
-        for container in possible_containers:
-            _migrate_legacy_profile2_to_instance2(container.resolve(), logger=logger)
-
     reopened = _setup_from_manifest(
-        selected, instance_number=number, game_id=game, runner=runner,
+        selected, instance_number=number, game_id=game,
         platform_name=platform_name, logger=logger, create_shortcut=create_shortcut,
     )
     if reopened is not None:
@@ -434,14 +290,6 @@ def prepare_vortex_instance(
 
     executable = _discover_executable_in_selection(selected)
     if executable is None:
-        # When the selected path is the legacy profile2 root, its marker may
-        # already have been migrated; resolve the new Instance2 sibling.
-        if number == 2 and selected.name.casefold() == LEGACY_INSTANCE_NAME.casefold():
-            return _setup_from_manifest(
-                selected.parent / name, instance_number=number, game_id=game,
-                runner=runner, platform_name=platform_name, logger=logger,
-                create_shortcut=create_shortcut,
-            )
         return None
     executable = executable.resolve()
     installation_root = executable.parent.resolve()
@@ -460,7 +308,6 @@ def prepare_vortex_instance(
         raise NotADirectoryError(f"The Vortex data container path is not a directory: {data_container}")
 
     existing_manifest = _load_manifest(manifest_path)
-    migrated_from = None
     if existing_manifest is not None:
         existing_root = Path(str(existing_manifest.get("userData") or "")).expanduser().resolve()
         if (str(existing_manifest.get("instanceName") or "").casefold() != name.casefold()
@@ -468,7 +315,6 @@ def prepare_vortex_instance(
             raise ValueError(
                 f"The existing Vortex data-container marker belongs to another user-data path: {manifest_path}"
             )
-        migrated_from = existing_manifest.get("migratedFrom")
 
     if not _instance_root_is_safe_to_reuse(user_data_root, game):
         raise FileExistsError(
@@ -483,8 +329,7 @@ def prepare_vortex_instance(
 
     if create_shortcut:
         _create_windows_shortcut(
-            shortcut_path, executable, user_data_root,
-            runner=runner, platform_name=platform_name,
+            shortcut_path, executable, user_data_root, platform_name=platform_name,
         )
     manifest_payload = {
         "schemaVersion": 1,
@@ -495,8 +340,6 @@ def prepare_vortex_instance(
         "stagingTemplate": "{USERDATA}/{GAME}/mods",
         "shortcut": str(shortcut_path),
     }
-    if migrated_from:
-        manifest_payload["migratedFrom"] = str(migrated_from)
     _write_manifest(manifest_path, manifest_payload)
     initialized = (user_data_root / "state.v2").exists() or is_vortex_user_data_folder(user_data_root)
 
@@ -511,11 +354,6 @@ def prepare_vortex_instance(
         executable, data_container, user_data_root, staging_root,
         shortcut_path, manifest_path, created_user_data_root, initialized, number,
     )
-
-
-# Compatibility entry points retained for older internal tests/callers.
-def prepare_vortex_profile2_instance(selection: str | Path, **kwargs: Any) -> VortexInstanceSetup | None:
-    return prepare_vortex_instance(selection, instance_number=2, **kwargs)
 
 
 def is_prepared_vortex_instance_user_data(user_data_root: str | Path, instance_number: int = 2) -> bool:
@@ -546,7 +384,7 @@ def vortex_instance_requires_first_launch(user_data_root: str | Path, instance_n
 
 def find_vortex_instance_shortcut(
     search_roots: list[str | Path], user_data_root: str | Path, *,
-    runner: Callable[..., Any] = subprocess.run, platform_name: str | None = None,
+    platform_name: str | None = None,
 ) -> Path | None:
     """Find a Windows shortcut that targets this exact --user-data root."""
     if (platform_name or os.name) != "nt":
@@ -566,25 +404,11 @@ def find_vortex_instance_shortcut(
             if key in seen:
                 continue
             seen.add(key)
-            script = "\n".join((
-                "$ErrorActionPreference = 'Stop'",
-                "$shell = New-Object -ComObject WScript.Shell",
-                f"$s = $shell.CreateShortcut({_powershell_quote(link)})",
-                "Write-Output ($s.TargetPath)",
-                "Write-Output ($s.Arguments)",
-            ))
-            encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
             try:
-                result = runner(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], capture_output=True, text=True, timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except Exception:
+                raw_target, args = windows_native.read_shortcut(link)
+            except OSError:
                 continue
-            if int(getattr(result, "returncode", 1)) != 0:
-                continue
-            lines = [line.strip() for line in str(getattr(result, "stdout", "") or "").splitlines() if line.strip()]
-            if len(lines) < 2:
-                continue
-            target = Path(lines[0].strip('"')).expanduser()
-            args = lines[1]
+            target = Path(raw_target)
             match = re.search(r'--user-data\s+(?:"([^"]+)"|(\S+))', args, flags=re.IGNORECASE)
             argument_path = (match.group(1) or match.group(2)) if match else ""
             if (target.name.casefold() == "vortex.exe" and argument_path
@@ -593,24 +417,7 @@ def find_vortex_instance_shortcut(
     return None
 
 
-def is_prepared_vortex_profile2_user_data(user_data_root: str | Path) -> bool:
-    return is_prepared_vortex_instance_user_data(user_data_root, 2)
-
-
-def vortex_profile2_requires_first_launch(user_data_root: str | Path) -> bool:
-    return vortex_instance_requires_first_launch(user_data_root, 2)
-
-
-def find_profile2_shortcut(
-    search_roots: list[str | Path], user_data_root: str | Path, *,
-    runner: Callable[..., Any] = subprocess.run, platform_name: str | None = None,
-) -> Path | None:
-    return find_vortex_instance_shortcut(
-        search_roots, user_data_root, runner=runner, platform_name=platform_name,
-    )
-
-
-def launch_profile2_shortcut(shortcut_path: str | Path) -> None:
+def launch_vortex_instance_shortcut(shortcut_path: str | Path) -> None:
     """Launch the verified Windows shortcut once."""
     path = Path(shortcut_path).expanduser().resolve()
     if not path.is_file() or path.suffix.casefold() != ".lnk":

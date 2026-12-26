@@ -290,8 +290,17 @@ class VortexLocalImportAndProfileReplaceTests(unittest.TestCase):
         self.assertFalse(vortex_direct._versions_differ_for_local_import(
             {"version": "v1.2.0"}, {"attributes": {"version": "1.2"}},
         ))
+        for mo2, vortex in (("0.5.25.0", "0.5.25"), ("0.5.0.0b", "0.5b"), ("0.0.1.43.0.0", "1.43")):
+            self.assertFalse(vortex_direct._versions_differ_for_local_import(
+                {"version": mo2}, {"attributes": {"version": vortex}}), mo2)
         self.assertFalse(vortex_direct._versions_differ_for_local_import(
             {"version": "2.0"}, {"attributes": {}},
+        ))
+        self.assertTrue(vortex_direct._versions_differ_for_local_import(
+            {"version": "2.0", "identifiers": {"nexusFileId": 5}}, {"attributes": {"version": "1.0", "fileId": 6}},
+        ))
+        self.assertFalse(vortex_direct._versions_differ_for_local_import(
+            {"version": "2.0", "identifiers": {"nexusFileId": 5}}, {"attributes": {"version": "1.0", "fileId": 5}},
         ))
         self.assertTrue(vortex_direct._versions_differ_for_local_import(
             {"version": "2.0"}, {"attributes": {"version": "1.0"}},
@@ -347,11 +356,11 @@ class VortexLocalImportAndProfileReplaceTests(unittest.TestCase):
         self.assertEqual(set(result["persistent"]["profiles"]["profile-a"]["modState"]), {"new"})
         self.assertIn("keep", result["persistent"]["mods"]["skyrimse"])
 
-    def test_profile_features_use_current_vortex_root_field(self):
+    def test_profile_features_use_only_current_vortex_root_field(self):
         profile = {"values": {"features": {"legacy": True}}}
         vortex_direct._set_profile_feature(profile, "local_saves", True)
         self.assertEqual(profile["features"], {"local_saves": True})
-        self.assertNotIn("values", profile)
+        self.assertEqual(profile["values"], {"features": {"legacy": True}})
         self.assertEqual(vortex_direct._profile_feature_values(profile), {"local_saves": True})
 
 

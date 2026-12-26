@@ -584,7 +584,6 @@ def resolve_profile_requirement_edges(
     game_master_names: set[str] | None = None,
     corroborating_dependency_edges: list[dict[str, Any]] | None = None,
     corroborating_dependency_diagnostics: list[dict[str, Any]] | None = None,
-    loot_userlist: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Resolve Nexus page/file and plugin-master requirements for the active game.
 
@@ -640,25 +639,6 @@ def resolve_profile_requirement_edges(
             all_plugin_owners[basename].add(ref)
             if active_plugins is not None and basename in active_plugins:
                 plugin_owners[basename].add(ref)
-
-    # LOOT userlist req entries are an offline, explicit source of implicit
-    # plugin dependencies. Do not treat LOOT after (ordering only), inc, msg,
-    # regex plugin names or conditional req entries as hard dependencies.
-    loot_req_entries_by_plugin: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    loot_plugins = loot_userlist.get("plugins") if isinstance(loot_userlist, dict) else None
-    if isinstance(loot_plugins, list):
-        for loot_index, loot_entry in enumerate(loot_plugins):
-            if not isinstance(loot_entry, dict):
-                continue
-            raw_plugin_name = loot_entry.get("name")
-            if not isinstance(raw_plugin_name, str):
-                continue
-            plugin_name = raw_plugin_name.strip()
-            # LOOT treats : \ * ? | as regex indicators. A static offline
-            # resolver must not guess which installed plugin a pattern denotes.
-            if (not plugin_name or any(char in plugin_name for char in r":\*?|\\/")):
-                continue
-            loot_req_entries_by_plugin[plugin_name.casefold()].append(loot_entry)
 
     edges: list[dict[str, Any]] = []
     reports: list[dict[str, Any]] = []
@@ -1038,122 +1018,6 @@ def resolve_profile_requirement_edges(
                 add("plugin_master", owner_ref, identity, candidates,
                     f"plugin-{entry_index + 1}")
 
-        # LOOT userlist "req" is an explicit requirement that a plugin file be
-        # present. Unlike "after", it is dependency evidence. It is converted
-        # only when both plugin names are literal, unconditional, active, and
-        # each maps to exactly one active source mod. Conditional rules are
-        # deliberately left unresolved because MVTB does not evaluate LOOT's
-        # condition language.
-        if loot_req_entries_by_plugin:
-            owner_plugin_files = (
-                owner_record.get("pluginFiles")
-                if isinstance(owner_record.get("pluginFiles"), list) else []
-            )
-            seen_owner_plugin_names: set[str] = set()
-            for owner_plugin_value in owner_plugin_files:
-                owner_plugin_name = Path(_text(owner_plugin_value).replace("\\", "/")).name
-                owner_plugin_key = owner_plugin_name.casefold()
-                if not owner_plugin_key or owner_plugin_key in seen_owner_plugin_names:
-                    continue
-                seen_owner_plugin_names.add(owner_plugin_key)
-                owner_loot_entries = loot_req_entries_by_plugin.get(owner_plugin_key, [])
-                if not owner_loot_entries:
-                    continue
-                if active_plugins is None:
-                    for loot_entry_index, _loot_entry in enumerate(owner_loot_entries, start=1):
-                        report(
-                            "loot_userlist_req", owner_ref,
-                            f"plugin={owner_plugin_name};entry={loot_entry_index}",
-                            "ignored", "plugin_activation_unavailable",
-                        )
-                    continue
-                if owner_plugin_key not in active_plugins:
-                    for loot_entry_index, _loot_entry in enumerate(owner_loot_entries, start=1):
-                        report(
-                            "loot_userlist_req", owner_ref,
-                            f"plugin={owner_plugin_name};entry={loot_entry_index}",
-                            "ignored", "owner_plugin_not_active",
-                            all_plugin_owners.get(owner_plugin_key, set()),
-                        )
-                    continue
-                for loot_entry_index, loot_entry in enumerate(owner_loot_entries, start=1):
-                    if loot_entry.get("enabled") is False:
-                        report(
-                            "loot_userlist_req", owner_ref,
-                            f"plugin={owner_plugin_name};entry={loot_entry_index}",
-                            "ignored", "loot_userlist_entry_disabled",
-                        )
-                        continue
-                    if loot_entry.get("condition"):
-                        report(
-                            "loot_userlist_req", owner_ref,
-                            f"plugin={owner_plugin_name};entry={loot_entry_index}",
-                            "ignored", "conditional_owner_metadata_not_evaluated",
-                        )
-                        continue
-                    raw_req = loot_entry.get("req")
-                    req_values = raw_req if isinstance(raw_req, list) else ([raw_req] if raw_req is not None else [])
-                    for req_index, req_value in enumerate(req_values, start=1):
-                        if isinstance(req_value, dict):
-                            if req_value.get("condition"):
-                                report(
-                                    "loot_userlist_req", owner_ref,
-                                    f"plugin={owner_plugin_name};req={req_index};name={_text(req_value.get('name')) or 'unknown'}",
-                                    "ignored", "conditional_req_not_evaluated",
-                                    group_id=f"loot-{owner_plugin_key}-{loot_entry_index}-{req_index}",
-                                )
-                                continue
-                            required_name_value = req_value.get("name")
-                        else:
-                            required_name_value = req_value
-                        if not isinstance(required_name_value, str):
-                            report(
-                                "loot_userlist_req", owner_ref,
-                                f"plugin={owner_plugin_name};req={req_index}",
-                                "ignored", "non_literal_req_entry",
-                                group_id=f"loot-{owner_plugin_key}-{loot_entry_index}-{req_index}",
-                            )
-                            continue
-                        required_name = required_name_value.strip()
-                        if (not required_name or any(
-                            char in required_name for char in r":\*?|\\/"
-                        )):
-                            report(
-                                "loot_userlist_req", owner_ref,
-                                f"plugin={owner_plugin_name};req={req_index};name={required_name or 'unknown'}",
-                                "ignored", "regex_or_invalid_req_name_not_resolved",
-                                group_id=f"loot-{owner_plugin_key}-{loot_entry_index}-{req_index}",
-                            )
-                            continue
-                        required_key = Path(required_name.replace("\\", "/")).name.casefold()
-                        identity = f"plugin={owner_plugin_name};requires_file={required_name}"
-                        base_masters = _base_game_masters(game_id)
-                        base_masters.update(
-                            Path(_text(value).replace("\\", "/")).name.casefold()
-                            for value in (game_master_names or set()) if _text(value)
-                        )
-                        is_skyrim_creation_club = (
-                            _game_key(game_id) in {"skyrimse", "skyrimvr"}
-                            and bool(re.fullmatch(r"cc[a-z]{4,8}\d{3}-.+\.(?:esm|esl|esp)", required_key))
-                        )
-                        group_id = f"loot-{owner_plugin_key}-{loot_entry_index}-{req_index}"
-                        if required_key in base_masters or is_skyrim_creation_club:
-                            report("loot_userlist_req", owner_ref, identity, "ignored", "game_master", group_id=group_id)
-                            continue
-                        active_candidates = set(plugin_owners.get(required_key, set()))
-                        all_candidates = set(all_plugin_owners.get(required_key, set()))
-                        if not active_candidates:
-                            reason = (
-                                "required_plugin_not_active" if all_candidates
-                                else "required_plugin_not_found_in_active_mods"
-                            )
-                            report(
-                                "loot_userlist_req", owner_ref, identity, "unresolved",
-                                reason, all_candidates, group_id,
-                            )
-                            continue
-                        add("loot_userlist_req", owner_ref, identity, active_candidates, group_id)
-
         # Explicit dependency metadata preserved by the Bridge from Vortex or
         # another manager is another offline source. It is intentionally more
         # conservative than Nexus page metadata: only entries explicitly marked
@@ -1265,16 +1129,6 @@ def resolve_profile_requirement_edges(
                     has_identity = bool(name_key)
                     candidates = set(by_nexus_name.get(name_key, set())) if name_key else set()
                     used_identity.append(f"exact_name={name_value or '?'}")
-                elif reference_value:
-                    # Legacy Bridge metadata without targetReferenceField is
-                    # deliberately restricted to exact refs/keys. Numeric text
-                    # is not silently reinterpreted as a Nexus Mod ID.
-                    has_identity = True
-                    candidates = set(by_vortex_key.get(reference_value, set()))
-                    if reference_value in records:
-                        candidates.add(reference_value)
-                    used_identity.append(f"legacy_exact_ref_or_vortex_key={reference_value}")
-
                 # Secondary exact IDs corroborate a primary identity. If the
                 # supplied fields disagree, keep the entry unresolved rather
                 # than choosing whichever lookup happened to return a result.
@@ -1327,7 +1181,7 @@ def resolve_profile_requirement_edges(
     # already-resolved dependency rules declared by the same requiring mod.
     # Do not use another owner's edge, a second unresolved page requirement,
     # file conflicts, or a weak name/mod-ID guess as corroboration.
-    corroboration_sources = {"nexus_file", "plugin_master", "loot_userlist_req", "companion_dependency_metadata", "vortex_requires", "vortex_order_rule"}
+    corroboration_sources = {"nexus_file", "plugin_master", "companion_dependency_metadata", "vortex_requires", "vortex_order_rule"}
     evidence_edges: list[dict[str, Any]] = [
         edge for edge in edges
         if edge.get("source") in corroboration_sources
@@ -1380,7 +1234,7 @@ def resolve_profile_requirement_edges(
             }
             for item in reports
             if item.get("ownerModRef") == owner
-            and item.get("source") in {"nexus_file", "plugin_master", "loot_userlist_req"}
+            and item.get("source") in {"nexus_file", "plugin_master"}
             and item.get("status") in {"unresolved", "ignored"}
         ]
         owner_rule_diagnostics.extend(order_diagnostics)

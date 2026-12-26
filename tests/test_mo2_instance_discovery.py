@@ -2,6 +2,7 @@
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -14,6 +15,17 @@ from mo2_vortex_bridge.transfer_gui import _build_target_manager_launch_spec
 
 
 class MO2InstanceDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        # An open or remembered MO2 of this computer is not part of these tests.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        appdata = patch.dict(os.environ, {"APPDATA": temporary.name})
+        appdata.start()
+        self.addCleanup(appdata.stop)
+        running = patch.object(mo2_instance, "_running_mo2_executables", return_value=[])
+        running.start()
+        self.addCleanup(running.stop)
+
     def _write_instance(self, root: Path, *, base: Path | None = None, executable: bool = True) -> tuple[Path, Path, Path, Path]:
         root.mkdir(parents=True, exist_ok=True)
         base = base or root
@@ -147,7 +159,7 @@ class MO2InstanceDiscoveryTests(unittest.TestCase):
 
     def test_automatic_detection_finds_portable_instance_from_running_process_anywhere(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "Nonstandard Drive" / "Games Mods" / "Skyrim SE" / "MO2"
+            root = Path(temp) / "Nonstandard Drive" / "Test Data" / "Skyrim SE" / "MO2"
             mods, profiles, downloads, _profile = self._write_instance(root, base=root, executable=True)
             process_exe = root / "ModOrganizer.exe"
             with patch.object(mo2_instance, "_running_mo2_executables", return_value=[process_exe]), \
@@ -177,7 +189,8 @@ class MO2InstanceDiscoveryTests(unittest.TestCase):
                     self.assertEqual(mo2_instance.detect_mo2_instance(), root.resolve())
             hint_file = appdata / "MO2VortexTransferBridge" / "mo2_instance_hints.json"
             self.assertTrue(hint_file.is_file())
-            self.assertIn(str(root.resolve()), hint_file.read_text(encoding="utf-8"))
+            hints = json.loads(hint_file.read_text(encoding="utf-8"))
+            self.assertEqual([item["root"] for item in hints["instances"]], [str(root.resolve())])
 
     def test_selected_executable_folder_is_recognized_even_before_instance_data_is_resolved(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -196,10 +209,60 @@ class MO2InstanceDiscoveryTests(unittest.TestCase):
 
     def test_automatic_detection_has_no_machine_specific_path_constants(self):
         source = Path(mo2_instance.__file__).read_text(encoding="utf-8")
-        self.assertNotIn(r"D:\Games Mods\Skyrim SE\MO2", source)
+        self.assertNotIn(r"D:\Test Data\Skyrim SE\MO2", source)
         self.assertIn("LOCALAPPDATA", source)
         self.assertIn("ModOrganizer.ini", source)
 
 
 if __name__ == "__main__":
     unittest.main()
+    def test_fomod_plus_detector_checks_only_selected_executable_plugins_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "MO2 Instance"
+            data = Path(temp) / "MO2 Data"
+            self._write_instance(root, base=data, executable=False)
+            app = Path(temp) / "MO2 App"
+            app.mkdir()
+            executable = app / "ModOrganizer.exe"
+            executable.write_bytes(b"mock executable")
+            selected_plugins = app / "plugins"
+            selected_plugins.mkdir()
+            (selected_plugins / "fomod_plus_installer.dll").write_bytes(b"dll")
+            (selected_plugins / "fomod_plus_scanner.dll").write_bytes(b"dll")
+            # A matching DLL in the data directory must not count.
+            (data / "plugins").mkdir()
+            (data / "plugins" / "fomod_plus_patch_finder.dll").write_bytes(b"dll")
+            key = os.path.normcase(str(root.resolve()))
+            with patch.dict(mo2_instance._EXECUTABLE_HINTS, {key: executable}):
+                result = mo2_instance.detect_mo2_fomod_plus_plugins(root)
+            self.assertTrue(result["detected"])
+            self.assertEqual(result["files"], ["fomod_plus_installer.dll", "fomod_plus_scanner.dll"])
+
+    def test_fomod_plus_detector_does_not_search_recursively(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "MO2"
+            self._write_instance(root)
+            nested = root / "plugins" / "nested"
+            nested.mkdir(parents=True)
+            (nested / "fomod_plus_installer.dll").write_bytes(b"dll")
+            result = mo2_instance.detect_mo2_fomod_plus_plugins(root)
+            self.assertFalse(result["detected"])
+            self.assertEqual(result["state"], "not_found")
+
+    def test_fomod_plus_detector_ignores_unrelated_and_symlink_dlls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "MO2"
+            self._write_instance(root)
+            plugins = root / "plugins"
+            plugins.mkdir()
+            (plugins / "other_plugin.dll").write_bytes(b"dll")
+            external = Path(temp) / "fomod_plus_scanner.dll"
+            external.write_bytes(b"dll")
+            try:
+                (plugins / "fomod_plus_scanner.dll").symlink_to(external)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symlinks are not available in this test environment")
+            result = mo2_instance.detect_mo2_fomod_plus_plugins(root)
+            self.assertFalse(result["detected"])
+            self.assertEqual(result["files"], [])
+

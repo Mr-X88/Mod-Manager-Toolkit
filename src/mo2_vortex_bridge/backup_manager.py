@@ -28,7 +28,7 @@ from .selection import normalize_selection
 from .mo2_instance import mo2_instance_paths
 
 BACKUP_FORMAT = "mo2-vortex-transfer-backup"
-BACKUP_VERSION = 1
+BACKUP_VERSION = 2
 BACKUP_SUFFIX = ".mvtbackup"
 MAX_VORTEX_METADATA_BACKUP_BYTES = 2 * 1024 * 1024 * 1024
 
@@ -149,9 +149,10 @@ def _backup_path_selected(path: Path, root: Path, kind: str, selection: dict[str
     if in_profile and path.suffix.casefold() == ".ini" and name != "settings.ini":
         if not selection.get("game_settings", True):
             return False
-    if name == "userlist.yaml" or kind == "manager_loot_user_rules":
-        if not selection.get("loot_userlist", True):
-            return False
+    # LOOT's userlist.yaml is deliberately outside MMT backup/restore scope.
+    # The file is preserved in place when a restore swaps a manager root.
+    if name.casefold() == "userlist.yaml":
+        return False
     return True
 
 
@@ -199,15 +200,14 @@ def _selection_preserve_paths(root: Path, manager: str, kind: str,
                     continue
                 if not _backup_path_selected(file_path, root, kind, selection):
                     preserved.add(file_path.relative_to(root).as_posix())
-        if not selection.get("loot_userlist", True):
-            local_userlist = profile_root / "userlist.yaml"
-            if local_userlist.is_file():
-                preserved.add(local_userlist.relative_to(root).as_posix())
-    if manager.casefold() == "vortex" and not selection.get("loot_userlist", True):
+    if manager.casefold() == "vortex":
+        # Game-wide Vortex userlists live beside the profile directory rather
+        # than inside a profile; preserve them on a root swap but never archive
+        # or restore their contents through MMT.
         try:
             for game in root.iterdir():
                 candidate = game / "userlist.yaml"
-                if candidate.is_file() and _is_inside(candidate, root):
+                if candidate.is_file() and _is_inside(candidate, root) and not _is_reparse_point(candidate):
                     preserved.add(candidate.relative_to(root).as_posix())
         except OSError:
             pass
@@ -222,11 +222,10 @@ def _vortex_roots(
     selection: dict[str, bool] | None = None,
     vortex_executable: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover Vortex manager state, profile data, LOOT and external payload roots.
+    """Discover Vortex manager state, profile data and external payload roots.
 
     The default backup remains small: the *live* state.v2 database, Vortex
-    profile folders/LOOT files, profile save folders and LOOT userlists are
-    included. Staging and downloads are recorded but excluded unless the user
+    profile folders and profile save folders are included. Staging and downloads are recorded but excluded unless the user
     explicitly enables the full mod-file backup option.  JSON snapshots are
     not used to discover live metadata: their scheduled backups can be stale.
     """
@@ -257,9 +256,8 @@ def _vortex_roots(
     game_ids = set(str(key) for key in mods_root)
     game_ids.update(str(key) for key in install_paths)
 
-    # Vortex profile folders and game-wide userlist.yaml files live inside
-    # user-data. Discover them both from the live database and by scanning the
-    # shallow <game>/profiles/<profile> directory layout. The filesystem scan
+    # Vortex profile folders live inside user-data. Discover them from the live
+    # database and by scanning the shallow <game>/profiles/<profile> layout. The filesystem scan
     # also catches profile folders which are present on disk but not represented
     # in the current persistent profile collection.
     save_candidates: list[tuple[str, str, Path]] = []
@@ -283,8 +281,7 @@ def _vortex_roots(
         if not game_folder.is_dir() or _is_reparse_point(game_folder):
             continue
         profiles_dir = game_folder / "profiles"
-        userlist_file = game_folder / "userlist.yaml"
-        if (profiles_dir.is_dir() and not _is_reparse_point(profiles_dir)) or userlist_file.is_file():
+        if profiles_dir.is_dir() and not _is_reparse_point(profiles_dir):
             game_ids.add(game_folder.name)
         if not profiles_dir.is_dir() or _is_reparse_point(profiles_dir):
             continue
@@ -318,19 +315,6 @@ def _vortex_roots(
                 logger.warning("Could not resolve profile saves for Vortex game=%s profile=%s: %s",
                                game_id, profile_id, exc)
 
-    for game_id in sorted(game_ids, key=str.casefold):
-        userlist = user_data / game_id / "userlist.yaml"
-        if userlist.is_file() and _is_inside(userlist, user_data):
-            include_paths.append(userlist.relative_to(user_data).as_posix())
-        # Some Vortex installations use an alias-named game folder.
-        try:
-            from .profile_data import vortex_userlist_path
-            native_userlist = vortex_userlist_path(user_data, game_id)
-            if native_userlist.is_file() and _is_inside(native_userlist, user_data):
-                include_paths.append(native_userlist.relative_to(user_data).as_posix())
-        except (OSError, ValueError):
-            pass
-
     if include_mod_files:
         excluded_top_level = {
             "cache", "caches", "webcache", "code cache", "gpucache", "crashpad",
@@ -350,6 +334,9 @@ def _vortex_roots(
     include_paths = sorted(set(include_paths), key=str.casefold)
     roots[0]["include_paths"] = include_paths
     roots[0]["preserve_existing"] = _preserve_unarchived_vortex_paths(user_data, include_paths)
+    roots[0]["preserve_existing"] = sorted(set(roots[0]["preserve_existing"] + _selection_preserve_paths(
+        user_data, "Vortex", "vortex_user_data", chosen,
+    )), key=str.casefold)
     if logger:
         logger.info("Vortex metadata backup allowlist: %s", ", ".join(include_paths))
         logger.info("Vortex backup will preserve %d non-selected user-data paths on restore",
@@ -373,9 +360,6 @@ def _vortex_roots(
             "id": f"vortex_saves_{tag}", "label": f"Vortex profile saves ({game_id}/{profile_id})",
             "path": str(save_dir), "primary": False, "kind": "vortex_profile_saves",
         })
-
-    # External LOOT userlists are added by _add_loot_backup_roots for every
-    # game folder, including games not present in the live Vortex state.
 
     # Staging and downloads are external roots if not located under user-data.
     # They are marked as optional payloads and copied only in full mode.
@@ -544,27 +528,35 @@ def _read_live_vortex_state(
 ) -> dict[str, Any]:
     """Read Vortex's current state.v2, without consulting an aged JSON backup.
 
-    Current Vortex builds use a file-backed database and expose it via the
-    Vortex CLI. Older Vortex builds use a LevelDB directory; for that format
-    the Bridge takes a private consistent copy and opens that copy read-only.
+    A LevelDB directory is copied and only the private copy is opened. If the
+    copy or the database is not readable here, Vortex exports the state itself.
     Vortex must already be closed by the transfer preflight.
     """
     database = user_data / "state.v2"
-    if database.is_file():
-        from .vortex_direct import read_vortex_state_via_cli
+
+    def read_through_vortex() -> dict[str, Any]:
+        from .vortex_cli import read_vortex_state_via_cli
         state = read_vortex_state_via_cli(
             user_data, logger or logging.getLogger(__name__), executable=vortex_executable,
         )
         if logger:
-            logger.info("Vortex backup discovery read live DuckDB state through Vortex CLI: %s", database)
+            logger.info("Vortex backup discovery read the live state through Vortex CLI: %s", database)
         return state
+
+    if database.is_file():
+        return read_through_vortex()
     if database.is_dir():
-        from .vortex_leveldb import VortexLevelDB, copy_leveldb_snapshot
-        with tempfile.TemporaryDirectory(prefix="mvtb-vortex-backup-read-") as temporary:
-            snapshot_db = Path(temporary) / "state.v2"
-            copied = copy_leveldb_snapshot(database, snapshot_db)
-            with VortexLevelDB(snapshot_db, logger=logger, read_only=True) as db:
-                state = db.read_state()
+        from .vortex_leveldb import VortexLevelDB, VortexLevelDBError, copy_leveldb_snapshot
+        try:
+            with tempfile.TemporaryDirectory(prefix="mvtb-vortex-backup-read-") as temporary:
+                snapshot_db = Path(temporary) / "state.v2"
+                copied = copy_leveldb_snapshot(database, snapshot_db)
+                with VortexLevelDB(snapshot_db, logger=logger, read_only=True) as db:
+                    state = db.read_state()
+        except VortexLevelDBError as exc:
+            if logger:
+                logger.warning("Vortex backup discovery could not read a database copy: %s", exc)
+            return read_through_vortex()
         if logger:
             logger.info(
                 "Vortex backup discovery read live LevelDB state.v2 through a private read-only snapshot: "
@@ -575,69 +567,6 @@ def _read_live_vortex_state(
         f"No live Vortex state.v2 database exists in the selected user-data folder: {database}. "
         "A historical JSON backup is not accepted as a substitute for the current manager state."
     )
-
-
-def _add_loot_backup_roots(
-    roots: list[dict[str, Any]], user_data: Path | None, logger: logging.Logger | None,
-) -> list[dict[str, Any]]:
-    """Add every discovered LOOT per-game userlist to the manager backup inventory."""
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if not local_appdata:
-        return roots
-    games_root = Path(local_appdata).expanduser() / "LOOT" / "games"
-    if not games_root.is_dir():
-        return roots
-    try:
-        game_folders = sorted(games_root.iterdir(), key=lambda item: item.name.casefold())
-    except OSError as exc:
-        raise OSError(f"Could not inventory LOOT user rules: {games_root}: {exc}") from exc
-
-    primary = next((item for item in roots if item.get("primary")), None)
-    known_paths = {str(Path(item["path"]).resolve()).casefold() for item in roots if item.get("path")}
-    for game_folder in game_folders:
-        if not game_folder.is_dir():
-            continue
-        if _is_reparse_point(game_folder):
-            raise ValueError(f"LOOT backup contains a symlink/reparse game folder; refusing an incomplete backup: {game_folder}")
-        userlist = game_folder / "userlist.yaml"
-        if not userlist.exists():
-            continue
-        if not userlist.is_file() or _is_reparse_point(userlist):
-            raise ValueError(f"LOOT userlist is not a regular, safe file: {userlist}")
-        if user_data is not None and _is_inside(userlist, user_data):
-            relative = userlist.resolve().relative_to(user_data.resolve()).as_posix()
-            if primary is not None and primary.get("kind") == "vortex_user_data":
-                primary.setdefault("include_paths", []).append(relative)
-            continue
-        folder = game_folder.resolve()
-        marker = str(folder).casefold()
-        if marker in known_paths or any(_is_inside(folder, Path(item["path"])) or _is_inside(Path(item["path"]), folder)
-                                        for item in roots if item.get("path")):
-            continue
-        tag = hashlib.sha1(f"loot|{game_folder.name}".casefold().encode("utf-8")).hexdigest()[:10]
-        roots.append({
-            "id": f"manager_loot_{tag}", "label": f"LOOT user rules ({game_folder.name})",
-            "path": str(folder), "primary": False, "kind": "manager_loot_user_rules",
-        })
-        known_paths.add(marker)
-        if logger:
-            logger.info("LOOT user rules added to manager backup: %s", userlist)
-
-    if primary is not None and primary.get("kind") == "vortex_user_data":
-        candidates = sorted(set(primary.get("include_paths") or []),
-                            key=lambda value: (len(PurePosixPath(value).parts), value.casefold()))
-        include_paths: list[str] = []
-        for value in candidates:
-            candidate_path = PurePosixPath(value)
-            if any(PurePosixPath(parent) == candidate_path or PurePosixPath(parent) in candidate_path.parents
-                   for parent in include_paths):
-                continue
-            include_paths.append(value)
-        primary["include_paths"] = sorted(include_paths, key=str.casefold)
-        primary["preserve_existing"] = _preserve_unarchived_vortex_paths(
-            Path(primary["path"]), primary["include_paths"]
-        )
-    return roots
 
 
 def _roots_for_manager(
@@ -656,7 +585,7 @@ def _roots_for_manager(
         from .transfer import resolve_mo2_instance
         source = resolve_mo2_instance(source)
         roots = _mo2_roots(source, logger, include_mod_files=include_mod_files)
-        return _add_loot_backup_roots(roots, None, logger)
+        return roots
     if manager_key == "vortex":
         from .vortex_files import resolve_vortex_live_user_data_folder
         source = resolve_vortex_live_user_data_folder(source)
@@ -674,7 +603,7 @@ def _roots_for_manager(
             source, logger, include_mod_files=include_mod_files, selection=selection,
             vortex_executable=vortex_executable,
         )
-        return _add_loot_backup_roots(roots, source, logger)
+        return roots
     raise ValueError(f"Unsupported backup manager: {manager!r}")
 
 
@@ -724,7 +653,7 @@ def _iter_files(
 
     if manager.casefold() == "vortex" and kind == "vortex_user_data":
         # Vortex user-data is never blindly walked. The root inventory explicitly
-        # lists the live manager database, profile folders and LOOT files.
+        # lists the live manager database and profile folders.
         # In full mode it also lists the non-cache top-level data directories.
         include_paths = [PurePosixPath(str(value)) for value in root_spec.get("include_paths", ["state.v2"])]
         seen_paths: set[str] = set()
@@ -1115,7 +1044,6 @@ def _write_backup_archive(
                      "vortex_staging", "vortex_downloads",
                  })
                 and not (str(item.get("kind") or "") == "vortex_profile_saves" and not chosen["save_games"])
-                and not (str(item.get("kind") or "") == "manager_loot_user_rules" and not chosen["loot_userlist"])
             ),
         })
     if primary_count != 1:
@@ -1146,7 +1074,7 @@ def _write_backup_archive(
             if manager_name == "Vortex" and not include_mod_files and estimated_bytes > MAX_VORTEX_METADATA_BACKUP_BYTES:
                 raise ValueError(
                     "Vortex manager-state backup exceeds the 2 GiB safety limit. "
-                    "The quick backup includes state.v2, selected profile data, saves and LOOT; "
+                    "The quick backup includes state.v2, selected profile data and saves; "
                     "staging and download payloads remain excluded."
                 )
         if root_spec.get("primary") and root_estimated_files == 0:
@@ -1180,7 +1108,7 @@ def _write_backup_archive(
     selection_for_manifest = dict(manifest_selection or chosen)
     manifest_selection_keys = (
         "profile_membership", "save_games", "game_settings", "plugin_order",
-        "loot_userlist", "mod_files", "downloads",
+        "mod_files", "downloads",
     )
     manifest: dict[str, Any] = {
         "format": BACKUP_FORMAT, "version": BACKUP_VERSION,
@@ -1203,7 +1131,7 @@ def _write_backup_archive(
         logger.info(
             "Starting %s backup for %s (selection=%s)",
             "full" if include_mod_files else "quick manager-state", manager_name,
-            {key: chosen[key] for key in ("profile_membership", "save_games", "game_settings", "plugin_order", "loot_userlist", "mod_files")},
+            {key: chosen[key] for key in ("profile_membership", "save_games", "game_settings", "plugin_order", "mod_files")},
         )
         if not include_mod_files:
             logger.info(
@@ -1320,7 +1248,7 @@ def create_manager_backup(
     logger: logging.Logger | None = None,
     *,
     include_mod_files: bool = False,
-    include_downloads: bool | None = None,
+    include_downloads: bool,
     selection: dict[str, bool] | None = None,
     require_live_vortex_state: bool = False,
     vortex_executable: str | Path | None = None,
@@ -1331,8 +1259,8 @@ def create_manager_backup(
 
     ``include_mod_files`` and ``include_downloads`` select the sidecar payloads.
     The main .mvtbackup always contains only manager state/profile metadata.
-    When ``include_downloads`` is omitted, the legacy API behavior is retained
-    and download archives follow ``include_mod_files``.
+    Download archives are selected explicitly and independently from installed
+    mod payload files.
     """
     chosen = normalize_selection(selection)
     if str(manager).strip().casefold() == "vortex":
@@ -1340,7 +1268,7 @@ def create_manager_backup(
     requested_mod_files = bool(include_mod_files)
     if selection is not None and "mod_files" in selection:
         requested_mod_files = bool(selection.get("mod_files"))
-    requested_downloads = requested_mod_files if include_downloads is None else bool(include_downloads)
+    requested_downloads = bool(include_downloads)
 
     output = Path(output_path).expanduser().resolve() if output_path is not None else None
     if output is None:
@@ -1425,19 +1353,23 @@ def inspect_manager_backup(path: str | Path) -> dict[str, Any]:
             raise ValueError("Backup archive does not contain a readable manifest.json.") from exc
         if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
             raise ValueError("Backup archive format is not recognized.")
-        if manifest.get("backup_mode") not in {None, "manager_state", "full"}:
-            raise ValueError("Backup archive contains an unsupported backup mode.")
+        if manifest.get("backup_mode") not in {"manager_state", "full"}:
+            raise ValueError("Backup archive is missing a supported backup mode.")
         if manifest.get("version") != BACKUP_VERSION:
             raise ValueError(f"Unsupported backup format version: {manifest.get('version')}")
         if manifest.get("manager") not in {"MO2", "Vortex"}:
             raise ValueError("Backup archive manager type is invalid.")
         backup_selection = manifest.get("backup_selection")
-        if backup_selection is not None:
-            allowed_selection = {"profile_membership", "save_games", "game_settings", "plugin_order", "loot_userlist", "mod_files", "downloads"}
-            if (not isinstance(backup_selection, dict)
-                    or set(backup_selection) - allowed_selection
-                    or any(not isinstance(value, bool) for value in backup_selection.values())):
-                raise ValueError("Backup archive contains an invalid data-selection description.")
+        allowed_selection = {"profile_membership", "save_games", "game_settings", "plugin_order", "mod_files", "downloads"}
+        legacy_selection = allowed_selection | {"loot_userlist"}
+        if (not isinstance(backup_selection, dict)
+                or frozenset(backup_selection) not in {frozenset(allowed_selection), frozenset(legacy_selection)}
+                or any(not isinstance(value, bool) for value in backup_selection.values())):
+            raise ValueError("Backup archive contains a missing or invalid data-selection description.")
+        # Backups made by older MMT builds may describe LOOT as a selectable
+        # payload. The setting is retired and intentionally discarded.
+        manifest["backup_selection"] = {key: value for key, value in backup_selection.items()
+                                        if key in allowed_selection}
         descriptor = manifest.get("additional_payloads")
         if descriptor is not None:
             if not isinstance(descriptor, dict):
@@ -1850,7 +1782,8 @@ def restore_manager_backup(
         restore_mod_files=restore_mod_files, restore_downloads=restore_downloads,
     )
     manager = str(manifest["manager"])
-    roots = manifest["roots"]
+    roots = [item for item in manifest["roots"]
+             if not str(item.get("id") or "").startswith(("manager_loot_", "vortex_loot_"))]
     overrides = target_overrides or {}
     known_root_ids = {str(item.get("id")) for item in roots}
     unknown_overrides = set(str(key) for key in overrides) - known_root_ids
@@ -1861,6 +1794,45 @@ def restore_manager_backup(
          if str(item.get("id")) in overrides else expand_restore_path(item["path"]).resolve())
         for item in roots if item.get("payload_included", True)
     ]
+    for item, target in targets:
+        if not target.is_dir() or _is_reparse_point(target):
+            continue
+        kind = str(item.get("kind") or "")
+        preserved = set(str(value) for value in (item.get("preserve_existing") or []))
+        try:
+            if manager == "Vortex" and item.get("primary"):
+                # Current and legacy Vortex builds may have game-wide userlists
+                # beside profile directories, or older profile-local copies.
+                for game_dir in target.iterdir():
+                    if not game_dir.is_dir() or _is_reparse_point(game_dir):
+                        continue
+                    game_userlist = game_dir / "userlist.yaml"
+                    if game_userlist.is_file() and not _is_reparse_point(game_userlist):
+                        preserved.add(game_userlist.relative_to(target).as_posix())
+                    profiles_dir = game_dir / "profiles"
+                    if profiles_dir.is_dir() and not _is_reparse_point(profiles_dir):
+                        for profile_dir in profiles_dir.iterdir():
+                            if not profile_dir.is_dir() or _is_reparse_point(profile_dir):
+                                continue
+                            profile_userlist = profile_dir / "userlist.yaml"
+                            if profile_userlist.is_file() and not _is_reparse_point(profile_userlist):
+                                preserved.add(profile_userlist.relative_to(target).as_posix())
+            elif manager == "MO2" and (item.get("primary") or kind == "mo2_external_profiles"):
+                # Older MO2 backups may contain profile-local userlists.
+                # They are no longer restored, but the currently installed
+                # files must survive the directory swap unchanged.
+                profiles_dir = Path(mo2_instance_paths(target)["profiles"]) if item.get("primary") else target
+                if profiles_dir.is_dir() and not _is_reparse_point(profiles_dir):
+                    for profile_dir in profiles_dir.iterdir():
+                        if not profile_dir.is_dir() or _is_reparse_point(profile_dir):
+                            continue
+                        profile_userlist = profile_dir / "userlist.yaml"
+                        if profile_userlist.is_file() and not _is_reparse_point(profile_userlist):
+                            preserved.add(profile_userlist.relative_to(target).as_posix())
+        except OSError as exc:
+            raise OSError(f"Could not preserve existing manager userlists during legacy backup restore: {target}: {exc}") from exc
+        if preserved:
+            item["preserve_existing"] = sorted(preserved, key=str.casefold)
     if not targets:
         raise ValueError("Backup contains no restorable manager-state payload.")
     for index, (_item, target) in enumerate(targets):
@@ -1892,7 +1864,7 @@ def restore_manager_backup(
             elif manager == "Vortex" and "vortex_user_data" in overrides:
                 safety_roots = _roots_for_manager(
                     "Vortex", existing_primary, logger,
-                    include_mod_files=str(manifest.get("backup_mode") or "full") == "full",
+                    include_mod_files=str(manifest["backup_mode"]) == "full",
                     vortex_executable=vortex_executable,
                 )
             else:
@@ -1907,9 +1879,7 @@ def restore_manager_backup(
                     and not (vortex_state_db.is_file() or vortex_state_db.is_dir())):
                 safety = _write_backup_archive(
                     manager, safety_roots, logger=logger,
-                    # Archives created before the backup_mode field (v0.5.20 and older)
-                    # contained full mod payloads; preserve that as a full safety copy.
-                    include_mod_files=str(manifest.get("backup_mode") or "full") == "full",
+                    include_mod_files=str(manifest["backup_mode"]) == "full",
                 )
                 safety_backup = safety["path"]
 
@@ -1922,7 +1892,9 @@ def restore_manager_backup(
         for item, _target in targets:
             prefix = f"payload/{item['id']}/"
             for info in count_archive.infolist():
-                if info.filename.startswith(prefix) and not info.filename.endswith("/"):
+                relative_name = info.filename[len(prefix):] if info.filename.startswith(prefix) else ""
+                if (relative_name and not info.filename.endswith("/")
+                        and PurePosixPath(relative_name).name.casefold() != "userlist.yaml"):
                     restore_total_bytes += int(info.file_size)
                     restore_total_files += 1
     restore_done_bytes = 0
@@ -1940,7 +1912,8 @@ def restore_manager_backup(
                 staged.append((item, target, stage_root))
                 prefix = f"payload/{item['id']}/"
                 expected_root_infos = [info for info in archive.infolist()
-                                       if info.filename.startswith(prefix) and not info.filename.endswith("/")]
+                                       if info.filename.startswith(prefix) and not info.filename.endswith("/")
+                                       and PurePosixPath(info.filename[len(prefix):]).name.casefold() != "userlist.yaml"]
                 restored_root_files = 0
                 restored_root_bytes = 0
                 for name in sorted(info.filename for info in expected_root_infos):

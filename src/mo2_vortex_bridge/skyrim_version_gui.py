@@ -34,6 +34,7 @@ from .skyrim_patch_sources import (
     promote_downloaded_build,
     read_windows_file_version,
 )
+from .progress_steps import SeenSteps
 from .progress_style import ProgressDisplay
 from .skyrim_version_manager import (
     ReliquaryRuntime,
@@ -404,29 +405,45 @@ def _verify_reliquary_build_identity(
         )
 
     mode = str(verification_mode or "catalog_id").casefold()
+    if mode not in {"label", "catalog_id"}:
+        raise ValueError(f"Unsupported Reliquary verification mode: {mode}")
+    if not expected_label:
+        raise RuntimeError(
+            _tr_source(
+                'Die ausgewählte Zielversion ist ungültig oder enthält keine vollständige Versionsnummer: {__mvtb_0}.',
+                __mvtb_0=target_version or '?',
+            )
+        )
+
     if mode == "label":
-        if not expected_label or actual_triplet != expected_label:
+        # Locally discovered folders have synthetic UI IDs. Their identity is
+        # the executable version hash-identified by Reliquary, not that ID.
+        if actual_triplet != expected_label:
             raise RuntimeError(
                 _tr_source(
                     'Der ausgewählte Downloadordner enthält laut Reliquary Version {__mvtb_0} ' +
                     '(Katalog-ID {__mvtb_1}); ausgewählt wurde Version {__mvtb_2}. ' +
                     'Die Installation bleibt unverändert.',
                     __mvtb_0=actual_triplet, __mvtb_1=actual_id or '—',
-                    __mvtb_2=expected_label or target_version or '?',
+                    __mvtb_2=expected_label,
                 )
             )
-    elif actual_id != str(target_id or "").strip():
-        raise RuntimeError(
-            _tr_source(
-                'Der ausgewählte Downloadordner wurde als {__mvtb_0} erkannt ' +
-                '(Katalog-ID {__mvtb_1}); erwartet wurde {__mvtb_2} ' +
-                '(Katalog-ID {__mvtb_3}). Die Installation bleibt unverändert.',
-                __mvtb_0=actual_triplet, __mvtb_1=actual_id or '—',
-                __mvtb_2=expected_label or target_version or '?',
-                __mvtb_3=str(target_id or '—'),
+    else:
+        expected_id = str(target_id or "").strip()
+        if not expected_id or actual_id != expected_id:
+            raise RuntimeError(
+                _tr_source(
+                    'Der ausgewählte Downloadordner wurde als {__mvtb_0} erkannt ' +
+                    '(Katalog-ID {__mvtb_1}); erwartet wurde {__mvtb_2} ' +
+                    '(Katalog-ID {__mvtb_3}). Die Installation bleibt unverändert.',
+                    __mvtb_0=actual_triplet, __mvtb_1=actual_id or '—',
+                    __mvtb_2=expected_label,
+                    __mvtb_3=expected_id or '—',
+                )
             )
-        )
-        if expected_label and actual_triplet != expected_label:
+        # A catalog ID and the version label are separate evidence. Both must
+        # agree; a stale/malformed catalog row must never bless different bytes.
+        if actual_triplet != expected_label:
             raise RuntimeError(
                 _tr_source(
                     'Reliquary-Katalog-ID stimmt überein, aber die erkannte Version {__mvtb_0} ' +
@@ -1596,6 +1613,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
         self._active_worker_operation = operation
         self._progress_phase_position = None
         self._progress_phase_last_percent = None
+        self._progress_steps = SeenSteps()
         self._set_busy(True, switching=operation in {"switch", "download_auto", "apply_patch", "promote_download"})
         self._set_progress_indeterminate(self._t("skyrim_vm_working"))
         self._last_logged_phase = None
@@ -1939,6 +1957,14 @@ class SkyrimVersionManagerPanel(ttk.Frame):
             return f"{value / (1024 ** 2):.1f} MiB"
         return f"{value / 1024:.1f} KiB"
 
+    def _step_counter(self, phase: str, amount: str) -> str:
+        """Put the number of the running operation in front of the amount."""
+        steps = getattr(self, "_progress_steps", None)
+        if steps is None or isinstance(getattr(self, "_progress_phase_position", None), tuple):
+            return amount  # a known plan already shows "2/5"
+        text = self._t("skyrim_vm_progress_step", step=steps.number(phase))
+        return f"{text} · {amount}" if amount else text
+
     def _progress_counter_text(self, done: float, total: float, phase: str = "") -> str:
         """Format the independent right-side counter shown above the bar."""
         if total <= 0 or "hpatchz" in str(phase).casefold():
@@ -2053,6 +2079,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         process = subprocess.Popen(args, **kwargs)
+        self.events.put(("progress_run",))
         parsed: dict[str, Any] = {"versions": [], "current": None, "done": None, "error": None, "steam": None}
         assert process.stdout is not None
         for raw_line in process.stdout:
@@ -2181,9 +2208,10 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                         progress_detail=lambda phase, done, total: self.events.put(("file_progress", phase, done, total)),
                     )
                     verify_installed = self._run_reliquary_process(runtime, "identify", str(folder))
-                    installed_current = verify_installed.get("current") or {}
-                    if installed_current.get("id") != target_id:
-                        raise RuntimeError(_tr_source('Nach dem Übernehmen wurde die Zielversion nicht bestätigt. Das Original-Backup ist erhalten.'))
+                    installed_current = _verify_reliquary_build_identity(
+                        verify_installed.get("current"), target_id, completed_target,
+                        verification_mode="catalog_id",
+                    )
                     self.events.put(("detected", verify_installed.get("versions", []), installed_current))
                     self.events.put(("done", True, f"{self._t('skyrim_vm_promote_done')} Backup: {backup}"))
                     return
@@ -2191,13 +2219,14 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                 if parsed.get("cancelled"):
                     self.events.put(("done", True, self._t("skyrim_vm_cancelled")))
                     return
-                label = (parsed.get("done") or [target_id or ""])[0]
-                self.events.put(("status", self._t("skyrim_vm_switch_done", version=label)))
+                label = str(payload.get("target_label") or (parsed.get("done") or [""])[0] or "")
                 verify = self._run_reliquary_process(runtime, "identify", str(folder))
-                actual = (verify.get("current") or {}).get("label")
-                if actual and compare_build_versions(actual, payload.get("target_label") or label) != 0:
-                    raise RuntimeError(_tr_source('Nach dem Wechsel wurde {__mvtb_0} statt {__mvtb_1} erkannt.', __mvtb_0=actual, __mvtb_1=label))
-                self.events.put(("detected", verify.get("versions", []), verify.get("current")))
+                installed_current = _verify_reliquary_build_identity(
+                    verify.get("current"), target_id, label,
+                    verification_mode="catalog_id",
+                )
+                self.events.put(("status", self._t("skyrim_vm_switch_done", version=label)))
+                self.events.put(("detected", verify.get("versions", []), installed_current))
                 self.events.put(("done", True, self._t("skyrim_vm_switch_done", version=label)))
                 return
 
@@ -2270,12 +2299,15 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                     progress=lambda message: self.events.put(("status", message)),
                     progress_detail=promote_progress_detail,
                 )
-                self.completed_download_dir = None
                 self.events.put(("progress_phase", 5, len(_PROMOTE_DOWNLOAD_PHASES), "verify_install"))
                 verify = self._run_reliquary_process(runtime, "identify", str(folder))
-                if verify.get("current"):
-                    self.events.put(("log", self._reliquary_identification_log(verify["current"])))
-                self.events.put(("detected", verify.get("versions", []), verify.get("current")))
+                installed_current = _verify_reliquary_build_identity(
+                    verify.get("current"), target_id, str(payload.get("target_version") or ""),
+                    verification_mode=str(payload.get("verification_mode") or "catalog_id"),
+                )
+                self.events.put(("log", self._reliquary_identification_log(installed_current)))
+                self.events.put(("detected", verify.get("versions", []), installed_current))
+                self.completed_download_dir = None
                 self.events.put(("done", True, f"{self._t('skyrim_vm_promote_done')} Backup: {backup}"))
                 return
 
@@ -2311,6 +2343,9 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                     self._append_log(str(item[1]))
                 elif kind == "log":
                     self._append_log(str(item[1]))
+                elif kind == "progress_run":
+                    if getattr(self, "_progress_steps", None) is not None:
+                        self._progress_steps.start_run()
                 elif kind == "progress_phase":
                     _kind, phase_index, phase_total, phase_key = item[:4]
                     try:
@@ -2332,7 +2367,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                         phase_label = self._progress_phase_label(phase)
                         self._set_progress_display(
                             done, total, phase_label,
-                            counter_text=self._progress_counter_text(done, total, phase),
+                            counter_text=self._step_counter(phase, self._progress_counter_text(done, total, phase)),
                         )
                         self._log_progress_milestone(f"reliquary:{phase}", phase, done, total)
                     except (TypeError, ValueError, IndexError):
@@ -2347,7 +2382,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                         phase_label = self._progress_phase_label("fetching")
                         self._set_progress_display(
                             done, total, phase_label,
-                            counter_text=self._progress_counter_text(done, total, "fetching"),
+                            counter_text=self._step_counter("fetching", self._progress_counter_text(done, total, "fetching")),
                         )
                         self._log_progress_milestone("download:transfer", "fetching", done, total)
                     except (TypeError, ValueError, IndexError):
@@ -2359,7 +2394,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
                         phase_label = self._progress_phase_label(phase)
                         self._set_progress_display(
                             done, total, phase_label,
-                            counter_text=self._progress_counter_text(done, total, phase),
+                            counter_text=self._step_counter(phase, self._progress_counter_text(done, total, phase)),
                         )
                         self._log_progress_milestone(f"file:{phase}", phase, done, total)
                     except (TypeError, ValueError, IndexError):

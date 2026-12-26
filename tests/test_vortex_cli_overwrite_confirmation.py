@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mo2_vortex_bridge import vortex_direct
+from mo2_vortex_bridge import vortex_cli, vortex_direct
 
 
 class _ReachedProfilePreparation(Exception):
@@ -38,7 +38,7 @@ class VortexCliOverwriteConfirmationTests(unittest.TestCase):
                         },
                     },
                 },
-                "settings": {"gameMode": {"current": "skyrimse"}},
+                "settings": {"gameMode": {"current": "skyrimse"}, "interface": {"profilesVisible": True}},
             }
             preflight = SimpleNamespace(
                 target_root=target,
@@ -54,7 +54,7 @@ class VortexCliOverwriteConfirmationTests(unittest.TestCase):
             }
             help_result = SimpleNamespace(
                 returncode=0,
-                stdout="Vortex CLI options: --merge --user-data --get",
+                stdout="Vortex CLI options: --merge --user-data --get --del",
                 stderr="",
             )
 
@@ -65,7 +65,7 @@ class VortexCliOverwriteConfirmationTests(unittest.TestCase):
                  patch.object(vortex_direct, "discover_vortex_executable", return_value=root / "Vortex" / "Vortex.exe"), \
                  patch.object(vortex_direct, "_prepare_mod_entries", side_effect=_ReachedProfilePreparation) as prepare:
                 with self.assertRaises(_ReachedProfilePreparation):
-                    vortex_direct.migrate_mo2_profile_to_vortex(
+                    vortex_cli.migrate_mo2_profile_to_vortex(
                         bundle_path=root / "unused.mvtb",
                         source_instance=source,
                         target_user_data=target,
@@ -78,9 +78,25 @@ class VortexCliOverwriteConfirmationTests(unittest.TestCase):
                         overwrite_existing_profile=True,
                         source_mods_root=source_mods,
                         bundle_data=(manifest, {}),
+                        fomod_version_matching=False,
                     )
 
             self.assertIs(prepare.call_args.kwargs["overwrite_existing_profile"], True)
+            self.assertIs(prepare.call_args.kwargs["fomod_version_matching"], False)
+
+    def test_profile_transfer_forwards_the_fomod_matching_option_to_cli_merge(self):
+        import ast
+        import inspect
+        import textwrap
+
+        from mo2_vortex_bridge.transfer_gui import ProfileTransferDialog
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(ProfileTransferDialog._transfer_worker)))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "migrate_mo2_profile_to_vortex"]
+        self.assertEqual(len(calls), 1)
+        option = next(item.value for item in calls[0].keywords if item.arg == "fomod_version_matching")
+        self.assertIn("'fomod_version_matching'", ast.unparse(option))
 
 
     def test_cli_overwrite_backs_up_existing_profile_directory_before_recreating_it(self):

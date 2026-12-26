@@ -2,6 +2,7 @@
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,14 @@ def _clear_seven_zip_environment(monkeypatch, root: Path) -> None:
     monkeypatch.setenv("ProgramFiles", str(root))
     monkeypatch.setenv("ProgramFiles(x86)", "")
     monkeypatch.setenv("LOCALAPPDATA", str(root / "LocalAppData"))
+    if os.name == "nt":
+        # A 7-Zip that is installed on this PC is also found through the registry.
+        import winreg
+
+        def no_key(*_args, **_kwargs):
+            raise FileNotFoundError
+
+        monkeypatch.setattr(winreg, "OpenKey", no_key)
 
 
 def test_finds_cli_beside_7zfm_in_program_files(monkeypatch, tmp_path):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -175,6 +176,70 @@ def expand_restore_path(value: str | Path) -> Path:
     return Path(os.path.expanduser(os.path.expandvars(expanded)))
 
 
+# This filter runs for every log line and every value of a diagnostic report, which
+# can be millions of calls per transfer. Patterns and user folders are prepared once.
+_PATH_FIELD_NAMES = (
+    "path", "folder", "directory", "root", "file", "executable", "staging",
+    "downloads", "userdata", "user_data", "source", "target", "destination",
+    "installation", "application", "backup", "profile", "game",
+)
+_PATH_FIELD = re.compile(
+    r"(?i)(\b(?:" + "|".join(re.escape(name) for name in _PATH_FIELD_NAMES) +
+    r")(?:[_-]?(?:path|dir|folder|root))?\s*[:=]\s*)"
+    r"(?P<value>(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])"
+    r".*?)(?=\s+[A-Za-z_][A-Za-z0-9_.-]*\s*=|[,;|)\]}]|$)"
+)
+_QUOTED_WINDOWS_PATH = re.compile(
+    r"(?i)([\"'])(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])[^\"'\r\n]*?\1"
+)
+_BARE_WINDOWS_PATH = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])"
+    r"[^\r\n,;|<>\"']*"
+)
+_QUOTED_POSIX_PATH = re.compile(r"([\"'])/(?:[^\"'\r\n]+)\1")
+_SECRET_FIELD = re.compile(
+    r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|passwd|secret)\b[\"']?\s*[:=]\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_IDENTITY_FIELD = re.compile(
+    r"(?i)(\b(?:username|user_name|user_id|windows_user|nexus_username|nexus_user_id|profile_name|profilename|profile_id|profile_guid|account_name|account_id|hostname|computername|machineid|deviceid|serialnumber|macaddress|email)\b[\"']?\s*[:=]\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_POSIX_PATH = re.compile(r"(?i)(?<![\w:/])/(?:home|Users|mnt|media|tmp|var|opt|workspace|root|srv|private|Volumes|run/user)/[^\s,;|<>\"']*")
+_HOME_PATH = re.compile(r"(?i)(?<![\w])~/(?:[^\s,;|<>\"]*)")
+_BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_URL_LOGIN = re.compile(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]+)?@")
+_EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+_URL_QUERY = re.compile(r"(?i)(https?://[^\s?#\"']+)\?[^\s#\"']*")
+# Every pattern above except "Bearer ..." needs at least one of these characters.
+_MAY_BE_SENSITIVE = re.compile(r"[:=/\\@]|bearer", re.IGNORECASE)
+
+
+@lru_cache(maxsize=8)
+def _user_root_patterns(values: tuple[str | None, ...]) -> tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...]:
+    """Resolve the user folders once per set of environment values."""
+    replacements: list[tuple[str, str]] = []
+    for variable, raw in zip(_PATH_ENV_ORDER, values):
+        if raw:
+            try:
+                replacements.append((str(Path(raw).expanduser().resolve()), f"%{variable}%"))
+            except OSError:
+                pass
+    return tuple(
+        (
+            re.compile(re.escape(root) + r"(?=$|[\\/\s:'\"])", re.IGNORECASE),
+            re.compile(re.escape(root.rstrip("\\/")) + r"[\\/]+", re.IGNORECASE),
+            token,
+        )
+        for root, token in sorted(replacements, key=lambda item: len(item[0]), reverse=True)
+    )
+
+
+def _redact_field_value(match: re.Match[str]) -> str:
+    raw = match.group("value")
+    if len(raw) >= 2 and raw[0] in {"\"", "'"} and raw[-1] == raw[0]:
+        return match.group(1) + raw[0] + "<redacted>" + raw[0]
+    return match.group(1) + "<redacted>"
+
+
 def redact_sensitive_text(value: Any) -> str:
     """Remove machine-specific paths, account identifiers and secrets from text.
 
@@ -182,56 +247,13 @@ def redact_sensitive_text(value: Any) -> str:
     remain unchanged inside the application; only diagnostic text is scrubbed.
     """
     text = str(value)
-    replacements: list[tuple[str, str]] = []
-    for variable in _PATH_ENV_ORDER:
-        raw = os.environ.get(variable)
-        if raw:
-            try:
-                root = str(Path(raw).expanduser().resolve())
-                replacements.append((root, f"%{variable}%"))
-            except OSError:
-                pass
+    if _MAY_BE_SENSITIVE.search(text) is None:
+        return text
 
-    for root, token in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
-        text = re.sub(re.escape(root) + r"(?=$|[\\/\s:'\"])", token, text, flags=re.IGNORECASE)
-        separator = "\\" if os.name == "nt" else os.sep
-        text = re.sub(
-            re.escape(root.rstrip("\\/")) + r"[\\/]+",
-            lambda _match, replacement=token + separator: replacement,
-            text, flags=re.IGNORECASE,
-        )
-
-    path_field_names = (
-        "path", "folder", "directory", "root", "file", "executable", "staging",
-        "downloads", "userdata", "user_data", "source", "target", "destination",
-        "installation", "application", "backup", "profile", "game",
-    )
-    path_field = re.compile(
-        r"(?i)(\b(?:" + "|".join(re.escape(name) for name in path_field_names) +
-        r")(?:[_-]?(?:path|dir|folder|root))?\s*[:=]\s*)"
-        r"(?P<value>(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])"
-        r".*?)(?=\s+[A-Za-z_][A-Za-z0-9_.-]*\s*=|[,;|)\]}]|$)"
-    )
-    quoted_windows_path = re.compile(
-        r"(?i)([\"'])(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])[^\"'\r\n]*?\1"
-    )
-    bare_windows_path = re.compile(
-        r"(?i)(?<![A-Za-z0-9])(?:[A-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/])"
-        r"[^\r\n,;|<>\"']*"
-    )
-    quoted_posix_path = re.compile(r"([\"'])/(?:[^\"'\r\n]+)\1")
-    secret_field = re.compile(
-        r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|passwd|secret)\b[\"']?\s*[:=]\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-    )
-    identity_field = re.compile(
-        r"(?i)(\b(?:username|user_name|user_id|windows_user|nexus_username|nexus_user_id|profile_name|profilename|profile_id|profile_guid|account_name|account_id|hostname|computername|machineid|deviceid|serialnumber|macaddress|email)\b[\"']?\s*[:=]\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-    )
-
-    def replace_value(match: re.Match[str]) -> str:
-        raw = match.group("value")
-        if len(raw) >= 2 and raw[0] in {"\"", "'"} and raw[-1] == raw[0]:
-            return match.group(1) + raw[0] + "<redacted>" + raw[0]
-        return match.group(1) + "<redacted>"
+    separator = "\\" if os.name == "nt" else os.sep
+    for root, root_with_separator, token in _user_root_patterns(tuple(map(os.environ.get, _PATH_ENV_ORDER))):
+        text = root.sub(token, text)
+        text = root_with_separator.sub(lambda _match, replacement=token + separator: replacement, text)
 
     cleaned_lines: list[str] = []
     for line in text.splitlines(keepends=True):
@@ -242,21 +264,18 @@ def redact_sensitive_text(value: Any) -> str:
         elif body.endswith(("\n", "\r")):
             body, ending = body[:-1], body[-1:]
 
-        body = quoted_windows_path.sub('"<local-path>"', body)
-        body = quoted_posix_path.sub('"<local-path>"', body)
-        body = path_field.sub(lambda match: match.group(1) + "<local-path>", body)
-        body = bare_windows_path.sub("<local-path>", body)
-        body = re.sub(
-            r"(?i)(?<![\w:/])/(?:home|Users|mnt|media|tmp|var|opt|workspace|root|srv|private|Volumes|run/user)/[^\s,;|<>\"']*",
-            "<local-path>", body,
-        )
-        body = re.sub(r"(?i)(?<![\w])~/(?:[^\s,;|<>\"]*)", "<local-path>", body)
-        body = secret_field.sub(replace_value, body)
-        body = re.sub(r"(?i)\bBearer\s+[^\s,;]+", "Bearer <redacted>", body)
-        body = re.sub(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]+)?@", r"\1<redacted>@", body)
-        body = identity_field.sub(replace_value, body)
-        body = re.sub(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "<email>", body)
-        body = re.sub(r"(?i)(https?://[^\s?#\"']+)\?[^\s#\"']*", r"\1?<query-redacted>", body)
+        body = _QUOTED_WINDOWS_PATH.sub('"<local-path>"', body)
+        body = _QUOTED_POSIX_PATH.sub('"<local-path>"', body)
+        body = _PATH_FIELD.sub(lambda match: match.group(1) + "<local-path>", body)
+        body = _BARE_WINDOWS_PATH.sub("<local-path>", body)
+        body = _POSIX_PATH.sub("<local-path>", body)
+        body = _HOME_PATH.sub("<local-path>", body)
+        body = _SECRET_FIELD.sub(_redact_field_value, body)
+        body = _BEARER.sub("Bearer <redacted>", body)
+        body = _URL_LOGIN.sub(r"\1<redacted>@", body)
+        body = _IDENTITY_FIELD.sub(_redact_field_value, body)
+        body = _EMAIL.sub("<email>", body)
+        body = _URL_QUERY.sub(r"\1?<query-redacted>", body)
         cleaned_lines.append(body + ending)
 
     return "".join(cleaned_lines)

@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file
+
 ROOT_LIST_DIRNAME = "root mods list"
 ROOT_LIST_FILENAME = "nexus_mod_ids.txt"
 DEFAULT_NEXUS_MOD_IDS = {"30379"}  # Skyrim Script Extender (SKSE64)
@@ -208,7 +210,7 @@ def _safe_files(source_root: Path, logger: logging.Logger | None = None):
                 if logger:
                     logger.warning("Skipping symbolic-link/reparse-point file in root mod: %s", candidate)
                 continue
-            if filename.casefold() == "meta.ini" or filename.casefold().endswith(".mohidden"):
+            if is_mo2_metadata_file(filename) or filename.casefold().endswith(".mohidden"):
                 continue
             if filename.casefold() == VORTEX_OVERRIDE_FILENAME.casefold():
                 continue
@@ -237,8 +239,10 @@ def copy_vortex_mod_to_mo2_root_builder(
 ) -> dict[str, int]:
     """Convert a Vortex root-deployed tree into MO2 Root Builder's Root/Data layout.
 
-    Long payload files are streamed in 1-MiB chunks to keep Profile Transfer
-    cooperatively cancellable while Root Builder content is being staged.
+    Root/Data path conversion requires an exact file inventory, so the shared
+    bounded worker copies independent files in parallel rather than using the
+    ordinary-tree Robocopy route. Cancellation is checked between 4-MiB chunks;
+    GUI progress is emitted once after the complete mod has been prepared.
     """
     source = Path(source_folder).resolve()
     target = Path(target_folder)
@@ -250,43 +254,24 @@ def copy_vortex_mod_to_mo2_root_builder(
     temporary = Path(tempfile.mkdtemp(prefix=".mvtb-rootbuilder-", dir=target.parent))
     copied = bytes_total = skipped = 0
     try:
-        source_files = list(_safe_files(source, logger))
         transferable: list[tuple[Path, str, int]] = []
-        for source_file, relative in source_files:
+        for source_file, relative in _safe_files(source, logger):
             if callable(cancel_check):
                 cancel_check()
             mapped = _mapped_vortex_to_mo2(relative)
             if mapped:
                 transferable.append((source_file, mapped, int(source_file.stat().st_size)))
-        total_bytes = max(1, sum(size for _source_file, _mapped, size in transferable))
-        copied_bytes = 0
-        for source_file, mapped, _size in transferable:
-            if callable(cancel_check):
-                cancel_check()
-            destination = temporary.joinpath(*PurePosixPath(mapped).parts)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with source_file.open("rb") as source_stream, destination.open("wb") as destination_stream:
-                while True:
-                    if callable(cancel_check):
-                        cancel_check()
-                    chunk = source_stream.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    destination_stream.write(chunk)
-                    copied_bytes += len(chunk)
-                    if callable(progress_callback):
-                        progress_callback(
-                            min(copied_bytes, total_bytes), total_bytes,
-                            f"Copying Root Builder file: {source_file.name}", "mod_file_copy",
-                        )
-            shutil.copystat(source_file, destination)
-            copied += 1
-            bytes_total += int(destination.stat().st_size)
-            if callable(progress_callback):
-                progress_callback(
-                    min(copied_bytes, total_bytes), total_bytes,
-                    f"Copied Root Builder file: {source_file.name}", "mod_file_copy",
-                )
+        if not transferable:
+            raise ValueError(f"Root mod source contains no transferable files: {source}")
+
+        stats = copy_mod_file_inventory(
+            source, temporary, transferable, logger or logging.getLogger(__name__),
+            allow_robocopy=False,
+            skipped_reparse_points=skipped,
+            cancel_check=cancel_check,
+        )
+        copied = int(stats.get("filesCopied", 0) or 0)
+        bytes_total = int(stats.get("bytesCopied", 0) or 0)
         (temporary / "Root").mkdir(exist_ok=True)
         if preserve_meta and (source / "meta.ini").is_file():
             if callable(cancel_check):
@@ -296,13 +281,25 @@ def copy_vortex_mod_to_mo2_root_builder(
             raise ValueError(f"Root mod source contains no transferable files: {source}")
         if callable(cancel_check):
             cancel_check()
+        if callable(progress_callback):
+            progress_callback(
+                bytes_total, max(1, bytes_total),
+                f"Staging {target.name}: {copied} files copied", "mod_file_copy",
+            )
+        if callable(cancel_check):
+            cancel_check()
         os.replace(temporary, target)
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     if logger:
-        logger.info("Converted Vortex root mod to MO2 Root Builder: %s -> %s files=%d bytes=%d",
-                    source, target, copied, bytes_total)
+        logger.info(
+            "Converted Vortex root mod to MO2 Root Builder using independent parallel copies: "
+            "%s -> %s files=%d bytes=%d method=threadpool threads=%d elapsed=%.3fs throughput=%.2f MiB/s",
+            source, target, copied, bytes_total,
+            int(stats.get("copyThreads", 1)), float(stats.get("elapsedSeconds", 0.0)),
+            float(stats.get("throughputMiBs", 0.0)),
+        )
     return {"filesCopied": copied, "bytesCopied": bytes_total, "filesSkipped": skipped}
 
 

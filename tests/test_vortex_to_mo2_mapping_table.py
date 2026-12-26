@@ -144,6 +144,39 @@ class VortexToMo2MappingTableTests(unittest.TestCase):
                     run_context.logger.removeHandler(handler)
                     handler.close()
 
+    def test_unknown_fomod_selection_keeps_the_matched_mo2_folder(self):
+        """An existing MO2 mod without saved FOMOD choices aborted the complete import."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = root / "MO2"
+            folder = instance / "mods" / "(A01) (Code) Script Extender"
+            folder.mkdir(parents=True)
+            (instance / "profiles").mkdir()
+            (folder / "meta.ini").write_text("[General]\nversion=1.0\n", encoding="utf-8")
+            manifest = _manifest_base(
+                "skyrimspecialedition", "Skyrim Special Edition", "vortex", "Vortex Source", "FOMOD unknown")
+            manifest["mods"] = [{
+                "id": "ref", "name": folder.name, "version": "1.0",
+                "archive": {"fileName": "Script-1.0.7z", "format": "7z"},
+                "identifiers": {"nexusModId": 1, "nexusFileId": 2, "other": {}},
+                "fomod": {"installerType": "fomod", "selectionState": "unknown", "selections": []},
+            }]
+            manifest["profiles"] = [{
+                "id": "p", "name": "Vortex Source", "manager": "vortex", "settings": {},
+                "mods": [{"modRef": "ref", "enabled": True, "priority": 0}],
+            }]
+            bundle = root / "source.mvtb"
+            logger = logging.getLogger("test.v2m.fomod_unknown")
+            create_bundle(bundle, manifest, logger=logger)
+            result = import_bundle_to_mo2_profile(
+                bundle, instance, "Imported", logger, auto_root_injector=False,
+                matching_rows=[["name", "version"]], fomod_version_matching=True,
+            )
+            self.assertEqual(result["matchedMods"], 1)
+            self.assertEqual(result["unmatchedMods"], [])
+            modlist = (Path(result["targetProfile"]) / "modlist.txt").read_text(encoding="utf-8")
+            self.assertIn("+" + folder.name, modlist)
+
     def test_mapping_artifact_is_written_before_unmatched_preflight_can_abort(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -39,7 +39,8 @@ class CollectionProgressTests(unittest.TestCase):
                 "Import phase", "phase",
             )
             self.assertEqual(percent, expected_percent)
-            self.assertIn(f"{min(completed_phases + 1, 6)}/6", counter)
+            self.assertTrue(counter.startswith(f"{min(completed_phases + 1, 6)}/"), counter)
+        self.assertTrue(counter.startswith("6/6 "), counter)
         self.assertLess(state["last_percent"], 100)
 
     def test_export_inventory_creation_and_verification_have_separate_segments(self):
@@ -85,11 +86,11 @@ class CollectionProgressTests(unittest.TestCase):
         self.assertEqual(verify_start, 67)
         self.assertEqual(verify_middle, 75)
         self.assertEqual(verify_end, 83)
-        self.assertIn("3/6", inventory_counter)
+        self.assertEqual(inventory_counter.split()[0], "1/6")
         self.assertIn("mod files", inventory_counter)
-        self.assertIn("4/6", zip_counter)
+        self.assertEqual(zip_counter.split()[0], "2/6")
         self.assertIn("ZIP archive creation", zip_counter)
-        self.assertIn("5/6", verify_counter)
+        self.assertEqual(verify_counter.split()[0], "3/6")
         self.assertIn("ZIP archive verification", verify_counter)
         self.assertIn("100/100", verify_end_counter)
 
@@ -116,9 +117,9 @@ class CollectionProgressTests(unittest.TestCase):
         self.assertEqual(verify_end, 50)
         self.assertEqual(extract_start, 50)
         self.assertEqual(extract_middle, 58)
-        self.assertIn("3/6", verify_counter)
+        self.assertEqual(verify_counter.split()[0], "1/16")
         self.assertIn("ZIP archive verification", verify_counter)
-        self.assertIn("4/6", extract_counter)
+        self.assertEqual(extract_counter.split()[0], "2/16")
         self.assertIn("ZIP archive extraction", extract_counter)
 
     def test_nested_progress_cannot_move_bar_backwards(self):
@@ -128,7 +129,7 @@ class CollectionProgressTests(unittest.TestCase):
             "Matching existing Vortex downloads", "downloads",
         )
         self.assertEqual(percent, 67)
-        self.assertIn("5/6", counter)
+        self.assertEqual(counter.split()[0], "1/20")
         percent, _counter = _collection_progress_event(
             "collection-import", state, 10, 10,
             "Downloads matched", "downloads",

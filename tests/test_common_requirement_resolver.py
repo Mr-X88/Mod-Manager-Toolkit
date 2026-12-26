@@ -584,75 +584,11 @@ class CommonRequirementResolverTests(unittest.TestCase):
         self.assertFalse(any(edge["source"] == "nexus_mod_page" for edge in edges))
         self.assertEqual(report["counts"]["skip.ambiguous_active_target"], 1)
 
-    def test_loot_userlist_req_adds_offline_requires_but_after_is_only_ordering(self):
-        mods = {
-            "core": _record("Core Mod", plugin_files=["Core.esm"]),
-            "patch": _record("Patch Mod", plugin_files=["Patch.esp"]),
-        }
-        loot = {"plugins": [
-            {"name": "Patch.esp", "req": ["Core.esm"], "after": ["VisualOnly.esp"]},
-            {"name": "VisualOnly.esp", "after": ["Core.esm"]},
-        ]}
-        edges, report = resolve_profile_requirement_edges(
-            mods, set(mods), set(mods), "skyrimse", LOGGER,
-            enabled_plugin_names={"core.esm", "patch.esp"}, loot_userlist=loot,
-        )
-        self.assertEqual(
-            [(edge["source"], edge["requiredModRef"], edge["requiringModRef"]) for edge in edges],
-            [("loot_userlist_req", "core", "patch")],
-        )
-        self.assertEqual(report["counts"]["loot_userlist_req.resolved"], 1)
-
-    def test_loot_userlist_conditional_regex_and_disabled_rules_are_not_hard_dependencies(self):
-        mods = {
-            "core": _record("Core Mod", plugin_files=["Core.esm"]),
-            "patch": _record("Patch Mod", plugin_files=["Patch.esp"]),
-        }
-        loot = {"plugins": [
-            {"name": "Patch.esp", "req": [
-                {"name": "Core.esm", "condition": 'file("Other.esp")'},
-                "Core.*.esm",
-            ]},
-            {"name": "Disabled.esp", "enabled": False, "req": ["Core.esm"]},
-        ]}
-        edges, report = resolve_profile_requirement_edges(
-            mods, set(mods), set(mods), "skyrimse", LOGGER,
-            enabled_plugin_names={"core.esm", "patch.esp"}, loot_userlist=loot,
-        )
-        self.assertEqual(edges, [])
-        self.assertEqual(report["counts"]["skip.conditional_req_not_evaluated"], 1)
-        self.assertEqual(report["counts"]["skip.regex_or_invalid_req_name_not_resolved"], 1)
-
-    def test_loot_userlist_requirement_reports_inactive_target_instead_of_guessing(self):
-        mods = {
-            "core": _record("Core Mod", plugin_files=["Core.esm"]),
-            "patch": _record("Patch Mod", plugin_files=["Patch.esp"]),
-        }
-        edges, report = resolve_profile_requirement_edges(
-            mods, set(mods), set(mods), "skyrimse", LOGGER,
-            enabled_plugin_names={"patch.esp"},
-            loot_userlist={"plugins": [{"name": "Patch.esp", "req": ["Core.esm"]}]},
-        )
-        self.assertEqual(edges, [])
-        entry = next(item for item in report["records"] if item["source"] == "loot_userlist_req")
-        self.assertEqual(entry["reason"], "required_plugin_not_active")
-        self.assertEqual(entry["candidateModRefs"], ["core"])
-
-    def test_loot_userlist_requirement_keeps_duplicate_plugin_owners_ambiguous(self):
-        mods = {
-            "core-a": _record("Core A", plugin_files=["Core.esm"]),
-            "core-b": _record("Core B", plugin_files=["Core.esm"]),
-            "patch": _record("Patch Mod", plugin_files=["Patch.esp"]),
-        }
-        edges, report = resolve_profile_requirement_edges(
-            mods, set(mods), set(mods), "skyrimse", LOGGER,
-            enabled_plugin_names={"core.esm", "patch.esp"},
-            loot_userlist={"plugins": [{"name": "Patch.esp", "req": ["Core.esm"]}]},
-        )
-        self.assertEqual(edges, [])
-        entry = next(item for item in report["records"] if item["source"] == "loot_userlist_req")
-        self.assertEqual(entry["reason"], "ambiguous_active_target")
-        self.assertEqual(entry["candidateModRefs"], ["core-a", "core-b"])
+    def test_legacy_loot_userlist_is_not_a_requirement_resolver_input(self):
+        # MMT no longer imports, interprets, or converts LOOT userlist data
+        # into mod dependencies. Native plugin masters and mod relationships
+        # remain separate supported sources.
+        self.assertNotIn("loot_userlist", resolve_profile_requirement_edges.__code__.co_varnames)
 
     def test_plugin_master_uses_exact_filename_and_skips_game_master(self):
         mods = {
@@ -1152,18 +1088,21 @@ class CommonRequirementResolverTests(unittest.TestCase):
         self.assertEqual(ignored["status"], "ignored")
         self.assertEqual(ignored["reason"], "grouped_file_dependency_metadata_requires_group_aware_resolution")
 
-    def test_companion_dependency_legacy_reference_only_matches_exact_source_ref_or_key(self):
+    def test_companion_dependency_without_target_reference_field_is_not_resolved(self):
         target = _record("Core", nexus_mod=101, vortex_key="old-vortex-key")
         owner = _record("Patch", nexus_mod=202, dependencies_known=True, dependencies=[{
             "modRef": "old-vortex-key", "type": "required",
         }])
-        edges, _report = resolve_profile_requirement_edges(
+        edges, report = resolve_profile_requirement_edges(
             {"core-ref": target, "patch": owner}, {"core-ref", "patch"}, {"core-ref", "patch"},
             "skyrimse", LOGGER,
         )
         companion_edges = [edge for edge in edges if edge["source"] == "companion_dependency_metadata"]
-        self.assertEqual([(edge["requiredModRef"], edge["requiringModRef"]) for edge in companion_edges],
-                         [("core-ref", "patch")])
+        self.assertEqual(companion_edges, [])
+        unresolved = next(item for item in report["records"]
+                          if item["source"] == "companion_dependency_metadata")
+        self.assertEqual(unresolved["status"], "unresolved")
+        self.assertEqual(unresolved["reason"], "missing_supported_target_identity")
 
 
 

@@ -201,19 +201,21 @@ class Mo2FileConflictSelectionIntegrationTests(unittest.TestCase):
                     "dependencies": True,
                 }},
             }
+            staging_root = root / "Vortex" / "mods" / "skyrimse"
+            target_state = {
+                "persistent": {
+                    "mods": {"skyrimse": {}},
+                    "profiles": {},
+                    "downloads": {"files": {}},
+                },
+                "settings": {},
+            }
             patch_data, report, temporary_folders, _new_mods = vortex_direct._prepare_mod_entries(
                 manifest=manifest,
                 source_root=root / "MO2",
-                target_state={
-                    "persistent": {
-                        "mods": {"skyrimse": {}},
-                        "profiles": {},
-                        "downloads": {"files": {}},
-                    },
-                    "settings": {},
-                },
+                target_state=target_state,
                 game_id="skyrimse",
-                staging_root=root / "Vortex" / "mods" / "skyrimse",
+                staging_root=staging_root,
                 target_profile_name="Imported profile",
                 use_hardlinks=False,
                 logger=LOGGER,
@@ -230,20 +232,44 @@ class Mo2FileConflictSelectionIntegrationTests(unittest.TestCase):
             self.assertTrue(report["mo2FileConflictRulesEnabled"])
             self.assertEqual(report["mo2OverwriteAnalysis"]["status"], "complete")
             self.assertEqual(report["mo2OverwriteAnalysis"]["scannedMods"], 2)
-            self.assertEqual(report["mo2OverwriteRulesCreated"], 1)
+            self.assertEqual(report["mo2OverwriteRulesCreated"], 0)
+            self.assertEqual(report["mo2OverwriteRulesPending"], 1)
             target_mods = patch_data["persistent"]["mods"]["skyrimse"]
             target_keys = report["modStorageKeyBySourceRef"]
             core_key = target_keys["core"]
             patch_key = target_keys["patch"]
             patch_rules = target_mods[patch_key]["rules"]
-            # Native requires/recommends are independently selectable;
-            # disabling them must not suppress the MO2-derived after rule.
-            self.assertFalse(any(rule.get("type") in {"requires", "required", "recommends"} for rule in patch_rules))
-            self.assertTrue(any(rule.get("type") == "after" for rule in patch_rules))
+            # The preparation pass must not write profile-specific ordering
+            # into global mod.rules. Native dependency rules remain separately
+            # controlled by their own selection option.
+            self.assertFalse(any(rule.get("type") in {"requires", "required", "recommends", "before", "after"} for rule in patch_rules))
+
+            vortex_direct._commit_staged_mod_folders(
+                temporary_folders, report, staging_root, root / "staging-backup", LOGGER,
+            )
+            vortex_direct._apply_mo2_profile_scoped_relationships(
+                manifest, report, patch_data, target_state, staging_root, LOGGER,
+            )
+            profile = patch_data["persistent"]["profiles"][report["profileId"]]
+            profile_rules = profile["features"]["mmtProfileRelationships"]["profileTransfers"][
+                f"transfer-{report['profileId']}"
+            ]["rules"]
+            # Order rules are stored globally; the profile feature must not
+            # hold a second copy of them.
+            self.assertEqual(profile_rules, [])
+            order_rules = [
+                rule for rule in patch_data["persistent"]["mods"]["skyrimse"][patch_key]["rules"]
+                if rule.get("type") in {"before", "after"}
+            ]
+            self.assertEqual(len(order_rules), 1)
+            self.assertEqual(order_rules[0]["type"], "after")
+            self.assertEqual(order_rules[0]["reference"], {"id": core_key})
             sources = report["dependencySourceAudit"]["sources"]
             self.assertEqual(sources["plugin_master"]["rules"]["created"], 0)
             self.assertTrue(sources["mo2_file_conflict"]["enabled"])
-            self.assertEqual(sources["mo2_file_conflict"]["rules"]["created"], 1)
+            self.assertEqual(sources["mo2_file_conflict"]["rules"]["created"], 0)
+            self.assertEqual(sources["mo2_file_conflict"]["rules"]["profileScopedPendingPairs"], 1)
+            self.assertEqual(sources["mo2_file_conflict"]["rules"]["profileScopedVariant2Created"], 1)
 
 
 if __name__ == "__main__":

@@ -11,13 +11,16 @@ from pathlib import Path
 
 from .bundle import BundleError, create_bundle, inspect_bundle
 from .logging_setup import finish_run, start_run
-from .validation import ManifestValidationError, validate_manifest
+from .validation import ManifestValidationError
 
 
 def _load_json(path: Path) -> dict:
     with path.open("r", encoding="utf-8-sig") as handle:
         value = json.load(handle)
-    return validate_manifest(value)
+    if not isinstance(value, dict):
+        raise ValueError("Manifest JSON root must be an object")
+    # create_bundle performs Schema 2 canonicalization and strict validation.
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:

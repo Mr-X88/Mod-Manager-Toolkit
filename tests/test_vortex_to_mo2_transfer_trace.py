@@ -59,10 +59,7 @@ class VortexToMo2TransferTraceTests(unittest.TestCase):
         ini = configparser.ConfigParser()
         ini.add_section("General")
         ini["General"]["version"] = "2.0"
-        context.add_target(
-            "(A) Alpha", (Path("/unused/(A) Alpha"), ini),
-            name_aliases=["(A) Alpha"], version="2.0",
-        )
+        context.add_target('(A) Alpha', (Path('/unused/(A) Alpha'), ini), name_aliases=['(A) Alpha'], version='2.0', archive_file_metadata={'fileName': None, 'format': None, 'sizeBytes': None})
         candidates = context.find_candidates({"name": "(A) Alpha", "version": "2.0"})
         self.assertEqual(len(candidates), 1)
         sample = {"modRef": "a-ref", "matchingAttempts": []}

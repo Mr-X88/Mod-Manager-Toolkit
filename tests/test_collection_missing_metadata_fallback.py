@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,8 +87,8 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
         self.assertEqual(native["source"]["modId"], 321)
         self.assertEqual(native["source"]["fileId"], 99)
         self.assertEqual(native["source"]["fileExpression"], "Nexus-Mod-321-99-2-5")
-        rule = collection_transfer._native_collection_member_rule(native, "1704")
-        self.assertEqual(rule["reference"]["gameId"], 1704)
+        rule = collection_transfer._native_collection_member_rule(native, "skyrimse")
+        self.assertEqual(rule["reference"]["gameId"], "skyrimse")  # Vortex compares it with download.game
         self.assertEqual(rule["reference"]["repo"]["repository"], "nexus")
         self.assertEqual(rule["reference"]["repo"]["fileId"], "99")
         self.assertNotIn("downloadHint", rule)
@@ -127,7 +128,7 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
             ], "extensions": {},
         }]
         source_bundle = self.root / "source.mvtb"
-        output_bundle = self.root / "collection.mvtb"
+        output_bundle = self.root / "collection.json"
 
         def fake_export(*_args, **kwargs):
             create_bundle(kwargs.get("output") or _args[3], manifest, text_format=True)
@@ -142,7 +143,7 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
         info = exported["extensions"]["vortexCollection"]
         native = info["nativeCollection"]
         self.assertEqual(result["mods"], 2)
-        self.assertEqual(set(native), {"info", "mods", "modRules"})
+        self.assertEqual(set(native), {"info", "mods"})
         self.assertEqual(set(native["info"]), {
             "author", "authorUrl", "name", "description", "installInstructions", "domainName",
         })
@@ -150,14 +151,14 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
         self.assertTrue(all(item["source"]["type"] == "manual" for item in native["mods"]))
         self.assertTrue(all(item["name"] and item["version"] and item["domainName"] for item in native["mods"]))
         self.assertEqual(len(info["rules"]), 2)
-        self.assertEqual(len(native["modRules"]), 1)
-        self.assertEqual(native["modRules"][0]["type"], "before")
-        self.assertTrue(native["modRules"][0]["source"]["fileExpression"])
-        self.assertEqual(native["modRules"][0]["reference"]["fileExpression"], "(Code) Target Mod")
+        self.assertEqual(len(info["nativeModRules"]), 1)
+        self.assertEqual(info["nativeModRules"][0]["type"], "before")
+        self.assertTrue(info["nativeModRules"][0]["source"]["fileExpression"])
+        self.assertEqual(info["nativeModRules"][0]["reference"]["fileExpression"], "(Code) Target Mod")
         self.assertEqual(len(info["nativeModMap"]), 2)
 
 
-    def test_mo2_profile_export_keeps_conflicting_vortex_profile_ids_per_mod(self):
+    def test_mo2_profile_export_discards_machine_local_vortex_profile_ids(self):
         from mo2_vortex_bridge.companion import export_mo2
         from mo2_vortex_bridge.selection import DEFAULT_SELECTION
 
@@ -180,25 +181,17 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
         )
         selection = {key: False for key in DEFAULT_SELECTION}
         selection.update({"mod_name": True, "profile_membership": True, "mod_rules": True})
-        output = self.root / "mixed-profile.mvtb"
-        with self.assertLogs("test.collection.profile-id-provenance", level="WARNING") as captured:
-            export_mo2(
-                mods, profile, "skyrimse", "MixedProfile", None, None, output,
-                logging.getLogger("test.collection.profile-id-provenance"), selection=selection,
-            )
+        output = self.root / "mixed-profile.json"
+        export_mo2(
+            mods, profile, "skyrimse", "MixedProfile", None, output,
+            logging.getLogger("test.collection.profile-id-provenance"), selection=selection,
+        )
         manifest, _ = read_bundle_contents(output)
-        vortex_profile = manifest["profiles"][0]["extensions"]["vortex"]
-        self.assertIsNone(vortex_profile["profileId"])
-        profile_ids_by_mod = {
-            item["name"]: item["extensions"]["vortex"]["provenance"]["sourceProfileId"]
-            for item in manifest["mods"]
-        }
-        self.assertEqual(profile_ids_by_mod, {
-            "Mod A": "vortex-profile-a", "Mod B": "vortex-profile-b",
-        })
-        warning_text = "\n".join(captured.output)
-        self.assertIn("omitting the profile-wide ID", warning_text)
-        self.assertNotIn("missing mod folder: DLCs and CC_separator", warning_text)
+        self.assertEqual(manifest["profiles"][0]["id"], "profile-1")
+        self.assertNotIn("vortex", manifest["profiles"][0].get("extensions", {}))
+        self.assertNotIn("vortex-profile-a", json.dumps(manifest))
+        self.assertNotIn("vortex-profile-b", json.dumps(manifest))
+        self.assertNotIn("sourceProfileId", json.dumps(manifest))
         self.assertEqual(len(manifest["profiles"][0]["mods"]), 2)
 
     def test_mo2_separator_name_detection_is_case_and_whitespace_insensitive(self):

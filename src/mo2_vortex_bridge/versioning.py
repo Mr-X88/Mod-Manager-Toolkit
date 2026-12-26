@@ -24,11 +24,12 @@ def _numeric_key(value: str) -> tuple[int, ...]:
     # 0.0.1.43.0.0, while the source records 1.43. Restrict removal of leading
     # zero components to extended (4+) component strings so ordinary three-
     # part versions such as 0.0.1 retain their normal meaning.
+    # Remove the padding at the end first: MO2 writes 0.5.25 as 0.5.25.0.
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
     if len(parts) >= 4:
         while len(parts) > 1 and parts[0] == 0:
             parts.pop(0)
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
     return tuple(parts)
 
 
@@ -52,11 +53,11 @@ def _mixed_key(value: str) -> tuple[tuple[str, object], ...]:
         if token[0] == "t":
             in_suffix = True
         (suffix if in_suffix else prefix).append(token)
+    while len(prefix) > 1 and prefix[-1] == ("n", 0):
+        prefix.pop()
     if len(prefix) >= 4:
         while len(prefix) > 1 and prefix[0] == ("n", 0):
             prefix.pop(0)
-    while len(prefix) > 1 and prefix[-1] == ("n", 0):
-        prefix.pop()
     while len(suffix) > 1 and suffix[-1] == ("n", 0):
         suffix.pop()
     return tuple(prefix + suffix)

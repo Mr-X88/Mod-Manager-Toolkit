@@ -6,8 +6,10 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections import Counter
 from copy import copy
 from datetime import datetime
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 import os
@@ -270,6 +272,55 @@ class SummaryIssueHandler(logging.Handler):
             return
 
 
+NO_EFFECT_HEADING = "FOMOD options without effect found and not activated (the installed files are the same):"
+MOD_TOOLS_HEADING = "Tools added or corrected (MMTools list):"
+
+
+class FomodMethodCounter(logging.Handler):
+    """Remember for every mod which reconstruction method gave the FOMOD choices."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.methods: dict[str, str] = {}
+        self.no_effect: dict[str, str] = {}
+        self.mod_tools: dict[str, str] = {}
+
+    def emit(self, record: logging.LogRecord) -> None:
+        entry = getattr(record, "mvtb_fomod_method", None)
+        if entry:
+            self.methods[entry[0]] = entry[1]
+        entry = getattr(record, "mvtb_fomod_no_effect", None)
+        if entry:
+            self.no_effect[entry[0]] = entry[1]
+        entry = getattr(record, "mvtb_mod_tool", None)
+        if entry:
+            self.mod_tools[entry[0]] = entry[1]
+
+    def summary(self) -> str:
+        counts = Counter(self.methods.values())
+        return ", ".join(f"{name}: {counts[name]}" for name in sorted(counts, key=lambda name: (name == "not resolved", name)))
+
+
+def no_effect_notice(log_dir: str | Path, heading: str, *, limit: int = 15) -> str:
+    """Return the options without effect of a finished run for its completion window."""
+    return _summary_notice(log_dir, NO_EFFECT_HEADING, heading, limit)
+
+
+def mod_tools_notice(log_dir: str | Path, heading: str, *, limit: int = 15) -> str:
+    """Return the tools a finished run has added or corrected for its completion window."""
+    return _summary_notice(log_dir, MOD_TOOLS_HEADING, heading, limit)
+
+
+def _summary_notice(log_dir: str | Path, section: str, heading: str, limit: int) -> str:
+    try:
+        lines = (Path(log_dir) / "summary.log").read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = lines[lines.index(section) + 1:]
+    except (OSError, ValueError):
+        return ""
+    found = [line.strip() for line in takewhile(lambda line: line.startswith("  - "), lines)]
+    return "\n".join([heading, *found[:limit], *(["…"] if len(found) > limit else [])])
+
+
 class RunContext:
     def __init__(self, run_id: str, run_dir: Path, logger: logging.Logger,
                  operation: str, summary_handler: SummaryIssueHandler):
@@ -278,6 +329,8 @@ class RunContext:
         self.logger = logger
         self.operation = operation
         self.summary_handler = summary_handler
+        self.fomod_methods = FomodMethodCounter()
+        logger.addHandler(self.fomod_methods)
         self.summary_data: dict[str, Any] = {}
         # Optional, operation-specific context shown directly below Operation
         # in summary.log. Values are supplied by the worker from the validated
@@ -389,7 +442,7 @@ class DependencyEventFilter(logging.Filter):
     """Route dependency/requirement diagnostics to Dependencies.log only."""
     TOKENS = (
         "dependency", "dependencies", "requirement", "requirements",
-        "mod-rule", "mod rule", "loot rule", "loot group", "loot plugin",
+        "mod-rule", "mod rule",
         "cyclic rules",
     )
 
@@ -434,7 +487,7 @@ class TransferEventFilter(logging.Filter):
     TOKENS = (
         "active-only", "profile cloned", "profile created", "profile exported",
         "handoff prepared", "matched", "unmatched", "no unique", "duplicate",
-        "metadata to mo2", "imported to", "included loot", "loot userlist",
+        "metadata to mo2", "imported to",
         "archive", "transfer result", "starting transfer", "parsed vortex profile membership",
         "converted vortex export",
         "source=", "target=", "excluded disabled", "excluded non-active",
@@ -726,6 +779,18 @@ def _write_summary_file(context: RunContext, status: str) -> None:
     lines.extend([f"Run ID: {context.run_id}", f"Status: {status}"])
     if source_manager or target_manager:
         lines.append(f"Direction: {source_manager or '?'} -> {target_manager or '?'}")
+
+    fomod_methods = context.fomod_methods.summary()
+    if fomod_methods:
+        lines.append(f"FOMOD reconstruction (mods): {fomod_methods}")
+    no_effect = context.fomod_methods.no_effect
+    if no_effect:
+        lines.append(NO_EFFECT_HEADING)
+        lines.extend(f"  - {name} => {options}" for name, options in sorted(no_effect.items()))
+    mod_tools = context.fomod_methods.mod_tools
+    if mod_tools:
+        lines.append(MOD_TOOLS_HEADING)
+        lines.extend(f"  - {name} => {action}" for name, action in sorted(mod_tools.items()))
 
     problem_lines = list(context.summary_handler.issues)
     deduplicated_problem_lines: list[str] = []

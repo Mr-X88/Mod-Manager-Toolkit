@@ -94,15 +94,9 @@ def _try_import(importer: Callable[[str], Any]) -> tuple[bool, str]:
 def build_pip_install_command(
     interpreter: str | None = None,
     *,
-    in_virtualenv: bool | None = None,
     target_directory: str | Path | None = None,
 ) -> list[str]:
-    """Build a wheel-only pip command using a persistent local target path.
-
-    ``in_virtualenv`` is retained for backwards compatibility with callers,
-    but installation deliberately uses ``--target`` in all environments.
-    """
-    del in_virtualenv
+    """Build a wheel-only pip command using a persistent local target path."""
     executable = interpreter or sys.executable
     target = Path(target_directory) if target_directory is not None else dependency_target_directory()
     return [
@@ -120,7 +114,6 @@ def ensure_plyvel_next_available(
     *,
     interpreter: str | None = None,
     python_version: tuple[int, int] | None = None,
-    in_virtualenv: bool | None = None,
     target_directory: str | Path | None = None,
     runner: Callable[..., Any] = subprocess.run,
     importer: Callable[[str], Any] = importlib.import_module,
@@ -177,7 +170,7 @@ def ensure_plyvel_next_available(
             )
 
     command = build_pip_install_command(
-        executable, in_virtualenv=in_virtualenv, target_directory=target,
+        executable, target_directory=target,
     )
     try:
         install = _run(command, runner=runner, timeout=180)
@@ -231,68 +224,3 @@ if __name__ == '__main__':
     raise SystemExit(0 if available else 1)
 
 
-def ensure_pyyaml_available(
-    *,
-    interpreter: str | None = None,
-    target_directory: str | Path | None = None,
-    runner: Callable[..., Any] = subprocess.run,
-    importer: Callable[[str], Any] = importlib.import_module,
-) -> tuple[bool, str]:
-    """Check/import or install PyYAML for safe LOOT userlist merging.
-
-    Installation uses the same interpreter-specific per-user dependency cache
-    as the optional LevelDB binding and never requires administrator privileges.
-    """
-    executable = interpreter or sys.executable
-    target = Path(target_directory) if target_directory is not None else dependency_target_directory()
-    add_dependency_directory_to_path(target)
-
-    try:
-        module = importer("yaml")
-        return True, f"PyYAML is available in {executable}: {getattr(module, '__version__', 'import successful')}"
-    except (ImportError, OSError) as initial_exc:
-        initial_error = f"{type(initial_exc).__name__}: {initial_exc}"
-
-    try:
-        pip_check = _run([executable, "-m", "pip", "--version"], runner=runner, timeout=20)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        pip_check = None
-        pip_error = str(exc)
-    else:
-        pip_error = _output(pip_check)
-
-    if pip_check is None or getattr(pip_check, "returncode", 1) != 0:
-        try:
-            ensurepip = _run([executable, "-m", "ensurepip", "--upgrade"], runner=runner, timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return False, f"PyYAML is missing and pip could not be enabled for {executable}: {exc}\nInitial import: {initial_error}"
-        if getattr(ensurepip, "returncode", 1) != 0:
-            return False, (
-                f"PyYAML is missing and ensurepip failed for {executable}.\n"
-                f"pip check: {pip_error or 'unavailable'}\nensurepip output: {_output(ensurepip) or 'no details'}"
-            )
-
-    command = [
-        executable, "-m", "pip", "install", "--disable-pip-version-check",
-        "--only-binary=:all:", "--upgrade", "--target", str(target), "PyYAML>=6.0",
-    ]
-    try:
-        install = _run(command, runner=runner, timeout=180)
-    except subprocess.TimeoutExpired as exc:
-        return False, f"Installing PyYAML timed out after 180 seconds using {executable}: {exc}"
-    except OSError as exc:
-        return False, f"Could not install PyYAML using {executable}: {exc}"
-
-    if getattr(install, "returncode", 1) != 0:
-        return False, (
-            f"Automatic installation of PyYAML failed using {executable}.\n"
-            f"pip output: {_output(install) or 'no output'}\nInitial import error: {initial_error}"
-        )
-
-    add_dependency_directory_to_path(target)
-    importlib.invalidate_caches()
-    try:
-        module = importer("yaml")
-    except (ImportError, OSError) as exc:
-        return False, f"pip reported success, but PyYAML cannot be imported from {target}: {type(exc).__name__}: {exc}"
-    return True, f"Installed and verified PyYAML {getattr(module, '__version__', '')} for {executable} in {target}"

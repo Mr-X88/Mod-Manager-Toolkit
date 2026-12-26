@@ -7,7 +7,7 @@ For a redistributed fork, set APP_MODIFICATION_LABEL to a clear notice such as
 # Additional attribution and modified-version terms: see NOTICE.md.
 
 APP_NAME = "Mod Manager Toolkit"
-APP_VERSION = "0.120"
+APP_VERSION = "0.152"
 APP_MODIFICATION_LABEL = ""
 
 

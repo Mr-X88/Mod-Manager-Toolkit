@@ -47,9 +47,9 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             original_fomod = companion._mo2_fomod_from_ini
             original_dependency = companion._convert_dependency
 
-            def track_fomod(ini, logger, mod_name):
+            def track_fomod(ini, logger, mod_name, **kwargs):
                 fomod_seen.append(mod_name)
-                return original_fomod(ini, logger, mod_name)
+                return original_fomod(ini, logger, mod_name, **kwargs)
 
             def track_dependency(value):
                 dependency_seen.append(value)
@@ -58,9 +58,9 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             with patch.object(companion, "_mo2_fomod_from_ini", side_effect=track_fomod), \
                  patch.object(companion, "_convert_dependency", side_effect=track_dependency):
                 result = companion.export_mo2(
-                    mods_dir, profile_dir, "skyrimspecialedition", "Source", None, None,
+                    mods_dir, profile_dir, "skyrimspecialedition", "Source", None,
                     root / "source.mvtb", LOGGER,
-                    selection={"loot_userlist": False, "save_games": False, "game_settings": False},
+                    selection={ "save_games": False, "game_settings": False},
                 )
 
             self.assertEqual(fomod_seen, ["(Body) Active Mod"])
@@ -69,11 +69,32 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             self.assertEqual(result["activeOnlyStats"]["sourceInstalledModRecords"], 3)
             with zipfile.ZipFile(root / "source.mvtb", "r") as bundle:
                 exported_manifest = json.loads(bundle.read("manifest.json").decode("utf-8"))
-            self.assertEqual(exported_manifest["mods"][0]["name"], "(Body) Active Mod")
+            self.assertEqual(exported_manifest["interchangeSchema"]["mods"][0]["name"], "(Body) Active Mod")
             self.assertEqual(
-                exported_manifest["mods"][0]["extensions"]["mo2"]["sourceFolderName"],
+                exported_manifest["interchangeSchema"]["mods"][0]["extensions"]["mo2"]["sourceFolderName"],
                 "(Body) Active Mod",
             )
+
+            opted_in = companion.export_mo2(
+                mods_dir, profile_dir, "skyrimspecialedition", "Source", None,
+                root / "source-with-disabled.mvtb", LOGGER,
+                selection={"transfer_deactivated_mods": True,
+                           "save_games": False, "game_settings": False},
+            )
+            self.assertEqual(opted_in["selectedModRecordCount"], 2)
+            with zipfile.ZipFile(root / "source-with-disabled.mvtb", "r") as bundle:
+                opted_manifest = json.loads(bundle.read("manifest.json").decode("utf-8"))
+            source_profile = opted_manifest["interchangeSchema"]["profiles"][0]
+            record_by_id = {item["id"]: item for item in opted_manifest["interchangeSchema"]["mods"]}
+            status_by_name = {
+                record_by_id[item["modRef"]]["name"]: item["enabled"]
+                for item in source_profile["mods"]
+            }
+            self.assertEqual(status_by_name, {
+                "(Body) Active Mod": True,
+                "(Body) Disabled Mod": False,
+            })
+            self.assertFalse(opted_manifest["extensions"]["desktopGui"]["activeOnly"])
 
     def test_dependency_selection_removes_dependency_payload_and_provenance(self):
         manifest = {
@@ -141,8 +162,30 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             )
 
         self.assertEqual([mod["id"] for mod in exported["mods"]], ["active-internal-id"])
-        self.assertEqual(fomod_seen, ["Active Mod"])
+        # FOMOD dataset existence is a manager-wide metadata preflight, so
+        # both records are read; plugin/dependency work remains active-only.
+        self.assertEqual(fomod_seen, ["Active Mod", "Disabled Mod"])
         self.assertEqual(dependency_seen, ["Active Mod"])
+
+        opted_in = vortex_files.vortex_state_to_export(
+            state, LOGGER, "skyrimse", "profile-id", None,
+            include_fomod=False, include_dependencies=False,
+            include_deactivated_mods=True,
+        )
+        self.assertEqual(
+            [(mod["id"], mod["enabled"]) for mod in opted_in["mods"]],
+            [("active-internal-id", True), ("disabled-internal-id", False)],
+        )
+        export_copy = {
+            **opted_in,
+            "transferSelection": {"transfer_deactivated_mods": True},
+        }
+        manifest, _extra = vortex_export_to_manifest(export_copy, LOGGER)
+        self.assertEqual(len(manifest["mods"]), 2)
+        self.assertEqual(
+            sorted(entry["enabled"] for entry in manifest["profiles"][0]["mods"]),
+            [False, True],
+        )
 
 
     def test_vortex_keeps_all_native_relationships_but_skips_order_rules_when_rule_transfer_is_disabled(self):
@@ -205,9 +248,9 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
                 {"id": "active-id", "name": "Active", "enabled": None},
                 {"id": "disabled-id", "name": "Disabled", "enabled": False},
             ],
-        }, None, LOGGER)
+        }, LOGGER)
         profile = manifest["profiles"][0]
-        self.assertEqual([entry["modRef"] for entry in profile["mods"]], ["vortex-active-id"])
+        self.assertEqual([entry["modRef"] for entry in profile["mods"]], ["vortex-mod-0001-Active"])
         self.assertIsNone(profile["mods"][0]["enabled"])
         self.assertTrue(source_manifest_is_trusted_active_only(manifest, profile))
 
@@ -230,7 +273,7 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
                 "unresolvedCategoryIds": ["26"],
                 "categoryCatalogKeys": ["skyrimse"],
             }],
-        }, None, LOGGER)
+        }, LOGGER)
 
         mod_record = manifest["mods"][0]
         self.assertEqual(mod_record["categories"], [])
@@ -253,7 +296,7 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             capture_logger.addHandler(handler)
             try:
                 companion.apply_to_mo2(
-                    root / "unused.mvtb", mods_dir, None, False, True, True, capture_logger,
+                    root / "unused.mvtb", mods_dir, True, True, capture_logger,
                     bundle_data=(manifest, {}),
                     precomputed_target_by_mod_ref={mod_record["id"]: target},
                 )
@@ -331,7 +374,7 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             "profile": {"id": "profile-id", "name": "Active Profile"},
             "activeOnly": True,
             "mods": exported["mods"],
-        }, None, LOGGER)
+        }, LOGGER)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             mods_dir = root / "mods"
@@ -339,9 +382,9 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
             target.mkdir(parents=True)
             (target / "meta.ini").write_text("[General]\nname=Body Mod\n", encoding="utf-8")
             result = companion.apply_to_mo2(
-                root / "unused.mvtb", mods_dir, None, False, True, True, LOGGER,
+                root / "unused.mvtb", mods_dir, True, True, LOGGER,
                 bundle_data=(manifest, {}),
-                precomputed_target_by_mod_ref={"vortex-active-id": target},
+                precomputed_target_by_mod_ref={manifest["mods"][0]["id"]: target},
             )
             self.assertEqual(result["categories"]["created"], 1)
             self.assertIn("Body", (root / "categories.dat").read_text(encoding="utf-8"))
@@ -472,6 +515,219 @@ class ActiveOnlyDataScanTests(unittest.TestCase):
         finally:
             logger.removeHandler(handler)
             handler.close()
+
+
+    def test_mo2_fomod_plus_database_record_limits_reconstruction_archive_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods_dir = root / "mods"
+            downloads_dir = root / "downloads"
+            profile_dir = root / "profiles" / "Source"
+            mods_dir.mkdir()
+            downloads_dir.mkdir()
+            profile_dir.mkdir(parents=True)
+            for name, mod_id, archive_name in (
+                ("FOMOD Plus DB Mod", 123, "With-Plus-DB.zip"),
+                ("No FOMOD Record Mod", 456, "Without-Plus-DB.zip"),
+            ):
+                folder = mods_dir / name
+                folder.mkdir()
+                (folder / "meta.ini").write_text(
+                    f"[General]\nmodid={mod_id}\nversion=1.0\ninstallationFile={archive_name}\n",
+                    encoding="utf-8",
+                )
+                (downloads_dir / archive_name).write_bytes(b"archive")
+            (profile_dir / "modlist.txt").write_text(
+                "+FOMOD Plus DB Mod\n+No FOMOD Record Mod\n", encoding="utf-8"
+            )
+            (root / "fomod.db").write_text(json.dumps([{
+                "modId": 123,
+                "displayName": "FOMOD Plus DB Mod",
+                "options": [
+                    {"name": "2K", "step": "Main", "group": "Texture", "selectionState": "Selected"},
+                    {"name": "4K", "step": "Main", "group": "Texture", "selectionState": "Deselected"},
+                ],
+            }]), encoding="utf-8")
+
+            identity_checks = []
+
+            def fake_identity(archive_path, _logger):
+                identity_checks.append(archive_path.name)
+                return {"moduleConfigIdentityState": "not_present"}
+
+            with patch(
+                "mo2_vortex_bridge.fomod_reconstruction.read_fomod_module_config_identity",
+                side_effect=fake_identity,
+            ):
+                result = companion.export_mo2(
+                    mods_dir, profile_dir, "skyrimspecialedition", "Source", downloads_dir,
+                    root / "source.mvtb", LOGGER,
+                    selection={
+                        "fomod": True, "fomod_archive_check": False,
+                        "reconstruct_fomod": True, "vortex_fomod_to_mo2_plus": False,
+                        "dependencies": False, "save_games": False,
+                        "game_settings": False, "plugin_order": False,
+                    },
+                )
+
+            self.assertEqual(identity_checks, ["With-Plus-DB.zip"])
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckScope"], "defective_mo2_fomod_plus_records_only")
+            self.assertEqual(result["fomodEnrichment"]["sourceFomodPlusRecordCount"], 1)
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckCandidateCount"], 1)
+            self.assertTrue(result["fomodEnrichment"]["enabled"])
+
+    def test_mo2_without_any_fomod_plus_records_checks_all_selected_archives_even_with_options_off(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods_dir = root / "mods"
+            downloads_dir = root / "downloads"
+            profile_dir = root / "profiles" / "Source"
+            mods_dir.mkdir()
+            downloads_dir.mkdir()
+            profile_dir.mkdir(parents=True)
+            archive_names = ["First.zip", "Second.zip"]
+            mod_names = ["First Mod", "Second Mod"]
+            for index, (name, archive_name) in enumerate(zip(mod_names, archive_names), start=1):
+                folder = mods_dir / name
+                folder.mkdir()
+                (folder / "meta.ini").write_text(
+                    f"[General]\nmodid={100 + index}\nversion=1.0\ninstallationFile={archive_name}\n",
+                    encoding="utf-8",
+                )
+                (downloads_dir / archive_name).write_bytes(b"archive")
+            (profile_dir / "modlist.txt").write_text(
+                "+First Mod\n+Second Mod\n", encoding="utf-8"
+            )
+
+            identity_checks = []
+
+            def fake_identity(archive_path, _logger):
+                identity_checks.append(archive_path.name)
+                return {"moduleConfigIdentityState": "not_present"}
+
+            with patch(
+                "mo2_vortex_bridge.fomod_reconstruction.read_fomod_module_config_identity",
+                side_effect=fake_identity,
+            ):
+                result = companion.export_mo2(
+                    mods_dir, profile_dir, "skyrimspecialedition", "Source", downloads_dir,
+                    root / "source.mvtb", LOGGER,
+                    selection={
+                        "fomod": True, "fomod_archive_check": False,
+                        "reconstruct_fomod": False, "vortex_fomod_to_mo2_plus": False,
+                        "dependencies": False, "save_games": False,
+                        "game_settings": False, "plugin_order": False,
+                    },
+                )
+
+            self.assertEqual(set(identity_checks), set(archive_names))
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckScope"], "all_selected_mod_archives_no_mo2_fomod_plus_records")
+            self.assertEqual(result["fomodEnrichment"]["sourceFomodPlusRecordCount"], 0)
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckCandidateCount"], 2)
+            self.assertTrue(result["fomodEnrichment"]["enabled"])
+
+
+    def test_mo2_inactive_plus_record_prevents_empty_dataset_full_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mods_dir = root / "mods"
+            downloads_dir = root / "downloads"
+            profile_dir = root / "profiles" / "Source"
+            mods_dir.mkdir()
+            downloads_dir.mkdir()
+            profile_dir.mkdir(parents=True)
+            for name, archive_name, plus_data in (
+                ("Active Without FOMOD", "Active.zip", None),
+                ("Inactive With FOMOD", "Inactive.zip", {
+                    "steps": [{"name": "Main", "groups": [{
+                        "name": "Install", "plugins": [], "deselected": [],
+                    }]}],
+                }),
+            ):
+                folder = mods_dir / name
+                folder.mkdir()
+                content = (
+                    f"[General]\nmodid={700 if 'Active' in name else 701}\n"
+                    f"version=1.0\ninstallationFile={archive_name}\n"
+                )
+                if plus_data is not None:
+                    content += "\n[Plugins]\nfomod%20plus\\fomod=" + json.dumps(plus_data) + "\n"
+                (folder / "meta.ini").write_text(content, encoding="utf-8")
+                (downloads_dir / archive_name).write_bytes(b"archive")
+            (profile_dir / "modlist.txt").write_text(
+                "+Active Without FOMOD\n-Inactive With FOMOD\n", encoding="utf-8"
+            )
+            identity_checks = []
+
+            def fake_identity(archive_path, _logger):
+                identity_checks.append(archive_path.name)
+                return {"moduleConfigIdentityState": "not_present"}
+
+            with patch(
+                "mo2_vortex_bridge.fomod_reconstruction.read_fomod_module_config_identity",
+                side_effect=fake_identity,
+            ):
+                result = companion.export_mo2(
+                    mods_dir, profile_dir, "skyrimspecialedition", "Source", downloads_dir,
+                    root / "source.mvtb", LOGGER,
+                    selection={
+                        "fomod": True, "fomod_archive_check": False,
+                        "reconstruct_fomod": True, "vortex_fomod_to_mo2_plus": False,
+                        "dependencies": False, "save_games": False,
+                        "game_settings": False, "plugin_order": False,
+                    },
+                )
+
+            self.assertEqual(identity_checks, [])
+            self.assertTrue(result["fomodEnrichment"]["enabled"] is False)
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckCandidateCount"], 0)
+            self.assertEqual(result["fomodEnrichment"]["sourceFomodPlusRecordCount"], 1)
+            self.assertEqual(result["fomodEnrichment"]["archiveCheckScope"], "defective_mo2_fomod_plus_records_only")
+
+    def test_vortex_manager_wide_fomod_record_prevents_empty_profile_fallback(self):
+        state = {
+            "persistent": {
+                "mods": {"skyrimse": {
+                    "selected-no-fomod": {
+                        "archiveId": "selected-download",
+                        "attributes": {"customFileName": "Selected No FOMOD"},
+                    },
+                    "inactive-has-fomod": {
+                        "archiveId": "inactive-download",
+                        "attributes": {"customFileName": "Inactive Has FOMOD"},
+                        "installerChoices": {"type": "fomod", "options": [{
+                            "name": "Main", "groups": [{"name": "Install", "choices": []}],
+                        }]},
+                    },
+                }},
+                "downloads": {"files": {
+                    "selected-download": {"localPath": "Selected.zip"},
+                    "inactive-download": {"localPath": "Inactive.zip"},
+                }},
+                "profiles": {"profile": {
+                    "name": "Selected", "gameId": "skyrimse",
+                    "modState": {
+                        "selected-no-fomod": {"enabled": True},
+                        "inactive-has-fomod": {"enabled": False},
+                    },
+                }},
+            },
+            "settings": {"gameMode": {"current": "skyrimse"},
+                         "profiles": {"activeProfileId": "profile"}},
+        }
+        with patch(
+            "mo2_vortex_bridge.vortex_files._verify_mod_fomod_installer",
+            side_effect=AssertionError("manager-wide source data must prevent the no-record full scan"),
+        ) as verify:
+            exported = vortex_files.vortex_state_to_export(
+                state, LOGGER, "skyrimse", "profile", None,
+                include_fomod=True, verify_fomod_archive=False,
+                reconstruct_incomplete_fomod=True,
+                convert_vortex_fomod_to_mo2_plus=True,
+            )
+        verify.assert_not_called()
+        self.assertEqual([mod["id"] for mod in exported["mods"]], ["selected-no-fomod"])
+        self.assertNotIn("fomodArchiveCheckSummary", exported)
 
 
 if __name__ == "__main__":

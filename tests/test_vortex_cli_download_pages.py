@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
+import json
 import unittest
+from pathlib import Path
 
+from mo2_vortex_bridge.localization import configure_localization
 from mo2_vortex_bridge.vortex_direct import (
     _build_mod_download_page_entries,
     _mod_download_page_url,
@@ -156,6 +159,20 @@ class _TransferLogHarness:
 
 
 class VortexCliDownloadLinkOutputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        language_root = Path(__file__).resolve().parents[1] / "languages"
+        catalogs = {
+            path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in language_root.glob("*.json")
+        }
+        cls.catalogs = catalogs
+
+    def setUp(self):
+        configure_localization(self.catalogs, "en")
+
+    def tearDown(self):
+        configure_localization(self.catalogs, "en")
     def test_vortex_cli_output_renders_mod_name_as_clickable_link(self):
         from mo2_vortex_bridge.transfer_gui import ProfileTransferDialog
 
@@ -192,7 +209,7 @@ class VortexCliDownloadLinkOutputTests(unittest.TestCase):
 
         rendered_text = "".join(part[1] for part in harness.log_text.inserted)
         self.assertIn("Local Mod", rendered_text)
-        self.assertIn("kein verifizierter Download-Link", rendered_text)
+        self.assertIn("no verified download link is available", rendered_text)
         self.assertFalse(harness.log_text.bindings)
 
     def test_other_operations_do_not_show_vortex_cli_download_links(self):

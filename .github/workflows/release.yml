@@ -65,7 +65,7 @@ jobs:
           $version = $versionMatch.Matches[0].Groups[1].Value
           $built = Join-Path "dist" "Mod-Manager-Toolkit-v$version-Windows-x64.zip"
           if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Windows build archive missing: $built" }
-          $stable = Join-Path "dist" "Mod_Manager_Toolkit_Windows-x64.zip"
+          $stable = Join-Path "dist" "Mod_Manager_Toolkit_v${version}_Windows-x64.zip"
           Copy-Item -LiteralPath $built -Destination $stable -Force
           $digest = (Get-FileHash -LiteralPath $stable -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath ($stable + ".sha256") -Value ($digest + "  " + (Split-Path -Leaf $stable)) -Encoding ASCII
@@ -88,10 +88,10 @@ jobs:
             throw "Release tag '$tag' must match the application version v$env:MMT_VERSION."
           }
           $assets = @(
-            "dist\Mod_Manager_Toolkit_source.zip",
-            "dist\Mod_Manager_Toolkit_source.zip.sha256",
-            "dist\Mod_Manager_Toolkit_Windows-x64.zip",
-            "dist\Mod_Manager_Toolkit_Windows-x64.zip.sha256"
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_source.zip",
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_source.zip.sha256",
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_Windows-x64.zip",
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_Windows-x64.zip.sha256"
           )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Release asset missing: $asset" }
@@ -102,6 +102,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Could not update release metadata." }
             gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "Could not upload release assets." }
+            # Earlier builds of a release used file names without the version.
+            $present = @(gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq ".assets[].name")
+            foreach ($name in @("Mod_Manager_Toolkit_source.zip", "Mod_Manager_Toolkit_Windows-x64.zip")) {
+              foreach ($old in @($name, "$name.sha256")) {
+                if ($present -contains $old) {
+                  gh release delete-asset $tag $old --repo $env:GITHUB_REPOSITORY --yes
+                  if ($LASTEXITCODE -ne 0) { throw "Could not remove the old asset $old." }
+                }
+              }
+            }
           } else {
             gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --generate-notes --latest --target $env:GITHUB_SHA
             if ($LASTEXITCODE -ne 0) { throw "Could not create GitHub release." }

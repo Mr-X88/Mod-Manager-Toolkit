@@ -17,6 +17,7 @@ class ReleasePackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             archive, checksum, version = build_source_release_asset(ROOT, Path(output))
             self.assertEqual(version, "0.152")
+            self.assertEqual(archive.name, "Mod_Manager_Toolkit_v0.152_source.zip")
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{digest}  {archive.name}\n")
             with zipfile.ZipFile(archive) as package:

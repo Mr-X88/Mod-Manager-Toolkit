@@ -91,7 +91,7 @@ def build_source_release_asset(repository_root: Path, output_directory: Path) ->
         raise RuntimeError("Could not read APP_VERSION from src/mo2_vortex_bridge/version.py")
     version = match.group(1)
 
-    destination = output_directory / "Mod_Manager_Toolkit_source.zip"
+    destination = output_directory / f"Mod_Manager_Toolkit_v{version}_source.zip"
     temporary = output_directory / (destination.name + ".tmp")
     entries = _included_files(repository_root)
     with zipfile.ZipFile(

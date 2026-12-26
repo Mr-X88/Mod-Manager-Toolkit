@@ -42,7 +42,7 @@ The portable build is a ZIP containing the application executable and its suppor
 python .\tools\build_release_packages.py --output-dir .\dist
 ```
 
-This creates `Mod_Manager_Toolkit_source.zip` and a matching `.sha256` file. The package uses an explicit project allowlist. It includes the application source, language catalogs, documentation, tests, build files and the localization worklists needed by development checks. It excludes generated audit reports, caches, virtual environments and build output.
+This creates `Mod_Manager_Toolkit_v<version>_source.zip` and a matching `.sha256` file. The package uses an explicit project allowlist. It includes the application source, language catalogs, documentation, tests, build files and the localization worklists needed by development checks. It excludes generated audit reports, caches, virtual environments and build output.
 
 ## Run focused regression tests
 

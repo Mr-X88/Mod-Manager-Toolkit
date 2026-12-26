@@ -12,7 +12,7 @@ It does not replace MO2 or Vortex and is not a general-purpose Nexus Mods downlo
 
 The Windows build is distributed as a portable ZIP, not as an installer. Extract the complete folder and start `Mod Manager Toolkit.exe`. Keep the executable together with its supporting runtime files.
 
-> Release assets become available when the first tagged Windows release has been built and published. Until then, use the source/build instructions below.
+> The file names contain the version, for example `Mod_Manager_Toolkit_v0.152_Windows-x64.zip`. Every ZIP has a matching `.sha256` checksum file.
 
 A short overview of all features is in [docs/FEATURES.md](docs/FEATURES.md).
 

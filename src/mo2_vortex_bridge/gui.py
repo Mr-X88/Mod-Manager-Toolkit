@@ -267,6 +267,12 @@ def _load_language_files(folder: Path) -> dict[str, dict[str, Any]]:
         payload["untranslated_keys"] = untranslated
         payload["placeholder_mismatches"] = placeholder_mismatches
         payload["reserved_placeholders"] = sorted(reserved_placeholders)
+        # A text that still waits for its translation is shown in English, never as a token.
+        for key in reserved_placeholders:
+            if key in english:
+                current[key] = english[key]
+            else:
+                del current[key]
         if missing or untranslated or placeholder_mismatches:
             logging.getLogger(__name__).warning(
                 "Language %s is incomplete: missing=%d, unchanged-English=%d, placeholder-mismatches=%d",

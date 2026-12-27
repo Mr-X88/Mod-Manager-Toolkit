@@ -231,6 +231,34 @@ class LocalizationQualityTests(unittest.TestCase):
         self.assertFalse(check("collection_source_mo2_profile", "Profil"))
         self.assertFalse(check("transfer_direction_vortex_to_mo2", "Vortex nach MO2"))
 
+    def test_pending_placeholders_are_shown_in_english_and_never_as_tokens(self) -> None:
+        from mo2_vortex_bridge.gui import _load_language_files
+        english = load_language_json(self.language_dir / "en.json")["translations"]
+        for code, payload in _load_language_files(self.language_dir).items():
+            with self.subTest(language=code):
+                texts = payload["translations"]
+                self.assertEqual([k for k, v in texts.items() if v.startswith(("[[UITEXT_", "[[LONGTEXT_"))], [])
+        with tempfile.TemporaryDirectory() as temp:
+            for code, texts in {
+                "en": {"no": "No", "yes": "Yes"},
+                "xx": {"no": "[[UITEXT_0001_NO]]", "yes": "Ja", "gone": "[[LONGTEXT_001_GONE]]"},
+            }.items():
+                (Path(temp) / f"{code}.json").write_text(
+                    json.dumps({"language_name": code, "translations": texts}), encoding="utf-8")
+            loaded = _load_language_files(Path(temp))["xx"]
+        self.assertEqual(loaded["translations"], {"no": "No", "yes": "Ja"})
+        self.assertEqual(loaded["reserved_placeholders"], ["gone", "no"])
+        self.assertIn("info_dlc_none", english)
+
+    def test_every_language_translates_the_no_dlc_note(self) -> None:
+        english = load_language_json(self.language_dir / "en.json")["translations"]["info_dlc_none"]
+        for path in sorted(self.language_dir.glob("*.json")):
+            if path.stem != "en":
+                with self.subTest(language=path.stem):
+                    value = load_language_json(path)["translations"]["info_dlc_none"]
+                    self.assertTrue(value.strip() and not value.startswith("[["))
+                    self.assertNotEqual(value, english)
+
     def test_pack_column_may_be_english_or_translated(self) -> None:
         key = "wj_column_pack_mods"
         english = load_language_json(self.language_dir / "en.json")["translations"][key]

@@ -16,6 +16,8 @@ from mo2_vortex_bridge.localization_quality import (
     NON_PLACEHOLDER_TRANSLATED_KEYS,
     NON_TRANSLATABLE_DISPLAY_NAME_KEYS,
     NON_TRANSLATABLE_EXACT_KEYS_BY_LOCALE,
+    TRANSLATABLE_DISPLAY_NAME_TERMS,
+    display_name_is_valid,
 )
 
 
@@ -199,7 +201,7 @@ class LocalizationQualityTests(unittest.TestCase):
                 self.assertRegex(entry["placeholder"], r"^\[\[UITEXT_\d{4,}_[A-Z0-9_]+\]\]$")
                 self.assertEqual(set(entry["previous_values"]) | set(entry["previously_missing_locales"]), set(worklist["locales"]))
 
-    def test_proper_names_dlc_titles_and_manager_source_identifiers_stay_english(self) -> None:
+    def test_display_names_are_english_or_a_valid_translation(self) -> None:
         english = load_language_json(self.language_dir / "en.json")["translations"]
         report = audit_language_directory(self.language_dir, self.project_root)
         self.assertEqual(set(report["non_translatable_display_name_keys"]), NON_TRANSLATABLE_DISPLAY_NAME_KEYS)
@@ -209,8 +211,40 @@ class LocalizationQualityTests(unittest.TestCase):
             translations = load_language_json(path)["translations"]
             for key in NON_TRANSLATABLE_DISPLAY_NAME_KEYS:
                 with self.subTest(language=path.stem, key=key):
-                    self.assertEqual(translations[key], english[key])
+                    self.assertTrue(display_name_is_valid(key, translations[key], english[key]), translations[key])
             self.assertEqual(report["languages"][path.stem]["non_translatable_display_name_mismatches"], [])
+
+    def test_display_name_rule_allows_dlc_translations_and_protects_manager_names(self) -> None:
+        english = load_language_json(self.language_dir / "en.json")["translations"]
+        self.assertTrue(set(TRANSLATABLE_DISPLAY_NAME_TERMS) < NON_TRANSLATABLE_DISPLAY_NAME_KEYS)
+        for key, terms in TRANSLATABLE_DISPLAY_NAME_TERMS.items():
+            for term in terms:
+                self.assertIn(term, english[key])
+        check = lambda key, value: display_name_is_valid(key, value, english[key])
+        for key in sorted(k for k in NON_TRANSLATABLE_DISPLAY_NAME_KEYS if k.startswith("info_dlc_")):
+            with self.subTest(key=key):
+                self.assertTrue(check(key, english[key]))
+                self.assertTrue(check(key, "Translated title"))
+                for invalid in ("", "  ", None, "[[UITEXT_0001_X]]"):
+                    self.assertFalse(check(key, invalid))
+        self.assertTrue(check("collection_source_mo2_profile", "MO2-Profil"))
+        self.assertFalse(check("collection_source_mo2_profile", "Profil"))
+        self.assertFalse(check("transfer_direction_vortex_to_mo2", "Vortex nach MO2"))
+
+    def test_pack_column_may_be_english_or_translated(self) -> None:
+        key = "wj_column_pack_mods"
+        english = load_language_json(self.language_dir / "en.json")["translations"][key]
+        report = audit_language_directory(self.language_dir, self.project_root)
+        for path in sorted(self.language_dir.glob("*.json")):
+            if path.stem == "en":
+                continue
+            with self.subTest(language=path.stem):
+                value = load_language_json(path)["translations"][key]
+                self.assertTrue(value.strip())
+                self.assertFalse(value.startswith("[["))
+                self.assertNotIn(key, report["languages"][path.stem]["untranslated_english"])
+        russian = load_language_json(self.language_dir / "ru.json")["translations"][key]
+        self.assertNotEqual(russian, english)
 
     def test_duplicate_json_keys_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

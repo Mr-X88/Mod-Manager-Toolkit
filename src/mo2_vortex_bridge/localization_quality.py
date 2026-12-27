@@ -15,8 +15,9 @@ from .localization import progress_translation_sources
 LONG_TEXT_PLACEHOLDER_PATTERN = re.compile(r"^\[\[LONGTEXT_\d{3,}_[A-Z0-9_]+\]\]$")
 UI_TEXT_PLACEHOLDER_PATTERN = re.compile(r"^\[\[UITEXT_\d{4,}_[A-Z0-9_]+\]\]$")
 NON_TRANSLATABLE_PRODUCT_BRAND_KEYS = {"window_title", "app_title", "error_title"}
-# These are proper names, DLC-title listings, and manager/source identifiers.
-# They intentionally retain the canonical English spelling in every locale.
+# DLC listings and manager/source identifiers. They may stay in English in every
+# locale without counting as untranslated. TRANSLATABLE_DISPLAY_NAME_TERMS below
+# lists the entries that may be translated as well.
 NON_TRANSLATABLE_DISPLAY_NAME_KEYS = {
     "info_dlc_morrowind", "info_dlc_oblivion", "info_dlc_skyrim", "info_dlc_teso",
     "info_dlc_fallout3", "info_dlc_falloutnv", "info_dlc_fallout4",
@@ -30,6 +31,24 @@ NON_TRANSLATABLE_DISPLAY_NAME_KEYS = {
     "collection_source_mo2_profile", "collection_source_vortex_profile",
     "collection_source_vortex_collection",
 }
+# English and a translation are both fine for these entries. The manager names
+# listed here must stay in a translation; DLC titles may be translated freely.
+TRANSLATABLE_DISPLAY_NAME_TERMS = {
+    **{key: () for key in NON_TRANSLATABLE_DISPLAY_NAME_KEYS if key.startswith("info_dlc_")},
+    "collection_source_mo2_profile": ("MO2",),
+    "collection_source_vortex_profile": ("Vortex",),
+    "collection_source_vortex_collection": ("Vortex",),
+}
+
+
+def display_name_is_valid(key: str, value: object, english: str) -> bool:
+    if value == english:
+        return True
+    terms = TRANSLATABLE_DISPLAY_NAME_TERMS.get(key)
+    return (terms is not None and isinstance(value, str) and bool(value.strip())
+            and not value.startswith("[[") and all(term in value for term in terms))
+
+
 # Fully translated runtime messages can be kept as ordinary locale strings rather
 # than placeholder worklist items. This set is intentionally small and explicit.
 NON_PLACEHOLDER_TRANSLATED_KEYS = {"legacy_source_a1c69cb06f016252125c"}
@@ -66,7 +85,7 @@ NON_TRANSLATABLE_EXACT_KEYS_BY_LOCALE = {
             "legacy_source_89121dc99c7db9ce2553", "legacy_source_a1f13b3bc20a296e08c2",
             "legacy_source_ff3a6f3b41f1c1e00b77", "legacy_source_ffa9c24c6823e27f40d9"},
 }
-# The column "Collection Modification Packs" keeps its name in every language.
+# The column "Collection Modification Packs" may keep its English name or be translated.
 for _locale in ("ar", "arz", "bn", "de", "es", "fr", "ha", "hi", "id", "ja", "mr", "pcm", "pt", "ru", "sw", "te", "ur", "vi", "zh"):
     NON_TRANSLATABLE_EXACT_KEYS_BY_LOCALE.setdefault(_locale, set()).add("wj_column_pack_mods")
 
@@ -405,7 +424,7 @@ def audit_language_directory(folder: Path, project_root: Path | None = None) -> 
         )
         non_translatable_display_name_mismatches = sorted(
             key for key in NON_TRANSLATABLE_DISPLAY_NAME_KEYS
-            if code != "en" and key in english and current.get(key) != english[key]
+            if code != "en" and key in english and not display_name_is_valid(key, current.get(key), english[key])
         )
         untranslated = sorted(
             key for key in (active_keys & set(current))

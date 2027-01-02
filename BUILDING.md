@@ -22,16 +22,16 @@ python build.py all
 ```
 
 ```bat
-build.cmd all
+.\build.cmd all
 ```
 
 ```powershell
-.\build.ps1 all
+powershell -ExecutionPolicy Bypass -File .\build.ps1 all
 ```
 
 Instead of `all`, name one package: `source`, `developer` or `standalone`. `--output <folder>` chooses another target folder.
 
-If PowerShell does not allow scripts, use `python build.py` or `build.cmd`. You do not have to change a setting of Windows.
+Windows blocks PowerShell scripts by default. `-ExecutionPolicy Bypass` allows only this one start and changes no setting. If scripts are already allowed, `.\build.ps1 all` is enough.
 
 Source and Developer need nothing but Python, and the same files always give the same ZIP. The lists at the top of `build.py` name the files and folders that go into a package. Anything else stays out.
 

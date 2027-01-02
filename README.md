@@ -111,16 +111,118 @@ More in the [policy review](docs/POLICY_COMPLIANCE.md).
 
 ## Build it yourself
 
-You need Windows and Python 3.13 or 3.12 (64-bit). Use the program you like, the result is the same:
+You need Windows and Python 3.13 or 3.12 (64-bit) from https://www.python.org/. Every box below has a copy button at its right edge. Copy one command, paste it and press Enter.
 
-| | Python | Command Prompt | PowerShell |
-|---|---|---|---|
-| Source | `python build.py source` | `build.cmd source` | `.\build.ps1 source` |
-| Developer | `python build.py developer` | `build.cmd developer` | `.\build.ps1 developer` |
-| Standalone | `python build.py standalone` | `build.cmd standalone` | `.\build.ps1 standalone` |
-| All three | `python build.py all` | `build.cmd all` | `.\build.ps1 all` |
+### Download and build everything with one command
 
-The files appear in the folder `dist`. Details, tests and releases are in [BUILDING.md](BUILDING.md).
+It downloads the project into the current folder and builds all three packages. Choose **one** of the two:
+
+Command Prompt (CMD):
+
+```bat
+curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip && tar -xf MMT.zip && cd Mod-Manager-Toolkit-main && .\build.cmd all
+```
+
+PowerShell:
+
+```powershell
+curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip; tar -xf MMT.zip; cd Mod-Manager-Toolkit-main; powershell -ExecutionPolicy Bypass -File .\build.ps1 all
+```
+
+### If you already have the project
+
+Open the Command Prompt or PowerShell in the project folder. Python, CMD and PowerShell give the same result, so **one** command is enough.
+
+**All three packages**
+
+Python:
+
+```text
+python build.py all
+```
+
+Command Prompt (CMD):
+
+```bat
+.\build.cmd all
+```
+
+PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 all
+```
+
+<details>
+<summary><b>Only Source</b> (the program for people who have Python)</summary>
+
+Python:
+
+```text
+python build.py source
+```
+
+Command Prompt (CMD):
+
+```bat
+.\build.cmd source
+```
+
+PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 source
+```
+
+</details>
+
+<details>
+<summary><b>Only Developer</b> (the complete project with tests)</summary>
+
+Python:
+
+```text
+python build.py developer
+```
+
+Command Prompt (CMD):
+
+```bat
+.\build.cmd developer
+```
+
+PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 developer
+```
+
+</details>
+
+<details>
+<summary><b>Only Standalone</b> (one .exe file, no Python needed to run it)</summary>
+
+Python:
+
+```text
+python build.py standalone
+```
+
+Command Prompt (CMD):
+
+```bat
+.\build.cmd standalone
+```
+
+PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 standalone
+```
+
+</details>
+
+The finished files are in the folder `dist`. `standalone` and `all` download PyInstaller and `plyvel-next` into the project folder; your Python stays unchanged. Details, tests and releases are in [BUILDING.md](BUILDING.md).
 
 There is also an [MCP server for automated tests](docs/MCP_TESTING.md), and the [feature overview](docs/FEATURES.md) leads to the technical documents.
 

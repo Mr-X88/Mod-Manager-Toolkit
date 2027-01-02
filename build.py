@@ -170,7 +170,8 @@ def build_standalone(output: Path, *, compile_bootloader: bool = False) -> Path:
          "--add-data", f"{ROOT / 'languages'}{os.pathsep}languages",
          *(part for text in texts for part in ("--add-data", f"{ROOT / text}{os.pathsep}licenses")),
          *(part for module in UNUSED_MODULES for part in ("--exclude-module", module)),
-         ROOT / "Mod_Manager_Toolkit.pyw")
+         ROOT / "Mod_Manager_Toolkit.pyw",
+         PYTHONPATH=str(ROOT / "src"))  # --collect-... looks for the package before --paths is used
     built = work / "out" / f"{name}.exe"
 
     result = work / "self-test.json"

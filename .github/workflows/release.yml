@@ -55,7 +55,12 @@ jobs:
 
       - name: Build and test the Standalone App with PowerShell
         shell: pwsh
-        run: .\build.ps1 standalone --compile-bootloader
+        run: |
+          .\build.ps1 standalone --compile-bootloader 2>&1 | Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output ("::error::" + (($output | Select-Object -Last 45) -join "%0A"))
+            exit 1
+          }
 
       - name: Start the Source package from an empty folder
         shell: pwsh

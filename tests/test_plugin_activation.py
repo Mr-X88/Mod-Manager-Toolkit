@@ -12,7 +12,7 @@ import pytest
 
 from mo2_vortex_bridge.collection_gui import CollectionTransferPanel
 from mo2_vortex_bridge.gui import VortexTransferApp
-from mo2_vortex_bridge.plugin_activation import inactive_mo2_plugins, inactive_vortex_plugins
+from mo2_vortex_bridge.plugin_activation import inactive_collection_plugins, inactive_mo2_plugins, inactive_vortex_plugins
 from mo2_vortex_bridge.transfer_gui import ProfileTransferDialog
 from mo2_vortex_bridge.worker_runtime import OperationCancelled
 
@@ -59,6 +59,61 @@ def test_vortex_reports_inactive_plugins(tmp_path, caplog, plugins, expected):
     assert not [item for item in caplog.records if item.levelno >= logging.WARNING]
 
 
+def _collection_state(root, *, used_by=("P",), active="Other"):
+    """Two profiles; the Collection has the mods a and b, the mod c is only in the profile."""
+    for name in ("a/One.esp", "b/Two.esp", "c/Three.esp"):
+        _file(root / "skyrimse" / "mods" / name)
+    _file(root / "skyrimse" / "profiles" / "P" / "plugins.txt", "*One.esp\nTwo.esp\nThree.esp\n")
+    _file(root / "skyrimse" / "profiles" / "Other" / "plugins.txt", "*One.esp\n*Two.esp\n*Three.esp\n")
+    mods = {key: {"id": key, "state": "installed", "installationPath": key, "archiveId": f"archive-{key}"} for key in "abc"}
+    mods["vortex_collection_X"] = {
+        "id": "vortex_collection_X", "type": "collection", "state": "installed", "attributes": {"name": "My Collection"},
+        "rules": [{"type": kind, "reference": {"archiveId": f"archive-{key}"}} for key, kind in (("a", "requires"), ("b", "recommends"))]}
+    profiles = {name: {"id": name, "gameId": "skyrimse", "lastActivated": stamp, "modState": {
+        **{key: {"enabled": True} for key in "abc"}, "vortex_collection_X": {"enabled": name in used_by}}}
+        for name, stamp in (("P", 1), ("Other", 2))}
+    return {"persistent": {"profiles": profiles, "mods": {"skyrimse": mods}}, "settings": {"profiles": {"activeProfileId": active}}}
+
+
+@pytest.mark.parametrize("used_by, active, expected", [
+    (("P",), "Other", ["Two.esp"]), (("P", "Other"), "P", ["Two.esp"]), (("P", "Other"), "Other", None),
+    ((), "P", ["Two.esp"]), ((), "", None)])
+def test_a_collection_is_checked_in_the_profile_that_uses_it(tmp_path, used_by, active, expected):
+    report = inactive_collection_plugins(
+        _collection_state(tmp_path, used_by=used_by, active=active), tmp_path, "vortex_collection_X", LOG)
+    assert report == (None if expected is None else {"inactive": expected, "total": 2, "collection": True})
+
+
+@pytest.mark.parametrize("source_type", ["vortex_profile", "vortex_collection", "mo2_profile"])
+def test_every_export_source_asks_before_it_writes_a_file(tmp_path, monkeypatch, source_type):
+    import types
+
+    from mo2_vortex_bridge import collection_gui
+
+    state = _collection_state(tmp_path / "vortex", active="P")
+    _file(tmp_path / "mo2" / "ModOrganizer.ini", "[General]\ngameName=Skyrim Special Edition\n")
+    _file(tmp_path / "mo2" / "profiles" / "P" / "modlist.txt", "+A\n")
+    _file(tmp_path / "mo2" / "profiles" / "P" / "plugins.txt", "# empty\n")
+    _file(tmp_path / "mo2" / "mods" / "A" / "Two.esp")
+    asked = []
+
+    def cancel(report):
+        asked.append(report)
+        raise OperationCancelled("cancelled")
+
+    panel = CollectionTransferPanel.__new__(CollectionTransferPanel)
+    monkeypatch.setattr(panel, "_confirm_worker_inactive_plugins", cancel)
+    context = types.SimpleNamespace(operation_details={}, logger=LOG, progress=None, cancel_cleanup_paths=[])
+    output = tmp_path / "out" / "export.json"
+    with pytest.raises(OperationCancelled):
+        collection_gui.CollectionTransferPanel._export_bundle_worker(
+            panel, context, source_type, str(output), {}, state, tmp_path / "vortex", "skyrimse", "P",
+            "vortex_collection_X", str(tmp_path / "mo2"), "P", "skyrimspecialedition", "")
+    assert len(asked) == 1 and "Two.esp" in asked[0]["inactive"]
+    assert bool(asked[0].get("collection")) is (source_type == "vortex_collection")
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("manager, plugins, expected", [
     ("vortex", "A.esp\nB.esp\n", b"A.esp\nB.esp\n"), ("mo2", "*A.esp\nB.esp\n", b"*A.esp\nB.esp\n"),
     ("mo2", "A.esp\nB.esp\n", b"*A.esp\n*B.esp\n")])
@@ -93,9 +148,11 @@ def test_the_worker_waits_for_the_answer(accepted):
 
 
 @pytest.mark.parametrize("accepted", [True, False])
-@pytest.mark.parametrize("panel_class, kind", [
-    (ProfileTransferDialog, "inactive_plugins_request"), (CollectionTransferPanel, "inactive-plugins-request")])
-def test_both_panels_show_the_complete_window(monkeypatch, panel_class, kind, accepted):
+@pytest.mark.parametrize("panel_class, kind, extra, sentence", [
+    (ProfileTransferDialog, "inactive_plugins_request", {}, "MMT überträgt sie als nicht aktiv"),
+    (CollectionTransferPanel, "inactive-plugins-request", {}, "MMT überträgt sie als nicht aktiv"),
+    (CollectionTransferPanel, "inactive-plugins-request", {"collection": True}, "Eine Vortex-Collection speichert nicht")])
+def test_both_panels_show_the_complete_window(monkeypatch, panel_class, kind, extra, sentence, accepted):
     """The message goes through the real loop and the real translate function of the panel."""
     try:
         root = tk.Tk()
@@ -131,10 +188,10 @@ def test_both_panels_show_the_complete_window(monkeypatch, panel_class, kind, ac
         monkeypatch.setattr(panel, "after", lambda *_args: None)
         monkeypatch.setattr(panel, "_append_log", lambda text, *_args: pytest.fail(text))
         event, response = threading.Event(), {"accepted": False}
-        panel.messages.put((kind, {"inactive": ["One.esp"], "total": 3}, event, response))
+        panel.messages.put((kind, {"inactive": ["One.esp"], "total": 3, **extra}, event, response))
         panel._drain()
         assert event.is_set() and response["accepted"] is accepted
-        assert any("1 von 3 Plugins" in text for text in seen) and "One.esp" in seen
+        assert any("1 von 3 Plugins" in text and sentence in text for text in seen) and "One.esp" in seen
     finally:
         root.destroy()
         gc.collect()

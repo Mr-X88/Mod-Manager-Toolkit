@@ -42,6 +42,7 @@ TEXTS = {
     "user_note_archive_file_missing": "{manager} knows the archives of these mods, but the files are missing. You only need to download them again if you want to reinstall these mods:",
     # What is good to know.
     "user_note_plugins_inactive": "{count} of {total} plugins are not active in the source profile. They are transferred as inactive:",
+    "user_note_plugins_inactive_collection": "{count} of {total} plugins are not active in the source profile:",
     "user_note_plugin_list_missing": "The source profile has no list of active plugins (plugins.txt). Please check in the destination which plugins are active.",
     "user_note_rules_global": "The order rules (before/after) apply to all Vortex profiles, not only to this one.",
     "user_note_old_state": "The current Vortex database could not be used. MMT read an older saved state, so the latest changes in Vortex may be missing.",

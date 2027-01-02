@@ -355,7 +355,8 @@ def show_inactive_plugins_dialog(
     accepted = [False]
     names = [str(name) for name in report["inactive"]]
     # The translate function of Profile Transfer takes only the key.
-    text = translate("inactive_plugins_text").format(count=len(names), total=report["total"])
+    key = "inactive_plugins_collection_text" if report.get("collection") else "inactive_plugins_text"
+    text = translate(key).format(count=len(names), total=report["total"])
     dialog = tk.Toplevel(parent)
     dialog.title(translate("inactive_plugins_title"))
     dialog.transient(parent.winfo_toplevel())

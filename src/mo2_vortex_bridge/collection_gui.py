@@ -4551,6 +4551,9 @@ class CollectionTransferPanel(ttk.Frame):
                 **_fomod_callback_kwargs,
             )
         elif source_type == "vortex_collection":
+            from .plugin_activation import inactive_collection_plugins
+            self._confirm_worker_inactive_plugins(inactive_collection_plugins(
+                source_state or {}, source_root, source_collection_id, context.logger))
             result = export_vortex_collection_bundle(
                 source_state or {}, source_collection_id, bundle, context.logger, selection,
                 source_root=source_root,

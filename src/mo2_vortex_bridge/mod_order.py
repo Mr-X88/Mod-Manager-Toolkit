@@ -139,12 +139,15 @@ def _strongly_connected_components(nodes: list[str], adjacency: dict[str, set[st
 
 
 def _stable_topological_order(
-    refs: list[str], adjacency: dict[str, set[str]],
+    refs: list[str], adjacency: dict[str, set[str]], levels: dict[str, int] | None = None,
 ) -> tuple[list[str], list[list[str]]]:
     """Topologically order refs, keeping the supplied order as the stable tie-break.
 
     Strongly connected components are retained in their original relative order;
     callers can therefore report impossible cycles without dropping any mods.
+
+    A ref in ``levels`` waits for all refs of a lower level, unless they have to
+    come after it. Refs without a level may be placed before it in the meantime.
     """
     baseline = [str(ref) for ref in refs]
     order_index = {ref: index for index, ref in enumerate(baseline)}
@@ -181,13 +184,42 @@ def _stable_topological_order(
         if cyclic:
             cycles.append(sorted(component, key=lambda ref: order_index[ref]))
 
+    component_level = {
+        idx: min(found) for idx, component in enumerate(components)
+        if (found := [levels[ref] for ref in component if ref in levels])
+    } if levels else {}
+    waiting = dict(component_level)
+    followers: dict[int, set[int]] = {}
+
+    def comes_too_early(component_idx: int) -> bool:
+        level = component_level.get(component_idx)
+        lower = {idx for idx, other in waiting.items() if level is not None and other < level}
+        if lower and component_idx not in followers:
+            reached: set[int] = set()
+            pending = [component_idx]
+            while pending:
+                new = component_edges[pending.pop()] - reached
+                reached |= new
+                pending.extend(new)
+            followers[component_idx] = reached
+        return bool(lower) and not lower <= followers[component_idx]
+
     ready: list[tuple[int, int]] = []
     for component_idx, degree in indegree.items():
         if degree == 0:
             heapq.heappush(ready, (component_min_order[component_idx], component_idx))
     component_sequence: list[int] = []
     while ready:
-        _stable, component_idx = heapq.heappop(ready)
+        entry = heapq.heappop(ready)
+        if component_level and comes_too_early(entry[1]):
+            better = next((item for item in sorted(ready) if not comes_too_early(item[1])), None)
+            if better is not None:
+                ready.remove(better)
+                ready.append(entry)
+                heapq.heapify(ready)
+                entry = better
+        component_idx = entry[1]
+        waiting.pop(component_idx, None)
         component_sequence.append(component_idx)
         for target in sorted(
             component_edges[component_idx], key=lambda item: component_min_order[item],
@@ -290,7 +322,11 @@ def _order_and_split_separator_runs(
         str(index): {str(target) for target in targets}
         for index, targets in run_adjacency.items()
     }
-    ordered_nodes, residual_cycles = _stable_topological_order(run_nodes, string_adjacency)
+    # "Level 4" belongs behind level 1 to 3 even if no rule asks for it. Without this, a level-4
+    # mod whose requirement was overruled by a before/after rule could open the whole list.
+    ordered_nodes, residual_cycles = _stable_topological_order(run_nodes, string_adjacency, {
+        str(index): int(run["level"]) for index, run in enumerate(working_runs) if run.get("level") is not None
+    })
     ordered_indices = [int(node) for node in ordered_nodes]
 
     # Keep a backwards-compatible diagnostic for the groups left blocked by a

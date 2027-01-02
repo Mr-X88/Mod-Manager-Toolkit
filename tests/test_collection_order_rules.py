@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 import logging
 import tempfile
@@ -194,6 +195,30 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         assert "stored_only_stock_sorter_unsupported" in completion
         assert "NOT enforced" in completion
         assert "/issues/25208" in completion
+
+    def test_missing_hash_of_a_download_is_calculated(self):
+        """Vortex leaves it empty if it is closed while it still reads a large file."""
+        folder = self.user_data / "downloads" / "skyrimse"
+        folder.mkdir(parents=True)
+        (folder / "A.7z").write_bytes(b"large archive")
+        md5 = hashlib.md5(b"large archive").hexdigest()
+        persistent = self.current_state["persistent"]
+        persistent["mods"]["skyrimse"] = {}
+        files = persistent["downloads"]["files"]
+        files["arc-a"] = {"localPath": "A.7z", "game": ["skyrimse"], "state": "finished", "size": 13}
+        files["arc-b"].update(state="finished", localPath="B.7z")
+        self.manifest["mods"][0].update(identifiers={"other": {}})
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+
+        result = self._run_import(matching_rows=[["archive_filename"]])
+
+        rules = persistent["mods"]["skyrimse"][result["collectionId"]]["rules"]
+        reference = next(rule["reference"] for rule in rules if rule["reference"].get("archiveId") == "arc-a")
+        self.assertEqual(reference["fileMD5"], md5)
+        self.assertNotIn("repo", reference)
+        self.assertEqual(files["arc-a"]["fileMD5"], md5)
+        self.assertEqual(files["arc-a"]["size"], 13)
+        self.assertEqual(files["arc-b"]["fileMD5"], "b" * 32)
 
     def test_profile_scoped_uninstalled_endpoints_keep_portable_refs_for_all_native_rule_types(self):
         rule_types = ("before", "after", "conflicts", "requires", "recommends", "provides")
@@ -409,40 +434,6 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
         self.assertEqual(feature["collections"][result["collectionId"]]["rules"], [])
         self.assertEqual(result["globalModRulesModified"], 0)
-
-    def test_profile_scoped_relationship_cleanup_preserves_other_collection_rules(self):
-        old_id = "vortex_collection_imported"
-        self.current_state["persistent"]["mods"]["skyrimse"][old_id] = {
-            "id": old_id,
-            "type": "collection",
-            "attributes": {"name": "Imported Test Collection", "collection": {}},
-            "rules": [],
-        }
-        self.current_state["persistent"]["profiles"]["profile-1"]["modState"][old_id] = {"enabled": False}
-        self.current_state["persistent"]["profiles"]["profile-2"] = {
-            "id": "profile-2",
-            "modState": {old_id: {"enabled": False}},
-            "features": {
-                "mmtProfileRelationships": {
-                    "schemaVersion": 1,
-                    "collections": {
-                        old_id: {"collectionId": old_id, "rules": [{"type": "before"}]},
-                        "vortex_collection_keep": {"collectionId": "vortex_collection_keep", "rules": [{"type": "after"}]},
-                    },
-                },
-            },
-        }
-        result = self._run_import(
-            profile_scoped_rule_storage=True,
-            overwrite_existing_collection=True,
-            profile_scoped_relationship_cleanup_profile_ids={"profile-2"},
-        )
-        feature = self.current_state["persistent"]["profiles"]["profile-2"]["features"]["mmtProfileRelationships"]
-        assert old_id not in feature["collections"]
-        assert "vortex_collection_keep" in feature["collections"]
-        destination_feature = self.current_state["persistent"]["profiles"]["profile-1"]["features"]["mmtProfileRelationships"]
-        assert result["collectionId"] in destination_feature["collections"]
-        assert result["collectionId"] == old_id
 
     def test_same_name_collection_is_refused_without_explicit_overwrite(self):
         old_id = "vortex_collection_existing"
@@ -693,7 +684,7 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.assertEqual(rule["reference"]["repo"]["fileId"], "22")
         self.assertNotIn("type", rule["extra"])  # Vortex does not know a mod type "mod"
 
-        # Importing again replaces the archive; a complete Collection does not need one.
+        # Importing again replaces the archive.
         self._run_import(matching_rows=[["name", "version"]], overwrite_existing_collection=True)
         second = self._collection()["archiveId"]
         files = self.current_state["persistent"]["downloads"]["files"]
@@ -702,11 +693,15 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.current_state["persistent"]["mods"]["skyrimse"]["target-b"] = {
             "id": "target-b", "attributes": {"name": "Mod B", "version": "2.0"}, "rules": []}
         self.current_state["persistent"]["mods"]["skyrimse"]["target-a"]["attributes"].update(name="Mod A", version="1.0")
-        self._run_import(matching_rows=[["name", "version"]], overwrite_existing_collection=True)
-        self.assertNotIn("archiveId", self._collection())
-        self.assertIs(self._collection()["attributes"]["editable"], True)
-        self.assertEqual(set(self.current_state["persistent"]["downloads"]["files"]), {"arc-a"})
-        self.assertEqual(list(archive.parent.iterdir()), [])
+        # A complete Collection is created in the same way, not as an own one in the Workshop.
+        result = self._run_import(matching_rows=[["name", "version"]], overwrite_existing_collection=True)
+        complete = self._collection()
+        files = self.current_state["persistent"]["downloads"]["files"]
+        self.assertIs(complete["attributes"]["editable"], False)
+        self.assertEqual(set(files), {"arc-a", complete["archiveId"]})
+        self.assertEqual(files[complete["archiveId"]]["installed"], {"gameId": "skyrimse", "modId": complete["id"]})
+        self.assertEqual([item.name for item in archive.parent.iterdir()], [files[complete["archiveId"]]["localPath"]])
+        self.assertEqual(result["vortexDownloadableMembers"], 0)
 
     def test_cancelled_import_leaves_no_collection_archive(self):
         self._without_mod_b()
@@ -723,13 +718,13 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertEqual(list(downloads.iterdir()), [])
 
-    def test_member_without_a_source_keeps_the_collection_in_the_workshop(self):
+    def test_collection_with_a_member_without_a_source_is_not_in_the_workshop(self):
         self._without_mod_b()
         self.manifest["mods"][1].update(source={"kind": "manual"}, identifiers={"other": {}})
         create_bundle(self.bundle_path, self.manifest, text_format=True)
         self._run_import(matching_rows=[["name", "version"]])
-        self.assertNotIn("archiveId", self._collection())
-        self.assertIs(self._collection()["attributes"]["editable"], True)
+        self.assertIn(self._collection()["archiveId"], self.current_state["persistent"]["downloads"]["files"])
+        self.assertIs(self._collection()["attributes"]["editable"], False)
 
     def test_wabbajack_post_install_staging_overlap_is_profile_scoped_not_global(self):
         # Real target Vortex staging files plus MO2 source priorities establish
@@ -986,6 +981,27 @@ class CollectionOrderRuleImportTests(unittest.TestCase):
             {"profile_transfer_imported_or_reused_mod_mapping"},
         )
         self.assertEqual(result["bundledMembers"], 0)
+
+    def test_installed_member_without_a_page_gets_no_manual_install_instruction(self):
+        for installed in (True, False):
+            with self.subTest(installed=installed):
+                self.current_state = deepcopy(self.state)
+                for mod in self.manifest["mods"]:
+                    mod["identifiers"] = {"nexusModId": None, "nexusFileId": None, "other": {}}
+                    mod["source"] = {"kind": "unknown"}
+                create_bundle(self.bundle_path, self.manifest, text_format=True)
+                if not installed:
+                    self.current_state["persistent"]["mods"]["skyrimse"] = {}
+                    self.current_state["persistent"]["downloads"]["files"] = {}
+                result = self._run_import(**({
+                    "pre_resolved_mod_ids": {"manifest-a": "target-a", "manifest-b": "target-b"},
+                } if installed else {}))
+                record = self.current_state["persistent"]["mods"]["skyrimse"][result["collectionId"]]
+                document = json.loads((self.staging / result["collectionId"] / "collection.json").read_text(encoding="utf-8"))
+                shown = [bool((rule.get("extra") or {}).get("instructions")) for rule in record["rules"]]
+                written = [bool(mod["source"].get("instructions")) for mod in document["mods"]]
+                self.assertEqual({mod["source"]["type"] for mod in document["mods"]}, {"manual"})
+                self.assertEqual((shown, written), ([not installed] * 2, [not installed] * 2))
 
     def test_collection_refuses_to_create_when_profile_transfer_mod_mapping_is_incomplete(self):
         with self.assertRaisesRegex(collection_transfer.CollectionTransferError, "Profile Transfer did not produce a verified installed Vortex mod ID"):

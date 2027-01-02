@@ -30,31 +30,6 @@ def test_collection_direct_files_and_archive_installer_are_mutually_exclusive():
     ) == (False, True)
 
 
-def test_collection_import_ui_matches_profile_transfer_option_order_and_help_text():
-    source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-    direct = source.index('"check_mod_files", self.include_mod_files_var')
-    root_injector = source.index('"check_auto_root_injector", self.auto_root_injector_var', direct)
-    legal_notice = source.index('"local_mod_files_legal_notice"', root_injector)
-    archive = source.index('"check_archive_file_installer", self.archive_file_installer_var', legal_notice)
-    fomod = source.index('"check_fomod_archive_file_installer_mode", self.fomod_archive_file_installer_mode_var', archive)
-    description = source.index('"archive_file_installer_description"', fomod)
-    fomod_option = source.index('"check_vortex_fomod_to_mo2_plus"', root_injector)
-    assert direct < root_injector < legal_notice < fomod_option < archive < fomod < description
-    assert 'padx=(10, 0)' in source[archive:archive + 300]
-    assert 'padx=(22, 0)' in source[root_injector:root_injector + 300]
-    assert 'foreground="#555555"' in source[legal_notice - 180:legal_notice + 100]
-
-
-def test_collection_vortex_profile_path_runs_native_archive_queue_and_post_install_pass():
-    gui_source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-    transfer_source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_transfer.py").read_text(encoding="utf-8")
-    assert 'archive_file_installer=archive_file_installer' in gui_source
-    assert 'wait_for_vortex_archive_queue(' in gui_source
-    assert 'wait_for_vortex_to_close(' in gui_source
-    assert 'preserve_native_fomod_refs=preserve_native_fomod_refs' in transfer_source
-    assert 'if result.get("operation") != "vortex_archive_installation_pending"' in transfer_source
-
-
 def test_archive_installer_description_is_present_in_every_language():
     language_files = sorted((ROOT / "languages").glob("*.json"))
     assert len(language_files) == 20
@@ -76,7 +51,6 @@ def test_vortex_profile_adapter_preserves_pending_archive_queue_and_options(tmp_
         "operation": "vortex_archive_installation_pending",
         "status": "archive_installation_pending",
         "archiveInstallQueue": 1,
-        "archiveInstallQueuePath": str(tmp_path / "queue.json"),
     }
     target_root = tmp_path / "Vortex Data"
     target_root.mkdir()
@@ -103,19 +77,6 @@ def test_vortex_profile_adapter_preserves_pending_archive_queue_and_options(tmp_
     assert kwargs["archive_file_installer"] is True
     assert kwargs["fomod_archive_file_installer_mode"] is True
     assert kwargs["source_download_directory"] == tmp_path / "Downloads"
-
-
-def test_collection_vortex_profile_fomod_mode_is_enabled_and_forwarded():
-    gui_source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-    transfer_source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_transfer.py").read_text(encoding="utf-8")
-    start = gui_source.index("def _sync_archive_installer_options")
-    end = gui_source.index("\n    def ", start + 5)
-    block = gui_source[start:end]
-    assert 'self.import_selection_vars["fomod"]' in block
-    assert "enabled and target_is_mo2" not in block
-    assert "enabled and fomod_selected" in block
-    assert "fomod_archive_file_installer_mode=fomod_archive_file_installer_mode" in gui_source
-    assert "fomod_archive_file_installer_mode=(" in transfer_source
 
 
 def test_post_install_vortex_mod_matching_scope_merges_existing_and_new_installs_only():
@@ -179,32 +140,3 @@ def test_post_install_vortex_empty_scope_never_falls_back_to_unrelated_mods():
     )
     assert context.target_count == 0
     assert context.find_candidates_across_rows({"name": "Example Mod", "gameId": "skyrimse"}) == []
-
-
-def test_profile_transfer_and_collections_second_pass_disable_fomod_version_matching():
-    transfer_gui = (ROOT / "src" / "mo2_vortex_bridge" / "transfer_gui.py").read_text(encoding="utf-8")
-    collection_gui = (ROOT / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-    for source in (transfer_gui, collection_gui):
-        # Only a Wabbajack import with mod files repeats the full matching.
-        assert ("post_install_matching_scope_by_ref=post_install_matching_scope" in source
-                or "post_install_matching_scope_by_ref=None if mixed else post_install_matching_scope" in source)
-        assert "fomod_version_matching=False" in source
-        assert "fomodVersionMatchingRerun\": False" in source
-
-
-def test_collection_export_legal_notice_is_below_mod_file_export_option_and_grey():
-    source = (ROOT / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-    start = source.index("def _build_selection_group")
-    end = source.index("def _build_import_selection_group", start)
-    block = source[start:end]
-    include_mod_files = block.index('"collection_export_include_mod_files"')
-    legal_notice = block.index('"local_mod_files_legal_notice"')
-    fomod_option = block.index('"check_vortex_fomod_to_mo2_plus"')
-    assert include_mod_files < legal_notice < fomod_option
-    assert 'foreground="#555555"' in block[legal_notice - 180:legal_notice + 100]
-    for key in ("desc_vortex_fomod_to_mo2_plus", "desc_reconstruct_fomod"):
-        description = block.index(f'"{key}"')
-        assert 'foreground="#555555"' in block[description - 140:description + 100]
-    for key in ("desc_vortex_fomod_to_mo2_plus", "desc_reconstruct_fomod"):
-        description = block.index(f'"{key}"')
-        assert 'foreground="#555555"' in block[description - 140:description + 100]

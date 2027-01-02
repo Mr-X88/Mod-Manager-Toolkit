@@ -21,28 +21,17 @@ from .vortex_transfer_steps import VortexTransfer
 from .worker_runtime import OperationCancelled
 
 
-def _queue_archive_installs(transfer: VortexTransfer, target_profile_name: str) -> dict[str, Any]:
-    """Hand the archives to Vortex's own installer; the profile follows in a second pass."""
-    from .vortex_archive_installer import install_vortex_archive_extension, write_vortex_archive_queue
-
+def _pending_archive_installs(transfer: VortexTransfer, target_profile_name: str) -> dict[str, Any]:
+    """Return the archives to install; the profile follows in a second pass."""
     report, jobs = transfer.report, transfer.report["archiveInstallQueueJobs"]
-    install_vortex_archive_extension(transfer.target_root, transfer.logger)
-    queue_path = write_vortex_archive_queue(
-        transfer.target_root, transfer.game_id, jobs, transfer.logger,
-        target_profile_id=transfer.profile_id or None,
-        target_download_directory=report.get("vortexDownloadDirectory"),
-    )
     transfer.logger.info(
-        "Deferring Vortex profile/mod metadata until native archive installations have finished: queued=%d; "
-        "no state.v2 or profile files were modified in this pass", len(jobs),
-    )
+        "The profile and mod metadata follow after the archive installation: archives=%d", len(jobs))
     return {
         "operation": "vortex_archive_installation_pending",
         "status": "archive_installation_pending",
         "targetProfileName": target_profile_name,
         "targetUserData": str(transfer.target_root),
         "gameId": transfer.game_id,
-        "archiveInstallQueuePath": str(queue_path),
         "archiveInstallQueue": len(jobs),
         "archiveInstallQueueJobs": deepcopy(jobs),
         "archivePreflightPlan": deepcopy(report.get("archivePreflightPlan")),
@@ -78,6 +67,8 @@ def _write_records(transfer: VortexTransfer, db_factory: Callable[..., Any] | No
     cleanup = transfer.report.get("duplicateModCleanup")
     cleanup = cleanup if isinstance(cleanup, dict) else {}
     delete_prefixes = [str(value) for value in cleanup.get("deletePrefixes", []) if str(value)]
+    delete_prefixes.extend(f"persistent###categories###{transfer.game_id}###{key}"
+                           for key in transfer.report.get("replacedCategoryIds", []))
     if transfer.overwrites:
         # The patch holds every profile here, so the whole hive is replaced at once.
         delete_prefixes.append("persistent###profiles")
@@ -127,6 +118,7 @@ def migrate_mo2_profile_to_vortex_direct_db(
     planning_only: bool = False,
     cancel_check: Callable[[], None] | None = None,
     order_rule_storage: str | None = None,
+    move_source_files: bool = False,
 ) -> dict[str, Any]:
     """Transfer one profile by writing Vortex's LevelDB while Vortex is closed.
 
@@ -161,14 +153,6 @@ def migrate_mo2_profile_to_vortex_direct_db(
             "The direct Vortex database read did not return valid persistent/settings hives. "
             "No files or Vortex records were changed."
         )
-    if archive_file_installer:
-        extensions = state["persistent"].get("extensions")
-        extension = extensions.get("mvtb-archive-installer") if isinstance(extensions, dict) else None
-        if isinstance(extension, dict) and extension.get("enabled") is False:
-            raise DirectVortexMigrationError(
-                "The Mod Manager Toolkit native archive installer extension is disabled in this Vortex instance. "
-                "Enable 'Mod Manager Toolkit Archive Installer' under Vortex Extensions, restart Vortex, and retry."
-            )
     shared.ensure_vortex_profile_management_enabled(state)
     executable = shared.discover_vortex_executable(vortex_executable)
     transfer.load(
@@ -180,6 +164,7 @@ def migrate_mo2_profile_to_vortex_direct_db(
             use_hardlinks=use_hardlinks, now_ms=now_ms,
             include_mod_rules=include_mod_rules,
             include_mod_files=include_mod_files,
+            move_source_files=move_source_files,
             progress_callback=progress_callback,
             overwrite_existing_profile=overwrite_existing_profile,
             matching_rows=matching_rows,
@@ -198,7 +183,7 @@ def migrate_mo2_profile_to_vortex_direct_db(
             target_choices=target_choices,
         )
         if archive_file_installer and transfer.report.get("archiveInstallQueueJobs"):
-            return _queue_archive_installs(transfer, target_profile_name)
+            return _pending_archive_installs(transfer, target_profile_name)
         if planning_only:
             return _planning_result(transfer, target_profile_name)
         if transfer.overwrites:

@@ -6,7 +6,6 @@ from __future__ import annotations
 import ast
 import builtins
 import dis
-import importlib.util
 import json
 import logging
 import os
@@ -18,12 +17,12 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
 from mo2_vortex_bridge import collection_transfer, gui, mo2_archive_installer, transfer, transfer_gui
 from mo2_vortex_bridge import plugin_order_adapters, vortex_archive_installer
-from mo2_vortex_bridge.archive_queue_control import cancel_request_path, request_queue_cancellation
 from mo2_vortex_bridge.bundle import read_bundle_contents
 from mo2_vortex_bridge.profile_data import (
     MO2_PRIORITY_MEMBER, profile_data_metadata, read_mo2_priority_snapshot,
@@ -33,7 +32,6 @@ from mo2_vortex_bridge.selection import DEFAULT_SELECTION
 from mo2_vortex_bridge.worker_runtime import OperationCancelled
 
 PACKAGE = Path(transfer.__file__).parent
-MO2_PLUGIN = PACKAGE / "data" / "mo2_plugin" / "MVTBArchiveInstaller" / "plugin.py"
 LOGGER = logging.getLogger("critical-regressions")
 MODS = ("Alpha", "Beta", "Gamma")
 
@@ -192,227 +190,37 @@ class ProfileTransferWorkerTests(unittest.TestCase):
             self.assertIn("mo2_fomod_plus_notice", kinds)
             self.assertTrue((target / "profiles" / "Imported" / "modlist.txt").is_file(), messages[-4:])
 
-    def test_archive_installer_reaches_launch_and_wait_with_the_run_logger(self):
+    def test_archive_installer_installs_the_missing_mods_without_mo2(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+
+            def run_with_archives(*args, **kwargs):
+                source, target = Path(args[0]), root / "target"
+                self.assertTrue(source.exists())
+                shutil.rmtree(target / "mods" / "Beta")  # only this mod is missing in the target
+                return real_import(*args, **kwargs)
+
             real_import = transfer_gui.import_bundle_to_mo2_profile
-
-            def import_with_queue(*args, **kwargs):
-                kwargs["archive_file_installer"] = False
-                result = real_import(*args, **kwargs)
-                result.update(archivePreflightPlan={"enabled": True}, archiveInstallQueue=1,
-                              archiveInstallQueuePath=str(root / "queue.json"))
-                return result
-
-            finished = {"finished": True, "jobs": []}
-            with mock.patch.object(transfer_gui, "import_bundle_to_mo2_profile", import_with_queue), \
-                    mock.patch.object(mo2_archive_installer, "launch_mo2_archive_queue") as launch, \
-                    mock.patch.object(mo2_archive_installer, "wait_for_mo2_archive_queue", return_value=finished) as wait, \
-                    mock.patch.object(mo2_archive_installer, "wait_for_mo2_to_close") as close, \
-                    mock.patch.object(transfer, "finalize_mo2_archive_install_metadata",
-                                      side_effect=lambda result, *_a, **_k: result) as finalize:
-                _target, kinds, messages = self.run_worker(root, archive_file_installer=True)
+            downloads = root / "archives"
+            downloads.mkdir()
+            with zipfile.ZipFile(downloads / "Beta-101.7z", "w") as archive:  # recognised by its content
+                archive.writestr("Beta 1.0/textures/b.dds", b"texture")
+                archive.writestr("Beta 1.0/Beta.esp", b"plugin")
+            (downloads / "Beta-101.7z.meta").write_text("[General]\nmodID=101\nfileID=1001\n", encoding="utf-8")
+            with mock.patch.object(transfer_gui, "import_bundle_to_mo2_profile", run_with_archives), \
+                    mock.patch("subprocess.Popen", side_effect=AssertionError("no program may be started")):
+                target, kinds, messages = self.run_worker(
+                    root, archive_file_installer=True, downloads_dir=downloads)
             self.assertIn("archive_preflight_request", kinds)
-            for call, position in ((launch, 2), (wait, 2), (close, 1)):
-                call.assert_called_once()
-                self.assertIsInstance(call.call_args.args[position], logging.Logger)
-            finalize.assert_called_once()
-
-
-class Mo2PluginQueueTests(unittest.TestCase):
-    def load_plugin(self):
-        class Base:
-            def __init__(self, *_args, **_kwargs):
-                pass
-
-        mobase = types.ModuleType("mobase")
-        mobase.__getattr__ = lambda name: type(name, (Base,), {})
-        scheduled: list = []
-        qtcore = types.ModuleType("PyQt6.QtCore")
-        qtcore.QTimer = types.SimpleNamespace(singleShot=lambda _delay, callback: scheduled.append(callback))
-        stubs = {"mobase": mobase, "PyQt6": types.ModuleType("PyQt6"), "PyQt6.QtCore": qtcore}
-        spec = importlib.util.spec_from_file_location("mvtb_mo2_plugin_under_test", MO2_PLUGIN)
-        module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, stubs):
-            spec.loader.exec_module(module)
-        return module, scheduled
-
-    def test_plugin_uses_the_same_folder_name_as_the_toolkit(self):
-        module, _scheduled = self.load_plugin()
-        self.assertEqual(module.PLUGIN_FOLDER, mo2_archive_installer.PLUGIN_FOLDER)
-
-    def test_queue_written_by_the_toolkit_is_found_and_installed(self):
-        module, scheduled = self.load_plugin()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = make_mo2_instance(Path(temporary) / "mo2", "P")
-            (root / "ModOrganizer.exe").write_bytes(b"stub")
-            archive = root / "downloads" / "a.7z"
-            archive.write_bytes(b"x")
-            queue_file = Path(mo2_archive_installer.write_mo2_archive_queue(
-                root, "P", [{"archivePath": str(archive), "modName": "A"}]))
-
-            installed = mock.Mock()
-            installed.name.return_value = "A"
-            installed.comments.return_value = ""
-            organizer = mock.Mock()
-            organizer.pluginDataPath.return_value = str(root / "plugins" / "data")
-            organizer.profilePath.return_value = str(root / "profiles" / "P")
-            organizer.profileName.return_value = "P"
-            seen = []
-
-            plugin = module.MVTBArchiveInstaller()
-
-            def install(path, _name):
-                plugin.onInstallationStart(path, False, None)
-                seen.append(plugin._current_job)
-                return installed
-
-            organizer.installMod.side_effect = install
-            self.assertTrue(plugin.init(organizer))
-            organizer.onUserInterfaceInitialized.call_args.args[0](None)
-            for _step in range(20):
-                if not scheduled:
-                    break
-                scheduled.pop(0)()
-            result = json.loads(queue_file.read_text(encoding="utf-8"))
-            self.assertEqual([job["status"] for job in result["jobs"]], ["completed"])
-            self.assertTrue(result["finished"])
-            self.assertIsNotNone(seen[0])
-
-    def test_cancel_during_an_install_stops_the_remaining_jobs(self):
-        module, scheduled = self.load_plugin()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = make_mo2_instance(Path(temporary) / "mo2", "P")
-            (root / "ModOrganizer.exe").write_bytes(b"stub")
-            jobs = []
-            for name in ("a.7z", "b.7z", "c.7z"):
-                (root / "downloads" / name).write_bytes(b"x")
-                jobs.append({"archivePath": str(root / "downloads" / name), "modName": name})
-            queue_file = Path(mo2_archive_installer.write_mo2_archive_queue(root, "P", jobs))
-            installed = mock.Mock()
-            installed.name.return_value = "A"
-            installed.comments.return_value = ""
-            organizer = mock.Mock()
-            organizer.pluginDataPath.return_value = str(root / "plugins" / "data")
-            organizer.profilePath.return_value = str(root / "profiles" / "P")
-            organizer.profileName.return_value = "P"
-
-            def install(_path, _name):
-                request_queue_cancellation(queue_file)  # the user cancels while MO2 blocks here
-                return installed
-
-            organizer.installMod.side_effect = install
-            plugin = module.MVTBArchiveInstaller()
-            self.assertTrue(plugin.init(organizer))
-            organizer.onUserInterfaceInitialized.call_args.args[0](None)
-            while scheduled:
-                scheduled.pop(0)()
-            result = json.loads(queue_file.read_text(encoding="utf-8"))
-            self.assertEqual([job["status"] for job in result["jobs"]], ["completed", "cancelled", "cancelled"])
-            self.assertTrue(result["finished"])
-            organizer.installMod.assert_called_once()
-
-            # The old request must not cancel the next queue.
-            mo2_archive_installer.write_mo2_archive_queue(root, "P", jobs)
-            self.assertFalse(cancel_request_path(queue_file).exists())
-
-
-class QueueCancellationTests(unittest.TestCase):
-    """The Toolkit must wait for the active install, whichever callback reports the cancel."""
-
-    def make_queue(self, root: Path, manager: str) -> Path:
-        archive = root / "a.7z"
-        archive.write_bytes(b"x")
-        jobs = [{"archivePath": str(archive)}, {"archivePath": str(archive)}]
-        if manager == "mo2":
-            instance = make_mo2_instance(root / "mo2", "P")
-            (instance / "ModOrganizer.exe").write_bytes(b"stub")
-            return Path(mo2_archive_installer.write_mo2_archive_queue(instance, "P", jobs))
-        (root / "vortex").mkdir(exist_ok=True)
-        return Path(vortex_archive_installer.write_vortex_archive_queue(root / "vortex", "skyrimse", jobs))
-
-    def test_wait_continues_after_cancel_and_leaves_queue_json_to_the_plugin(self):
-        def cancelled(*_args):
-            raise OperationCancelled("cancelled")
-
-        waiters = {"mo2": mo2_archive_installer.wait_for_mo2_archive_queue,
-                   "vortex": vortex_archive_installer.wait_for_vortex_archive_queue}
-        for manager, wait in waiters.items():
-            for source in ("cancel_check", "progress_callback"):
-                with self.subTest(manager=manager, source=source), tempfile.TemporaryDirectory() as temporary:
-                    queue_file = self.make_queue(Path(temporary), manager)
-                    before = queue_file.read_bytes()
-                    polls = []
-
-                    def plugin_step(_seconds):
-                        polls.append(1)
-                        self.assertTrue(cancel_request_path(queue_file).exists())
-                        if len(polls) < 3:
-                            self.assertEqual(queue_file.read_bytes(), before)
-                            return
-                        payload = json.loads(before)
-                        payload["jobs"][0]["status"], payload["jobs"][1]["status"] = "completed", "cancelled"
-                        payload["finished"] = True
-                        queue_file.write_text(json.dumps(payload), encoding="utf-8")
-
-                    with mock.patch("time.sleep", plugin_step), \
-                            mock.patch.object(vortex_archive_installer, "_vortex_is_running", return_value=True):
-                        result = wait(queue_file, **{source: cancelled})
-                    self.assertEqual([job["status"] for job in result["jobs"]], ["completed", "cancelled"])
-                    self.assertEqual(len(polls), 3)
-
-    def test_rollback_waits_until_the_manager_is_closed(self):
-        def cancelled(*_args):
-            raise OperationCancelled("cancelled")
-
-        for wait, manager in ((mo2_archive_installer.wait_for_mo2_to_close, "MO2"),
-                              (vortex_archive_installer.wait_for_vortex_to_close, "Vortex")):
-            with self.subTest(manager=manager), mock.patch("time.sleep"), \
-                    mock.patch("mo2_vortex_bridge.vortex_direct.find_running_mod_managers",
-                               side_effect=[[manager], [manager], []]) as running, \
-                    self.assertLogs(LOGGER, logging.WARNING) as logs:
-                wait(logger=LOGGER, progress_callback=cancelled)
-            self.assertEqual(running.call_count, 3)
-            self.assertEqual(len(logs.output), 1)
-
-    def test_cancelled_queue_of_a_closed_manager_can_be_replaced(self):
-        for manager in ("mo2", "vortex"):
-            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                queue_file = self.make_queue(root, manager)
-                jobs = [{"archivePath": str(root / "a.7z")}]
-                write = ((lambda: mo2_archive_installer.write_mo2_archive_queue(root / "mo2", "P", jobs))
-                         if manager == "mo2" else
-                         (lambda: vortex_archive_installer.write_vortex_archive_queue(root / "vortex", "skyrimse", jobs)))
-                running = mock.patch(
-                    "mo2_vortex_bridge.vortex_direct.find_running_mod_managers", return_value=["MO2", "Vortex"])
-                with running:
-                    with self.assertRaises(FileExistsError):
-                        write()
-                    request_queue_cancellation(queue_file)
-                    write()
-                self.assertFalse(cancel_request_path(queue_file).exists())
-
-    def test_unfinished_queue_of_a_closed_manager_can_be_replaced(self):
-        for manager in ("mo2", "vortex"):
-            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as temporary, \
-                    mock.patch("mo2_vortex_bridge.vortex_direct.find_running_mod_managers", return_value=[]):
-                root = Path(temporary)
-                queue_file = self.make_queue(root, manager)
-                jobs = [{"archivePath": str(root / "a.7z"), "modName": "New"}]
-                if manager == "mo2":
-                    mo2_archive_installer.write_mo2_archive_queue(root / "mo2", "P", jobs)
-                else:
-                    vortex_archive_installer.write_vortex_archive_queue(root / "vortex", "skyrimse", jobs)
-                self.assertEqual([job["modName"] for job in json.loads(queue_file.read_text(encoding="utf-8"))["jobs"]], ["New"])
-
-    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed in this test environment")
-    def test_vortex_extension_honours_cancellation(self):
-        extension = PACKAGE / "data" / "vortex_plugin" / vortex_archive_installer.EXTENSION_ID / "index.js"
-        harness = Path(__file__).with_name("vortex_archive_queue_cancel_harness.js")
-        completed = subprocess.run([shutil.which("node"), str(harness), str(extension)],
-                                   capture_output=True, text=True, timeout=60, check=False)
-        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            installed = [path for path in (target / "mods").iterdir() if path.name.startswith("Beta")]
+            self.assertEqual(len(installed), 1, messages[-4:])
+            folder = installed[0]
+            self.assertEqual((folder / "Beta.esp").read_bytes(), b"plugin")
+            self.assertEqual((folder / "textures" / "b.dds").read_bytes(), b"texture")
+            self.assertIn("Beta-101.7z", (folder / "meta.ini").read_text(encoding="utf-8"))
+            modlist = (target / "profiles" / "Imported" / "modlist.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([row for row in modlist if row.startswith("+")], ["+Alpha", f"+{folder.name}", "+Gamma"])
+            self.assertFalse(list((target / "mods").glob(".mvtb-*")))
 
 
 class CollectionJsonRoundTripTests(unittest.TestCase):

@@ -160,7 +160,7 @@ def _transfer(tmp_path: Path, monkeypatch, target_body: bytes = b"3ba body", sou
     assert "transfer_complete" in {item[0] for item in messages}, messages[-4:]
     mod_list = (target / "profiles" / "Imported" / "modlist.txt").read_text(encoding="utf-8")
     assert all(row in mod_list for row in expected)  # only the FOMOD step is skipped
-    has_choice = {name: "fomod%20plus" in (target / "mods" / name / "meta.ini").read_text(encoding="utf-8")
+    has_choice = {name: "FOMOD%20Plus" in (target / "mods" / name / "meta.ini").read_text(encoding="utf-8")
                   for name in names}
     return has_choice, next((tmp_path / "logs").rglob("summary.log")).read_text(encoding="utf-8")
 
@@ -168,7 +168,9 @@ def _transfer(tmp_path: Path, monkeypatch, target_body: bytes = b"3ba body", sou
 def test_wrong_mod_is_reported_and_skipped_and_the_others_continue(tmp_path: Path, monkeypatch):
     has_choice, summary = _transfer(tmp_path, monkeypatch)
     assert has_choice == {"wrong": False, "correct": True}
-    assert "textures/Body.dds" in summary and "Reinstall it in Vortex: mod=wrong" in summary
+    assert "Reinstall them in Vortex: wrong\n" in summary
+    fomod_log = next((tmp_path / "logs").rglob("FOMOD.log")).read_text(encoding="utf-8")
+    assert "textures/Body.dds" in fomod_log and "Reinstall it in Vortex: mod=wrong" in fomod_log
 
 
 def test_wrong_mod_uses_the_installed_mo2_mod_instead_of_a_second_variant(tmp_path: Path, monkeypatch):

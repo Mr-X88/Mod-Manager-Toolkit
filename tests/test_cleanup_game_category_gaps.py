@@ -121,7 +121,7 @@ def test_a_file_locked_for_another_reason_still_stops(tmp_path: Path):
         raise PermissionError("in use")
     with pytest.raises(PermissionError):
         cleanup._remove_even_if_read_only(path, refuse)
-    assert calls == [path] and path.exists()
+    assert calls == [path, path] and path.exists()
 
 
 def test_the_log_names_the_instance_before_anything_is_deleted(tmp_path: Path, caplog):

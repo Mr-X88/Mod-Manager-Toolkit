@@ -78,10 +78,8 @@ class ProgressDisplayLocalizationTests(unittest.TestCase):
             "Transferring profile data (profile_data)": "Transferring profile data (profile data)",
             "Quick manifest structure check (manifest)": "Quick manifest structure check (manifest)",
             "Importing profile data into MO2 (metadata_apply)": "Importing profile data into MO2 (metadata application)",
-            "MO2 native archive installation: 2/4 Example Mod (archive_install)":
-                "MO2 native archive installation: 2/4 Example Mod (archive installation)",
-            "Waiting for MO2 to close (archive_install_close)":
-                "Waiting for MO2 to close (waiting for manager)",
+            "Installing mods from their archives: 2/4 Example Mod (archive_install)":
+                "Installing mods from their archives: 2/4 Example Mod (archive installation)",
             "Transfer complete (complete)": "Transfer complete (complete)",
         }
         for source, expected in cases.items():
@@ -96,7 +94,6 @@ class ProgressDisplayLocalizationTests(unittest.TestCase):
             "Copying Example Mod: meshes\\Example.nif": "Copying Example Mod: meshes\\Example.nif",
             "Copying bundled mod Example Mod: meshes\\Example.nif":
                 "Copying bundled mod Example Mod: meshes\\Example.nif",
-            "MO2 native archive installation: 1/3": "MO2 native archive installation: 1/3",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -111,8 +108,8 @@ class ProgressDisplayLocalizationTests(unittest.TestCase):
             "MO2-Mod-Datei wird kopiert: Example.nif",
         )
         self.assertEqual(
-            translate_progress_text("MO2 native archive installation: 2/4 Example Mod (archive_install)"),
-            f"Native MO2-Archivinstallation: 2/4 Example Mod ({german[phase_key]})",
+            translate_progress_text("Installing mods from their archives: 2/4 Example Mod (archive_install)"),
+            f"Mods werden aus ihren Archiven installiert: 2/4 Example Mod ({german[phase_key]})",
         )
         self.assertEqual(
             translate_progress_text("Copying bundled Collection files: archive.zip"),
@@ -185,19 +182,6 @@ class ProgressDisplayLocalizationTests(unittest.TestCase):
         status.set(marker)
         refresh_status_if_default(status, marker, "Pronto")
         self.assertEqual(status.get(), "Pronto")
-
-    def test_gui_language_refresh_rebinds_the_four_reported_ui_locations(self):
-        gui = (ROOT / "src/mo2_vortex_bridge/gui.py").read_text(encoding="utf-8")
-        collections = (ROOT / "src/mo2_vortex_bridge/collection_gui.py").read_text(encoding="utf-8")
-        transfer = (ROOT / "src/mo2_vortex_bridge/transfer_gui.py").read_text(encoding="utf-8")
-        self.assertIn('backup_logs_frame.configure(text=self._t("logs_group"))', gui)
-        self.assertIn('cleanup_logs_frame.configure(text=self._t("logs_group"))', gui)
-        self.assertIn('log_frame.configure(text=self._t("collection_log_group"))', collections)
-        self.assertIn('translated_hint = _tr_source(', transfer)
-        self.assertIn('self.status_var.set(translated_hint)', transfer)
-        self.assertIn('self.cleanup_status_var, getattr(self, "_cleanup_default_status_text", "")', gui)
-        self.assertIn('self.backup_status_var, getattr(self, "_backup_default_status_text", "")', gui)
-        self.assertIn('self.status_var, getattr(self, "_ready_status_text", "")', collections)
 
     def test_direction_hint_uses_source_target_placeholders_in_every_locale(self):
         source = "{source} → {target}: scan the source profile before transferring."

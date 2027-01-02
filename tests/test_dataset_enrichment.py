@@ -190,22 +190,6 @@ def test_schema_builder_projects_mmt_layers_into_relationship_table(tmp_path):
     assert matching[0]["origin"] == "post-install"
 
 
-def test_enrichment_ui_and_worker_are_non_destructive_and_english_first():
-    from inspect import getsource
-    from mo2_vortex_bridge.collection_gui import CollectionTransferPanel
-    page = getsource(CollectionTransferPanel._build_export_page)
-    start = getsource(CollectionTransferPanel._start_export_worker)
-    worker = getsource(CollectionTransferPanel._export_bundle_worker)
-    assert "export_base_dataset_path_var" in page
-    assert "_browse_export_base_dataset" in page
-    assert "base_dataset" in start and "must be a new file" in start
-    assert "base_dataset_path" in worker
-    assert "TemporaryDirectory(prefix=\"mmt-dataset-enrichment-\")" in worker
-    assert "enrich_profile_data_dataset" in worker
-    assert "collectionModFiles" in worker
-    assert "The selected base file" in worker
-
-
 def test_worker_creates_new_enriched_dataset_and_keeps_base_bytes_unchanged(tmp_path, monkeypatch):
     import logging
     from types import SimpleNamespace

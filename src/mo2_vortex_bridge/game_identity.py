@@ -174,6 +174,80 @@ def normalize_game_domain(value: Any) -> str | None:
     return None
 
 
+# Values that only name the Nexus game of a single mod; no profile belongs to them.
+_MOD_ONLY_DOMAINS = {"enderalse": "enderalspecialedition", "enderalspecialedition": "enderalspecialedition",
+                     "site": "site"}
+# The short game names that MO2 writes as ``gameName`` into the meta.ini of a mod.
+_MO2_GAME_NAMES = {
+    "skyrim": "Skyrim", "skyrimspecialedition": "SkyrimSE", "fallout3": "Fallout3", "fallout4": "Fallout4",
+    "newvegas": "FalloutNV", "oblivion": "Oblivion", "morrowind": "Morrowind", "starfield": "Starfield",
+    "enderal": "Enderal", "enderalspecialedition": "EnderalSE",
+}
+
+
+def _known_mod_domain(value: Any) -> str | None:
+    text = _normalized_text(value)
+    known = _ALIAS_IDENTITIES.get(text or "")
+    return known.domain if known is not None else _MOD_ONLY_DOMAINS.get(text or "")
+
+
+def mod_nexus_domain(profile_game: Any, *candidates: Any) -> str | None:
+    """Return the Nexus domain of a mod that comes from another game than its profile.
+
+    A Skyrim Special Edition profile can contain mods of Skyrim. Their Nexus IDs
+    are only valid together with that game. The first known candidate decides;
+    ``None`` means that the mod belongs to the game of the profile.
+    """
+    own = next((domain for value in candidates if (domain := _known_mod_domain(value))), None)
+    return own if own != (_known_mod_domain(profile_game) or normalize_game_domain(profile_game)) else None
+
+
+def vortex_mod_nexus_domain(profile_game: Any, mod_id: Any, attributes: Any, download: Any) -> str | None:
+    """Return the other Nexus game of a Vortex mod; only data about this mod ID counts."""
+    def part(value: Any, *keys: str) -> dict[str, Any]:
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    wanted = str(mod_id or "").strip()
+    if not wanted.isdigit() or int(wanted) <= 0:
+        return None
+    ids, meta = part(download, "modInfo", "nexus", "ids"), part(download, "modInfo", "meta")
+    attributes = part(attributes)
+    return mod_nexus_domain(
+        profile_game,
+        ids.get("gameId") if str(ids.get("modId")) == wanted else None,
+        meta.get("domainName") if str(part(meta, "details").get("modId")) == wanted else None,
+        attributes.get("downloadGame") if str(attributes.get("modId") or wanted) == wanted else None,
+    )
+
+
+def record_nexus_domain(record: Any, profile_game: Any) -> str | None:
+    """Return the Nexus domain of an exported mod if it differs from the game of its profile."""
+    def part(value: Any, key: str) -> dict[str, Any]:
+        value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    identifiers, extensions = part(record, "identifiers"), part(record, "extensions")
+    mod_id = identifiers.get("nexusModId")
+    if not str(mod_id or "").isdigit() or int(mod_id) <= 0:
+        return None
+    if identifiers.get("nexusGameDomain"):
+        return mod_nexus_domain(profile_game, identifiers["nexusGameDomain"])
+    archive = part(part(extensions, "wabbajack"), "downloadReference")
+    if str(archive.get("kind") or "").casefold() == "nexus":
+        from .wabbajack_downloads import nexus_domain
+        return mod_nexus_domain(profile_game, nexus_domain(archive.get("game")))
+    vortex = part(extensions, "vortex")
+    return vortex_mod_nexus_domain(
+        profile_game, mod_id, vortex.get("modAttributes"), vortex.get("downloadMetadata"))
+
+
+def mo2_game_name(domain: Any) -> str | None:
+    """Return the ``gameName`` MO2 uses for a Nexus domain, or nothing for a game it does not know."""
+    return _MO2_GAME_NAMES.get(str(domain or ""))
+
+
 def vortex_id_for_domain(domain: str) -> str:
     """Return the mapped Vortex ID for a known domain or game alias."""
     text = _normalized_text(domain)

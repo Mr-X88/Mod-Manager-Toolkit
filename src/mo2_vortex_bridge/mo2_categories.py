@@ -151,6 +151,16 @@ class Mo2CategoryStore:
             logger.info("MO2 categories.dat is not present; MO2 will use its built-in category catalog until a custom merge is saved: %s", data_dir)
         return cls(data_dir, categories, nexus_mappings, categories_exists, nexus_exists)
 
+    def nexus_names(self) -> dict[str, str]:
+        """Return the Nexus categories which MO2 knows, as ``{Nexus ID: name}``."""
+        return {str(nexus_id): name for _category_id, name, nexus_id in self.nexus_mappings
+                if nexus_id > 0 and name and name != "Unknown"}
+
+    def id_for_nexus(self, nexus_id: str) -> int | None:
+        """Return the MO2 category which belongs to a Nexus category."""
+        return next((category_id for category_id, _name, known in self.nexus_mappings
+                     if category_id > 0 and category_id in self.categories and str(known) == nexus_id), None)
+
     def path_for_id(self, category_id: Any, logger: logging.Logger | None = None) -> list[dict[str, Any]]:
         """Return a root-to-leaf hierarchy for a source-local category id."""
         try:
@@ -291,6 +301,23 @@ class Mo2CategoryStore:
         finally:
             for temporary, _target in staged:
                 temporary.unlink(missing_ok=True)
+
+
+def nexus_category_id(record: dict[str, Any]) -> str:
+    """Return the Nexus category ID which a mod has or had in Vortex, or "".
+
+    Like Vortex, only the first ID of a list such as "51,1704" counts.
+    """
+    categories = record.get("categories") if isinstance(record.get("categories"), list) else []
+    first = categories[0] if categories and isinstance(categories[0], dict) else {}
+    extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
+    vortex = extensions.get("vortex") if isinstance(extensions.get("vortex"), dict) else {}
+    values: list[Any] = [first.get("id")] if str(first.get("source") or "").startswith("vortex") else []
+    for key in ("sourceCategoryIds", "unresolvedCategoryIds"):
+        ids = vortex.get(key)
+        values.extend(ids[:1] if isinstance(ids, list) else [])
+    texts = (str(value).split(",")[0].strip() for value in values)
+    return next((text for text in texts if text.isdigit()), "")
 
 
 def normalize_category_path(raw_path: Any) -> list[dict[str, Any]]:

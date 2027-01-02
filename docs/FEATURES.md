@@ -1,6 +1,6 @@
 # Mod Manager Toolkit – Feature and Search Overview
 
-**Current documented version:** 0.152  
+**Current documented version:** 0.200  
 **Platform:** Windows 10/11  
 **Project:** https://github.com/Mr-X88/Mod-Manager-Toolkit  
 
@@ -12,7 +12,17 @@ This page summarizes what Mod Manager Toolkit does and maps common English featu
 
 Transfer selected profile data between Mod Organizer 2 and Vortex. Depending on manager, game and selected categories, this includes mod metadata, source archive names, versions, identifiers, profile membership, enabled state, FOMOD choices, plugin activation/load order, MO2 priorities/separators, Vortex rules and relationships, selected INIs, saves and LOOT user rules.
 
+The **Archive file Installer** installs missing mods from their archives by the rules of the target manager, without starting MO2 or Vortex. Archives that are not there are listed with their web pages, and finished downloads are recognized.
+
+The **MMTools list** names modding tools. If an enabled mod contains one of them, MMT enters it as a program in the target manager.
+
 Read the main [README feature description](../README.md).
+
+## FOMOD choices
+
+**Also searched as:** FOMOD Plus, FOMOD choices transfer, FOMOD reconstruction, Vortex installer choices.
+
+MMT transfers the saved choices between MO2 FOMOD Plus and Vortex. Missing choices are worked out from the installed files and the archive. If several choices remain possible, MMT reports this and does not guess. See [the reconstruction rules](FOMOD_RECONSTRUCTION_SAFETY.md).
 
 ## Mod matching
 
@@ -25,6 +35,8 @@ Configurable ordered matching rules can use names, versions, archive filenames a
 **Also searched as:** Vortex Collection manager, Vortex collection import, Vortex collection export, MO2 collection transfer, modlist package, collection migration tool.
 
 Export and import Collection-related data from MO2/Vortex sources into supported MO2 profiles, Vortex profiles or native Vortex Collection workflows where the required native data exists. Profile data is stored as JSON; selected installed mod-file payloads can be stored in a separate .mods.zip sidecar.
+
+A native Vortex Collection gets before/after rules, also from an MO2 profile, and Vortex can fetch its missing mods itself.
 
 Read the main [README Collections section](../README.md).
 
@@ -51,6 +63,14 @@ Manage supported Skyrim Special Edition versions and compatible patch pairs. Ste
 **Also searched as:** Wabbajack to Vortex, Wabbajack to MO2, install Wabbajack list without Premium.
 
 Import a Wabbajack list into an MO2 profile, a Vortex profile or a native Vortex Collection, or export its metadata as JSON. MMT lists missing downloads with their pages, reuses archives and installed mods that are already there, and works out FOMOD choices from the file assignments of the list.
+
+## Reports
+
+Every run ends with a summary: what was transferred, warnings, errors and User Notifications with the next steps. `summary.log` and a detailed log are stored in the folder `logs`.
+
+## Packages
+
+Every release has a Source, a Developer and a Standalone package. See [BUILDING.md](../BUILDING.md).
 
 ## Scope and limitations
 

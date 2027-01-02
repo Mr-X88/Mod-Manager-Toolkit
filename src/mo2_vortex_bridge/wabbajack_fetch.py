@@ -123,9 +123,10 @@ def fetch_archives(
                 except InterruptedError:  # a cancellation is an OSError, too
                     raise
                 except (OSError, ValueError) as exc:
-                    refused = getattr(exc, "code", 0)
-                    logger.warning("Download failed (%d of %d): %s: %s", attempt, _ATTEMPTS, name, exc)
-                    if refused in {401, 403, 404, 410, 429} or attempt == _ATTEMPTS:
+                    final = getattr(exc, "code", 0) in {401, 403, 404, 410, 429} or attempt == _ATTEMPTS
+                    logger.log(logging.WARNING if final else logging.INFO,
+                               "Download failed (%d of %d): %s: %s", attempt, _ATTEMPTS, name, exc)
+                    if final:
                         with lock:
                             failed[name.casefold()] = _page(kind, state)[1]
                         return

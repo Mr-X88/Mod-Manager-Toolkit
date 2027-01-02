@@ -105,10 +105,6 @@ _PROGRESS_DYNAMIC_TEMPLATES: tuple[tuple[str, str], ...] = (
     (r"^Copying MO2 mod file: (?P<filename>.+)$", "Copying MO2 mod file: {filename}"),
     (r"^Copied MO2 mod file: (?P<filename>.+)$", "Copied MO2 mod file: {filename}"),
     (r"^Copying (?P<mod>.+): (?P<file_label>.+)$", "Copying {mod}: {file_label}"),
-    (
-        r"^MO2 native archive installation: (?P<current>\d+)/(?P<total>\d+)(?: (?P<mod>.*))?$",
-        "MO2 native archive installation: {current}/{total} {mod}",
-    ),
 )
 
 
@@ -127,7 +123,6 @@ _PROGRESS_PRESERVE_DETAILS_TEMPLATES = {
     "Copying MO2 mod file: {filename}",
     "Copied MO2 mod file: {filename}",
     "Copying {mod}: {file_label}",
-    "MO2 native archive installation: {current}/{total} {mod}",
 }
 
 # Canonical source strings used by progress widgets. Keeping these here makes
@@ -163,8 +158,6 @@ _PROGRESS_STATIC_SOURCES: tuple[str, ...] = (
     "Mod transfer phase complete",
     "Quick manifest structure check",
     "Manifest structure check complete",
-    "Close Vortex to continue with metadata transfer and final verification.",
-    "Close MO2 to continue with metadata transfer and final verification.",
     "Copying bundled Collection files",
 )
 
@@ -175,8 +168,7 @@ _PROGRESS_VISIBLE_UNIT_SOURCES: tuple[str, ...] = (
     "scan", "files", "metadata", "backup", "rollback", "mods",
     "mod_file_copy", "mod_file_move", "archive_create", "archive_extract",
     "bundle_copy", "fomod_archive_check", "transfer", "profile_data",
-    "manifest", "metadata_apply", "archive_install", "archive_install_close",
-    "complete",
+    "manifest", "metadata_apply", "archive_install", "complete",
 )
 
 
@@ -207,9 +199,7 @@ def _translate_progress_segment(segment: str) -> str:
                     detail_values = [str(value) for value in values.values() if value not in (None, "")]
                     if detail_values:
                         rendered = f"{rendered} — {' · '.join(detail_values)}"
-                # MO2 emits no trailing mod name when the native installer has
-                # not yet reported the active job; preserve that valid caption.
-                return rendered.rstrip() if template.startswith("MO2 native archive installation:") else rendered
+                return rendered
             except (KeyError, ValueError, IndexError):
                 return translated_template
     # Some copy helpers add a filename to a dynamically selected, but otherwise

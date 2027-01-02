@@ -169,7 +169,7 @@ def test_new_fomod_labels_are_present_in_every_language_catalog():
         assert all(translations[key] and "[[UITEXT_" not in translations[key] for key in required), catalog.name
 
 
-def test_fomod_ui_strings_are_registered_in_localization_worklist_and_import_destination_precedes_selection():
+def test_fomod_ui_strings_are_registered_in_localization_worklist():
     import json
     from pathlib import Path
 
@@ -184,10 +184,6 @@ def test_fomod_ui_strings_are_registered_in_localization_worklist_and_import_des
         "check_reconstruct_fomod",
         "desc_reconstruct_fomod",
     }.issubset(worklist_keys)
-
-    gui_source = (repo_root / "src/mo2_vortex_bridge/collection_gui.py").read_text(encoding="utf-8")
-    import_page = gui_source.split("def _build_import_page", 1)[1].split("def ", 1)[0]
-    assert import_page.index("target_group = ttk.LabelFrame") < import_page.index("self._build_import_selection_group(self.import_options)")
 
 
 def test_conversion_recovers_utf8_module_config_with_mismatched_utf16_declaration(tmp_path: Path):
@@ -262,9 +258,11 @@ def test_empty_headings_survive_the_way_back_to_vortex(tmp_path: Path):
     _write_unnamed_archive(archive_path)
     payload, _report = convert_vortex_choices_to_mo2_fomod_plus(_UNNAMED_CHOICES, archive_path)
     from_mo2 = fomod_plus_meta_record(payload)
+    info, main, last = _UNNAMED_CHOICES["options"]  # Vortex sorts the groups of the page by name
+    expected = {"type": "fomod", "options": [info, {**main, "groups": main["groups"][::-1]}, last]}
 
     for record in ({"selectionState": "known", "rawVortexChoices": _UNNAMED_CHOICES}, from_mo2):
-        assert build_vortex_native_fomod_choices(record, archive_path) == (_UNNAMED_CHOICES, None)
+        assert build_vortex_native_fomod_choices(record, archive_path) == (expected, None)
 
 
 def test_equal_groups_on_one_page_are_told_apart_by_order_and_options(tmp_path: Path):

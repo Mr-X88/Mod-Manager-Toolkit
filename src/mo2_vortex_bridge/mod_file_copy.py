@@ -43,6 +43,18 @@ def _remove_folder(folder: Path) -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def rename_folder(source: Path, destination: Path) -> None:
+    """Rename a folder that was just written; a virus scanner can still have a file open."""
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.2)
+
+
 def move_folder(source: Path, destination: Path) -> None:
     """Move a folder, also to another drive, where Windows cannot rename it.
 
@@ -286,7 +298,7 @@ def copy_mod_file_inventory(
                 robocopy_path=robocopy_path,
             )
         except FileNotFoundError as exc:
-            logger.warning("Robocopy is unavailable; using bounded parallel file copy: %s", exc)
+            logger.info("Robocopy is unavailable; using bounded parallel file copy: %s", exc)
             elapsed, copy_threads = _parallel_file_copy(
                 entries, target, cancel_check=cancel_check, workers=copy_threads,
             )

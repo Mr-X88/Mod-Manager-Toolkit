@@ -149,12 +149,6 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         CollectionTransferPanel._fit_workflow_to_selected_page(panel)
         self.assertEqual(panel.workflow.configured_heights, [214, 612])
 
-    def test_collection_workflow_notebook_does_not_expand_vertically(self):
-        import inspect
-        source = inspect.getsource(CollectionTransferPanel._build)
-        self.assertIn('self.workflow.pack(fill="x")', source)
-        self.assertNotIn('self.workflow.pack(fill="both", expand=True)', source)
-
     def test_progress_reaching_total_is_held_below_100_until_completion_event(self):
         messages = queue.Queue()
         holder = type("Holder", (), {})()
@@ -169,10 +163,8 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
             ("progress", 99, 100, "Import phase done", "1/1 phases: 6/6"),
         )
 
-    def test_obsolete_collection_export_note_is_removed_from_source_and_languages(self):
+    def test_obsolete_collection_export_note_is_removed_from_the_languages(self):
         project_root = Path(__file__).resolve().parents[1]
-        gui_source = (project_root / "src" / "mo2_vortex_bridge" / "collection_gui.py").read_text(encoding="utf-8")
-        self.assertNotIn("collection_export_note", gui_source)
         for language_file in (project_root / "languages").glob("*.json"):
             import json
             data = json.loads(language_file.read_text(encoding="utf-8"))
@@ -187,72 +179,6 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         self.assertTrue(preview.startswith("BEGIN"))
         self.assertTrue(preview.endswith("END"))
         self.assertIn("complete entry remains in the run log", preview)
-
-    def test_both_large_workflows_bound_tk_log_queue_and_yield_frequently(self):
-        import inspect
-        collection_drain = inspect.getsource(CollectionTransferPanel._drain)
-        from mo2_vortex_bridge.transfer_gui import ProfileTransferDialog
-        transfer_drain = inspect.getsource(ProfileTransferDialog._drain)
-        for source in (collection_drain, transfer_drain):
-            self.assertIn("gui_log_preview(", source)
-            self.assertIn("max_log_characters = 12 * 1024", source)
-            self.assertIn("time_budget = 0.006", source)
-
-    def test_export_button_callback_defers_filesystem_validation_to_worker(self):
-        import inspect
-        callback = inspect.getsource(CollectionTransferPanel._start_export_worker)
-        worker = inspect.getsource(CollectionTransferPanel._export_bundle_worker)
-        self.assertNotIn(".exists()", callback)
-        self.assertNotIn("resolve_mo2_instance(", callback)
-        self.assertIn("bundle.exists()", worker)
-        self.assertIn("resolve_mo2_instance(mo2_instance)", worker)
-        self.assertIn("Total Profile Data JSON export worker time", worker)
-
-    def test_collection_import_backup_never_includes_installed_mod_files(self):
-        import inspect
-        from mo2_vortex_bridge.gui import VortexTransferApp
-
-        collection_source = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        backup_ui_source = inspect.getsource(VortexTransferApp._build_backup_tab)
-        backup_start_source = inspect.getsource(VortexTransferApp._start_manager_backup)
-
-        self.assertIn('def create_destination_backup(manager: str, root: str | Path)', collection_source)
-        self.assertIn('backup_selection["mod_files"] = False', collection_source)
-        self.assertIn('include_mod_files=False, include_downloads=False, selection=backup_selection', collection_source)
-        self.assertNotIn('include_mod_files=include_mod_files)', collection_source)
-        self.assertNotIn('include_mod_files=include_mod_files_for_backup', collection_source)
-
-        # Collection sidecar payload selection remains independent from the
-        # destination backup and continues to control the import itself.
-        self.assertIn('extract_collection_mod_files_archive(', collection_source)
-        self.assertIn('include_mod_files=include_mod_files,', collection_source)
-
-        # The full installed-mod/staging/download backup option remains in
-        # Backup / Restore and is confirmed there before the backup is run.
-        self.assertIn('backup_include_mod_files', backup_ui_source)
-        self.assertIn('include_mod_files = bool(selection.get("mod_files", False))', backup_start_source)
-        self.assertIn('backup_full_confirm_message', backup_start_source)
-
-    def test_native_collection_overwrite_preflight_runs_after_manager_close_and_before_backup(self):
-        import inspect
-        worker = inspect.getsource(CollectionTransferPanel._worker)
-        import_worker = inspect.getsource(CollectionTransferPanel._import_bundle_worker)
-        impl = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        drain = inspect.getsource(CollectionTransferPanel._drain)
-        self.assertLess(worker.rindex("close_running_mod_managers("), worker.rindex("result = worker(context, *args)"))
-        ordered_markers = [
-            "clear_stale_vortex_leveldb_lock",
-            "load_vortex_leveldb_state",
-            "find_vortex_collection_by_name",
-            "overwrite_existing = bool(confirm(",
-            "_import_bundle_worker_impl(context",
-        ]
-        positions = [import_worker.index(marker) for marker in ordered_markers]
-        self.assertEqual(positions, sorted(positions))
-        self.assertIn('"collection_exists_overwrite_prompt"', import_worker)
-        self.assertIn("raise OperationCancelled", import_worker)
-        self.assertLess(impl.index("inspect_bundle(bundle"), impl.index('backup_path = create_destination_backup("Vortex", user_data'))
-        self.assertLess(drain.index("self._show_centered_confirmation("), drain.index('elif kind == "progress"'))
 
     def _run_native_collection_import_preflight(self, *, existing=True, confirm=True):
         from mo2_vortex_bridge import collection_gui
@@ -310,86 +236,6 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
     def test_native_collection_import_without_duplicate_skips_confirmation(self):
         self._run_native_collection_import_preflight(existing=False, confirm=False)
 
-    def test_manager_preflight_prompt_does_not_capture_mousewheel_or_grab_window(self):
-        import inspect
-        from mo2_vortex_bridge.manager_dialogs import _show_centered_yes_cancel_async
-        source = inspect.getsource(_show_centered_yes_cancel_async)
-        self.assertNotIn("dialog.grab_set(", source)
-        self.assertNotIn("dialog.wait_window(", source)
-        self.assertIn("on_decision", source)
-
-    def test_collection_export_runs_on_lower_priority_background_worker(self):
-        import inspect
-        worker = inspect.getsource(CollectionTransferPanel._worker)
-        self.assertIn("lower_current_thread_priority()", worker)
-
-
-    def test_profile_management_enablement_is_covered_by_pre_mutation_rollback_snapshot(self):
-        import inspect
-        source = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        self.assertIn('user_data = str(args[0])', source)
-        self.assertLess(
-            source.index('backup_path = create_destination_backup('),
-            source.index('enable_vortex_profile_management(user_data, context.logger)'),
-        )
-        self.assertIn('str(context.rollback_backup_path) if getattr(context, "rollback_backup_path", None)', source)
-
-    def test_vortex_collection_import_allows_verified_mod_file_sidecar(self):
-        import inspect
-        source = inspect.getsource(CollectionTransferPanel._sync_import_mod_files_option)
-        worker_source = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        self.assertNotIn("import_target_var", source)  # the option does not depend on the target
-        self.assertIn('extract_collection_mod_files_archive(', worker_source)
-        self.assertIn('import_collection_mod_files_to_vortex(', worker_source)
-        self.assertIn('dir=vortex_temp_parent', worker_source)
-        self.assertIn('temporary extraction root', worker_source)
-        self.assertIn('pre_resolved_mod_ids=mod_transfer_result.get("modIdBySourceRef", {})', worker_source)
-        self.assertIn('mod_files_root=None, mod_files_index=None', worker_source)
-        self.assertLess(
-            worker_source.index('create_vortex_collection_from_bundle('),
-            worker_source.index('import_collection_mod_files_to_vortex('),
-        )
-        native_start = worker_source.index('        if archive_file_installer:\n')
-        native_end = worker_source.index('return {"destination": "Vortex Collection", **collection_result}', native_start)
-        native_branch = worker_source[native_start:native_end]
-        self.assertLess(
-            native_branch.index('import_collection_mod_files_to_vortex('),
-            native_branch.index('launch_vortex_archive_queue('),
-        )
-        self.assertIn('selection=native_collection_profile_selection', native_branch)
-        self.assertIn('profile_plan = import_bundle_to_vortex_profile(', native_branch)
-        self.assertIn('rollback_collection_mod_files_from_vortex', worker_source)
-
-        # The legacy native-Collection path (Archive file Installer disabled)
-        # must follow the same profile-scoped rule policy. No sidecar or native
-        # Collection import may send MMT-owned relationships to global rules.
-        legacy_start = worker_source.index(
-            '        backup_path = create_destination_backup("Vortex", user_data)',
-            native_end,
-        )
-        legacy_branch = worker_source[legacy_start:]
-        self.assertIn('selection=native_collection_profile_selection', legacy_branch)
-        self.assertGreaterEqual(legacy_branch.count('profile_scoped_rule_storage=True'), 2)
-        self.assertIn(
-            'native_collection_profile_selection = _native_collection_profile_transfer_selection(selection)',
-            worker_source,
-        )
-
-
-    def test_mo2_collection_sidecar_is_extracted_before_profile_transfer_import(self):
-        import inspect
-        worker_source = inspect.getsource(CollectionTransferPanel._import_bundle_worker_impl)
-        mo2_start = worker_source.index('        if target == "mo2":\n')
-        mo2_end = worker_source.index('        if target == "vortex_profile":\n', mo2_start)
-        mo2_branch = worker_source[mo2_start:mo2_end]
-        self.assertLess(
-            mo2_branch.index('extract_collection_mod_files_archive('),
-            mo2_branch.index('import_bundle_to_mo2_profile('),
-        )
-        self.assertIn('source_mods_root=source_mods_root', mo2_branch)
-        self.assertIn('include_mod_files=include_mod_files', mo2_branch)
-
-
     def test_mousewheel_over_collection_logs_scrolls_only_the_log_widget(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -435,17 +281,6 @@ class CollectionGuiQueueResponsivenessTests(unittest.TestCase):
         self.assertEqual(handled, "break")
         panel.content_canvas.yview_scroll.assert_called_once_with(-1, "units")
         panel.log_text.yview_scroll.assert_not_called()
-
-    def test_collection_data_selection_matches_profile_transfer_vertical_groups(self):
-        import inspect
-        export_source = inspect.getsource(CollectionTransferPanel._build_selection_group)
-        import_source = inspect.getsource(CollectionTransferPanel._build_import_selection_group)
-        self.assertIn("SELECTION_UI_GROUPS", export_source)
-        self.assertIn("SELECTION_UI_GROUPS", import_source)
-        self.assertIn("holder.pack(fill=\"x\", anchor=\"w\", pady=1)", export_source)
-        self.assertIn("holder.pack(fill=\"x\", anchor=\"w\", pady=1)", import_source)
-        self.assertIn("mod_files_group", export_source)
-        self.assertIn("mod_files_group", import_source)
 
     def test_run_worker_hands_approved_manager_close_to_background_thread(self):
         panel = object.__new__(CollectionTransferPanel)

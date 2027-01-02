@@ -350,6 +350,73 @@ def _resolve_refs(view: _FileView, roots: list[Path], data_root: Path | None, re
     return plugins, files
 
 
+def enabled_mo2_mod_folders(profile: Path, mods: Path | None, overwrite: Path | None = None,
+                            logger: logging.Logger | None = None) -> list[Path]:
+    """Return the folders of the mods that are enabled in modlist.txt."""
+    enabled_roots: list[Path] = [overwrite] if overwrite is not None else []
+    modlist = profile / "modlist.txt"
+    if mods is not None:
+        try:
+            if modlist.is_symlink() or not modlist.is_file():
+                raise OSError("modlist.txt missing")
+            states: dict[str, str] = {}
+            for raw in modlist.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                line = raw.strip()
+                if len(line) < 2 or line.startswith(("#", ";")) or line[0] not in {"+", "-"}:
+                    continue
+                name = line[1:].strip()
+                if name:
+                    states[name.casefold()] = "Active" if line[0] == "+" else "Inactive"
+            dirs: dict[str, list[Path]] = {}
+            for child in mods.iterdir():
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    dirs.setdefault(child.name.casefold(), []).append(child)
+                except OSError:
+                    continue
+            for name, state in states.items():
+                matches = dirs.get(name, [])
+                if state == "Active" and len(matches) == 1:
+                    enabled_roots.append(matches[0])
+                elif state == "Active" and len(matches) > 1 and logger:
+                    logger.warning("MO2 Runtime Context skipped ambiguous case-insensitive mod folder: %s", name)
+        except OSError as exc:
+            if logger:
+                logger.warning("MO2 Runtime Context could not read selected profile modlist: %s", exc)
+    return enabled_roots
+
+
+def enabled_vortex_mod_folders(state: dict[str, Any], root: Path | None, game_id: str, profile: dict[str, Any],
+                               logger: logging.Logger | None = None) -> list[Path]:
+    """Return the staging folders of the mods that are enabled in this profile."""
+    enabled_roots: list[Path] = []
+    mods_by_game = _mapping(_mapping(state.get("persistent")).get("mods"))
+    game_mods = _mapping(mods_by_game.get(str(game_id)))
+    if profile:
+        try:
+            from .vortex_files import _profile_mod_status
+            from .plugin_dependencies import resolve_vortex_mod_staging_folder
+            for mod_id, raw_mod in game_mods.items():
+                status, _evidence = _profile_mod_status(profile, str(mod_id), raw_mod)
+                if status != "enabled":
+                    continue
+                mod = _mapping(raw_mod)
+                attrs = _mapping(mod.get("attributes"))
+                install_path = (attrs.get("installationPath") or mod.get("installationPath")
+                                or mod.get("id") or mod_id)
+                staging = resolve_vortex_mod_staging_folder(
+                    state, root, str(game_id), str(install_path),
+                ) if root is not None else None
+                safe_staging = _safe_root(staging)
+                if safe_staging is not None:
+                    enabled_roots.append(safe_staging)
+        except Exception as exc:
+            if logger:
+                logger.warning("Vortex Runtime Context could not enumerate enabled profile staging folders: %s", exc)
+    return enabled_roots
+
+
 def make_mo2_runtime_context_provider(profile_dir: str | Path | None,
                                       mods_dir: str | Path | None,
                                       logger: logging.Logger | None = None,
@@ -377,38 +444,8 @@ def make_mo2_runtime_context_provider(profile_dir: str | Path | None,
 
     @cache
     def read_profile() -> tuple[list[Path], tuple[dict[str, str], bool, str]]:
-        enabled_roots: list[Path] = [overwrite] if overwrite is not None else []
-        modlist = profile / "modlist.txt"
-        if mods is not None:
-            try:
-                if modlist.is_symlink() or not modlist.is_file():
-                    raise OSError("modlist.txt missing")
-                states: dict[str, str] = {}
-                for raw in modlist.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                    line = raw.strip()
-                    if len(line) < 2 or line.startswith(("#", ";")) or line[0] not in {"+", "-"}:
-                        continue
-                    name = line[1:].strip()
-                    if name:
-                        states[name.casefold()] = "Active" if line[0] == "+" else "Inactive"
-                dirs: dict[str, list[Path]] = {}
-                for child in mods.iterdir():
-                    try:
-                        if child.is_symlink() or not child.is_dir():
-                            continue
-                        dirs.setdefault(child.name.casefold(), []).append(child)
-                    except OSError:
-                        continue
-                for name, state in states.items():
-                    matches = dirs.get(name, [])
-                    if state == "Active" and len(matches) == 1:
-                        enabled_roots.append(matches[0])
-                    elif state == "Active" and len(matches) > 1 and logger:
-                        logger.warning("MO2 Runtime Context skipped ambiguous case-insensitive mod folder: %s", name)
-            except OSError as exc:
-                if logger:
-                    logger.warning("MO2 Runtime Context could not read selected profile modlist: %s", exc)
-        return enabled_roots, _read_plugin_states(profile, manager="mo2")
+        return (enabled_mo2_mod_folders(profile, mods, overwrite, logger),
+                _read_plugin_states(profile, manager="mo2"))
 
     def provider(module_config_root: Any) -> dict[str, Any] | None:
         inventory = _dependency_inventory(module_config_root)
@@ -495,32 +532,14 @@ def make_vortex_runtime_context_provider(state: dict[str, Any], user_data_root: 
     view = _FileView()
 
     @cache
+    def plugin_folder() -> Path | None:
+        from .vortex_plugin_lists import current_plugin_folder
+
+        return profile_dir if root is None or profile_dir is None else current_plugin_folder(root, profile_dir, logger)
+
+    @cache
     def read_enabled_mods() -> list[Path]:
-        enabled_roots: list[Path] = []
-        mods_by_game = _mapping(_mapping(state.get("persistent")).get("mods"))
-        game_mods = _mapping(mods_by_game.get(str(game_id)))
-        if profile:
-            try:
-                from .vortex_files import _profile_mod_status
-                from .plugin_dependencies import resolve_vortex_mod_staging_folder
-                for mod_id, raw_mod in game_mods.items():
-                    status, _evidence = _profile_mod_status(profile, str(mod_id), raw_mod)
-                    if status != "enabled":
-                        continue
-                    mod = _mapping(raw_mod)
-                    attrs = _mapping(mod.get("attributes"))
-                    install_path = (attrs.get("installationPath") or mod.get("installationPath")
-                                    or mod.get("id") or mod_id)
-                    staging = resolve_vortex_mod_staging_folder(
-                        state, root, str(game_id), str(install_path),
-                    ) if root is not None else None
-                    safe_staging = _safe_root(staging)
-                    if safe_staging is not None:
-                        enabled_roots.append(safe_staging)
-            except Exception as exc:
-                if logger:
-                    logger.warning("Vortex Runtime Context could not enumerate enabled profile staging folders: %s", exc)
-        return enabled_roots
+        return enabled_vortex_mod_folders(state, root, game_id, profile, logger)
 
     def provider(module_config_root: Any) -> dict[str, Any] | None:
         inventory = _dependency_inventory(module_config_root)
@@ -536,7 +555,7 @@ def make_vortex_runtime_context_provider(state: dict[str, Any], user_data_root: 
             else None
         )
         plugin_states, plugin_file_read, plugin_status = _read_plugin_states(
-            profile_dir, manager="vortex", plugin_format=vortex_plugin_format,
+            plugin_folder(), manager="vortex", plugin_format=vortex_plugin_format,
         )
         # Deployed game Data reflects only Vortex's active profile. It is not
         # valid evidence for an inactive profile, even when its plugin files exist.

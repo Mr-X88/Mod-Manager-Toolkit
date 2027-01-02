@@ -111,11 +111,15 @@ class VortexManualProfileActivationTests(unittest.TestCase):
 
             self.assertIs(prepare.call_args.kwargs["defer_profile_activation"], True)
 
-    def test_cross_manager_destination_launch_requires_confirmation_after_success(self):
+    def test_start_question_follows_every_successful_transfer(self):
         self.assertTrue(transfer_gui._should_offer_target_manager_launch("MO2", "Vortex"))
         self.assertTrue(transfer_gui._should_offer_target_manager_launch("Vortex", "MO2"))
-        self.assertFalse(transfer_gui._should_offer_target_manager_launch("Vortex", "Vortex"))
-        self.assertFalse(transfer_gui._should_offer_target_manager_launch("MO2", "MO2"))
+        self.assertTrue(transfer_gui._should_offer_target_manager_launch("Vortex", "Vortex"))
+        self.assertTrue(transfer_gui._should_offer_target_manager_launch("MO2", "MO2"))
+        self.assertTrue(transfer_gui._should_offer_target_manager_launch(
+            "MO2", "MO2", {"status": "created_with_missing_mods"}))
+        self.assertFalse(transfer_gui._should_offer_target_manager_launch(
+            "MO2", "Vortex", {"status": "handoff_prepared_with_missing_archives"}))
 
         self.assertTrue(transfer_gui._should_offer_target_manager_launch(
             "MO2", "Vortex", {"operation": "direct_mo2_to_vortex", "status": "created"},
@@ -147,9 +151,40 @@ class VortexManualProfileActivationTests(unittest.TestCase):
         }
         with patch.object(transfer_gui, "find_running_mod_managers", return_value=["Vortex"]), \
              patch.object(transfer_gui.subprocess, "Popen") as popen:
-            transfer_gui.ProfileTransferDialog._launch_target_manager(dummy, options, {})
+            transfer_gui.launch_target_manager(dummy, options, {})
         popen.assert_not_called()
         self.assertTrue(any("already running" in item for item in appended))
+
+    def _ask_after_import(self, result):
+        from mo2_vortex_bridge.collection_gui import CollectionTransferPanel
+        asked, started = [], []
+        panel = type("Panel", (), {
+            "_t": lambda self, key: "{manager}" if key == "launch_manager_import_prompt" else key,
+            "_append_log": lambda self, *_args: None,
+            "_collection_vortex_executable": lambda self: "C:/Vortex.exe",
+            "_show_centered_confirmation": lambda self, _title, prompt, *_labels: asked.append(prompt) or True,
+        })()
+        with patch.object(transfer_gui, "launch_target_manager", lambda _panel, options, _result: started.append(options)):
+            CollectionTransferPanel._offer_manager_launch(panel, result)
+        return asked, started
+
+    def test_start_question_follows_collection_and_wabbajack_imports(self):
+        from mo2_vortex_bridge.collection_gui import CollectionTransferPanel
+        for target, args, imported, label in (
+            ("mo2", ("C:/MO2", "Old name"), {"mo2Result": {"status": "created", "targetProfile": "C:/MO2/profiles/New"}},
+             "Mod Organizer 2 (MO2)"),
+            ("vortex_profile", ("C:/Data", "skyrimse"), {"status": "created"}, "Vortex"),
+            ("vortex_collection", ("C:/Data", "skyrimse"), {"status": "created_with_warnings"}, "Vortex"),
+        ):
+            panel = type("Panel", (), {"_import_bundle_worker": lambda self, *_args, _result=imported: dict(_result)})()
+            result = CollectionTransferPanel._import_worker(panel, None, "bundle", target, *args)
+            for finished in (result, {"operation": "wabbajack_install_import", "transfer": result}):
+                asked, started = self._ask_after_import(finished)
+                self.assertEqual(asked, [label])
+                self.assertEqual(started[0]["target_path"], args[0])
+                if target == "mo2":
+                    self.assertEqual(started[0]["target_profile"], "New")
+        self.assertEqual(self._ask_after_import({"destination": "Profile Data JSON"}), ([], []))
 
     def test_opening_vortex_never_selects_the_imported_profile_or_forces_game_switch(self):
         with tempfile.TemporaryDirectory() as temporary:

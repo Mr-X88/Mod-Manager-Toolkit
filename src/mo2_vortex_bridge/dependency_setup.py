@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from .localization import translate_source_text as _tr_source
 
+from .app_paths import is_standalone
+
 import importlib
 import importlib.util
 import os
@@ -125,6 +127,10 @@ def ensure_plyvel_next_available(
     adds that directory to ``sys.path`` and imports the extension, so a pip
     success message alone can never mark the dependency as available.
     """
+    if is_standalone():
+        # The .exe contains the module. It is no Python interpreter, so "-m pip" would only start MMT again.
+        return _try_import(importer)
+
     executable = interpreter or sys.executable
     version = python_version or (sys.version_info.major, sys.version_info.minor)
     if version < (3, 12) or version >= (3, 15):

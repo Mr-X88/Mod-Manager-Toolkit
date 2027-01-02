@@ -135,7 +135,7 @@ def test_queued_placeholders_are_information_and_invalid_rows_are_warnings(tmp_p
         "archiveDownloadRowsInvalid": 1,
     }, tmp_path)
     assert _severity(notices, "archiveDownloadRowsQueued") == "info"
-    assert _severity(notices, "archiveDownloadRowsInvalid") == "warning"
+    assert _severity(notices, "archiveDownloadRowsInvalid") == "info"
     assert sum(1 for item in notices if item["code"] == "archiveDownloadRowsInvalid") == 1
     assert not any(item["severity"] == "error" for item in notices)
 

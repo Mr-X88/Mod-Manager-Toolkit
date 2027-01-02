@@ -749,7 +749,7 @@ class ProfileTransferMetadataSelectionTests(unittest.TestCase):
             self.assertEqual(custom.get("modtypeid"), "old-type")
             self.assertEqual(custom.get("sourcename"), "old")
             self.assertEqual(custom.get("sourceurl"), "https://old.invalid")
-            self.assertEqual(custom.get("fomodselectionsjson"), '{"old":true}')
+            self.assertEqual(custom.get("fomodselectionsjson"), r'"{\"old\":true}"')
 
     def test_mo2_writer_does_not_stamp_source_fomod_choices_on_unknown_legacy_target(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -787,7 +787,7 @@ class ProfileTransferMetadataSelectionTests(unittest.TestCase):
             ini = configparser.ConfigParser(interpolation=None)
             ini.optionxform = str.lower
             ini.read(target_ini, encoding="utf-8")
-            self.assertEqual(ini["Bridge Metadata"].get("fomodSelectionsJson"), '{"old":true}')
+            self.assertEqual(ini["Bridge Metadata"].get("fomodSelectionsJson"), r'"{\"old\":true}"')
 
     def test_mo2_writer_sanitizes_raw_vortex_sidecar_against_checkbox_selection(self):
         with tempfile.TemporaryDirectory() as temp:

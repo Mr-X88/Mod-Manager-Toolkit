@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   release:
-    name: Build and publish source and Windows assets
+    name: Build and publish the three packages
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -45,31 +45,28 @@ jobs:
           python -m unittest -v tests.test_release_packaging tests.test_localization tests.test_cleanup_ui_layout tests.test_requires_recommends_warning_label tests.test_manager_close_prompt tests.test_project_layout tests.test_localization_quality.LocalizationQualityTests.test_language_files_are_valid_unique_json_objects tests.test_localization_quality.LocalizationQualityTests.test_all_twenty_languages_are_included_in_the_active_ui_audit tests.test_localization_quality.LocalizationQualityTests.test_each_long_text_has_its_own_registered_placeholder_and_preserved_source tests.test_localization_quality.LocalizationQualityTests.test_existing_translation_values_keep_exact_format_placeholders tests.test_localization_quality.LocalizationQualityTests.test_long_text_worklist_is_reported_as_reserved_not_as_format_mismatch tests.test_localization_quality.LocalizationQualityTests.test_ui_placeholder_worklist_preserves_every_previous_value_or_missing_state
           if ($LASTEXITCODE -ne 0) { throw "Focused regression tests failed; release stopped." }
 
-      - name: Build portable Windows application
+      - name: Build the Source package with Python
         shell: pwsh
-        run: |
-          .\build_windows.ps1 -PythonVersion 3.13
-          if ($LASTEXITCODE -ne 0) { throw "Portable Windows build failed." }
+        run: python build.py source
 
-      - name: Build clean source package
-        shell: pwsh
-        run: |
-          python .\tools\build_release_packages.py --output-dir .\dist
-          if ($LASTEXITCODE -ne 0) { throw "Source package build failed." }
+      - name: Build the Developer package with the Command Prompt
+        shell: cmd
+        run: build.cmd developer
 
-      - name: Stage stable Windows asset and checksum
+      - name: Build and test the Standalone App with PowerShell
+        shell: pwsh
+        run: .\build.ps1 standalone --compile-bootloader
+
+      - name: Start the Source package from an empty folder
         shell: pwsh
         run: |
-          $versionMatch = Select-String -Path "src\mo2_vortex_bridge\version.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"$'
-          if (-not $versionMatch) { throw "Could not read application version." }
-          $version = $versionMatch.Matches[0].Groups[1].Value
-          $built = Join-Path "dist" "Mod-Manager-Toolkit-v$version-Windows-x64.zip"
-          if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Windows build archive missing: $built" }
-          $stable = Join-Path "dist" "Mod_Manager_Toolkit_v${version}_Windows-x64.zip"
-          Copy-Item -LiteralPath $built -Destination $stable -Force
-          $digest = (Get-FileHash -LiteralPath $stable -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath ($stable + ".sha256") -Value ($digest + "  " + (Split-Path -Leaf $stable)) -Encoding ASCII
-          "MMT_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $folder = Join-Path $env:RUNNER_TEMP "source-test"
+          Expand-Archive -Path (Get-Item dist\*_Source.zip) -DestinationPath $folder
+          $result = Join-Path $env:RUNNER_TEMP "source-test.json"
+          python (Join-Path $folder "Mod-Manager-Toolkit\Mod_Manager_Toolkit.pyw") --self-test $result
+          $code = $LASTEXITCODE
+          Get-Content $result
+          if ($code -ne 0) { throw "The Source package did not pass its self-test." }
 
       - name: Create or update GitHub release
         shell: pwsh
@@ -77,6 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
         run: |
+          $env:MMT_VERSION = python -c "import build; print(build.app_version())"
           if ($env:GITHUB_REF -like "refs/tags/*") {
             $tag = $env:GITHUB_REF.Substring("refs/tags/".Length)
           } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG_INPUT)) {
@@ -87,32 +85,33 @@ jobs:
           if ($tag -ne "v$env:MMT_VERSION") {
             throw "Release tag '$tag' must match the application version v$env:MMT_VERSION."
           }
-          $assets = @(
-            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_source.zip",
-            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_source.zip.sha256",
-            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_Windows-x64.zip",
-            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_Windows-x64.zip.sha256"
-          )
+          $assets = foreach ($name in "Source.zip", "Developer.zip", "Standalone.exe") {
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_$name"
+            "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_$name.sha256"
+          }
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Release asset missing: $asset" }
           }
+          # The notes are the section of this version in the changelog.
+          $sections = (Get-Content CHANGELOG.md -Raw -Encoding utf8) -split "(?m)^## "
+          $changes = $sections | Where-Object { $_.StartsWith("v$env:MMT_VERSION`n") -or $_.StartsWith("v$env:MMT_VERSION`r") }
+          if (-not $changes) { throw "CHANGELOG.md has no section for v$env:MMT_VERSION." }
+          $page = "https://github.com/$env:GITHUB_REPOSITORY/blob/$tag"
+          @(
+            "**Standalone.exe** runs without Python. **Source.zip** is the readable program for people who have Python. **Developer.zip** is the complete project with tests.",
+            "",
+            "The [README]($page/README.md) shows what MMT can do.",
+            "",
+            "## What's new",
+            ($changes -replace "^v\S+\s+", "")
+          ) | Set-Content dist\notes.md -Encoding utf8
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --latest
             if ($LASTEXITCODE -ne 0) { throw "Could not update release metadata." }
             gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "Could not upload release assets." }
-            # Earlier builds of a release used file names without the version.
-            $present = @(gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq ".assets[].name")
-            foreach ($name in @("Mod_Manager_Toolkit_source.zip", "Mod_Manager_Toolkit_Windows-x64.zip")) {
-              foreach ($old in @($name, "$name.sha256")) {
-                if ($present -contains $old) {
-                  gh release delete-asset $tag $old --repo $env:GITHUB_REPOSITORY --yes
-                  if ($LASTEXITCODE -ne 0) { throw "Could not remove the old asset $old." }
-                }
-              }
-            }
           } else {
-            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --generate-notes --latest --target $env:GITHUB_SHA
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --notes-file dist\notes.md --latest --target $env:GITHUB_SHA
             if ($LASTEXITCODE -ne 0) { throw "Could not create GitHub release." }
           }

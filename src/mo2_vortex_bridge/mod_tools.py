@@ -28,6 +28,7 @@ from typing import Any, Iterable, NamedTuple
 
 from .mo2_instance import mo2_game_folder, mo2_instance_paths
 from .root_injector import VORTEX_ENGINE_INJECTOR_ID, is_root_builder_installed, user_root_mod_list_root
+from .user_notifications import user_note
 
 TOOL_LIST_DIRNAME = "MMTools list"
 TOOL_LIST_FILENAME = "mm_tools.txt"
@@ -148,7 +149,7 @@ def _record(results: list[dict[str, str]], logger: logging.Logger, manager: str,
     results.append({"tool": tool.name, "exe": tool.exe, "action": action, "path": path, "previousPath": previous})
     extra = None
     if action != "unchanged":
-        extra = {"mvtb_mod_tool": (f"{manager}: {tool.name} ({tool.exe})", f"{action}: {path}")}
+        extra = user_note("mm_tools_notice", [f"{manager}: {tool.name} ({tool.exe}) => {action}: {path}"])
     logger.info("MMTools %s: %s %s path=%s previous=%s", manager, tool.name, action, path, previous or "-", extra=extra)
 
 
@@ -356,6 +357,11 @@ def vortex_tools_patch(game_id: str, game_entry: dict[str, Any], staging: Path, 
         elif game_path and not mod.get("type") and (Path(game_path) / "Data").is_dir():
             deployed = PurePosixPath("Data", relative)
         expected = str(Path(game_path, deployed) if deployed else folder / relative)
+
+        def after_deploy() -> None:
+            if deployed and not os.path.isfile(expected):
+                logger.info("MMTools Vortex: %s exists only after Deploy Mods", expected,
+                            extra=user_note("user_note_tools_after_deploy", [tool.name]))
         existing = [key for key, value in known.items() if _exe_name(value.get("path")) == tool.exe.casefold()]
         for key in existing:
             old = str(known[key]["path"])
@@ -375,6 +381,7 @@ def vortex_tools_patch(game_id: str, game_entry: dict[str, Any], staging: Path, 
             if directory and (not os.path.isdir(directory) or _key(directory) == _key(os.path.dirname(old))):
                 patch[key]["workingDirectory"] = ""
             _record(results, logger, "Vortex", tool, "path corrected", expected, old)
+            after_deploy()
         if existing:
             continue
         own_id = _VORTEX_TOOL_IDS.get(game_id, {}).get(tool.exe.casefold())
@@ -387,4 +394,5 @@ def vortex_tools_patch(game_id: str, game_entry: dict[str, Any], staging: Path, 
             "shell": False, "detach": True, "timestamp": now_ms or int(time.time() * 1000),
         }
         _record(results, logger, "Vortex", tool, "added", expected)
+        after_deploy()
     return patch, results

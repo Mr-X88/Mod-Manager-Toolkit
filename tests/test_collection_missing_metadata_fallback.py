@@ -134,6 +134,8 @@ class CollectionMissingMetadataFallbackTests(unittest.TestCase):
             create_bundle(kwargs.get("output") or _args[3], manifest, text_format=True)
             return {"mods": 2}
 
+        for folder in ("mods", "profiles"):
+            (self.root / "MO2" / folder).mkdir(parents=True)
         with patch.object(transfer, "export_mo2_bundle", side_effect=fake_export):
             result = collection_transfer.export_mo2_profile_as_collection_bundle(
                 self.root / "MO2", "MO2 Test Profile", "skyrimse", output_bundle,

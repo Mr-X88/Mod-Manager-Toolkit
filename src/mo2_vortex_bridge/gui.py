@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+from .app_paths import data_root, resource_root
 from .version import APP_VERSION, app_display_name
 from .localization import (
     configure_localization, set_language, translate_source_text as _tr_source,
@@ -29,6 +30,7 @@ from .localization_quality import (
     load_language_json, format_fields, discover_active_translation_keys,
 )
 from .logging_setup import finish_run, start_run, write_summary
+from .user_notifications import USER_NOTIFICATION_NAME, log_level_tag
 from .privacy import redact_sensitive_text, expand_restore_path
 from .selection import DEFAULT_SELECTION
 from .profile_summary import format_source_profile_counts
@@ -84,8 +86,17 @@ class QueueLogHandler(logging.Handler):
             self.handleError(record)
 
 
+CLEANUP_OPTION_DESCRIPTIONS = {  # in the order of the window
+    "mode_disabled": "cleanup_disabled_description",
+    "mode_all": "cleanup_all_description",
+    "mode_not_installed": "cleanup_not_installed_description",
+    "game_category": "cleanup_game_category_description",
+    "category_and_folder": "cleanup_category_and_folder_description",
+}
+
+
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return data_root()
 
 
 def _default_output_path(project_root: Path, when: datetime | None = None) -> Path:
@@ -99,6 +110,35 @@ def _default_output_path(project_root: Path, when: datetime | None = None) -> Pa
         candidate = profile_dir / f"{stem}_{index:02d}.mvtb"
         index += 1
     return candidate
+
+
+def _category_and_folder_selected(app: Any) -> bool:
+    variable = getattr(app, "cleanup_category_and_folder_var", None)
+    return variable is not None and bool(variable.get())
+
+
+def _clear_category_and_folder(app: Any) -> None:
+    variable = getattr(app, "cleanup_category_and_folder_var", None)
+    if variable is not None:
+        variable.set(False)
+
+
+def _cleanup_has_work(plan: Any) -> bool:
+    """Tell whether a cleanup preview contains anything that can still be deleted."""
+    if not isinstance(plan, dict):
+        return False
+    summary = plan.get("summary") or {}
+    if summary.get("delete_count") or summary.get("path_count") or plan.get("delete") or plan.get("paths_to_trash"):
+        return True
+    if plan.get("manager") != "Vortex":
+        return False
+    return bool(
+        plan.get("mode") == "all"
+        and (plan.get("vortex_full_reset_profile_prefixes") or plan.get("vortex_full_reset_settings_prefixes"))
+        or plan.get("vortex_forget_game")
+        and (plan.get("vortex_forget_game_delete_prefixes") or plan.get("vortex_forget_game_patch")
+             or plan.get("vortex_game_category_manifest_path"))
+    )
 
 
 def infer_cleanup_vortex_instance_number(path: str | Path | None) -> int | None:
@@ -237,7 +277,7 @@ def _load_language_files(folder: Path) -> dict[str, dict[str, Any]]:
         languages["en"] = {"name": "English", "translations": {}}
 
     english = languages.get("en", {}).get("translations", {})
-    active = discover_active_translation_keys(Path(__file__).resolve().parents[2])
+    active = discover_active_translation_keys(resource_root())
     english_keys = set(active["keys"]) & set(english) if active["keys"] else set(english)
     for code, payload in languages.items():
         current = payload.get("translations", {})
@@ -285,7 +325,7 @@ class VortexTransferApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.project_root = _project_root()
-        self.language_dir = self.project_root / "languages"
+        self.language_dir = resource_root() / "languages"
         self.languages = _load_language_files(self.language_dir)
         self.language_code = "en"
         configure_localization(self.languages, self.language_code)
@@ -296,6 +336,8 @@ class VortexTransferApp(tk.Tk):
             self.language_display_to_code["English"] = "en"
 
         self.title(f"{app_display_name()} v{APP_VERSION}")
+        if os.name == "nt":
+            self.iconbitmap(default=str(Path(__file__).with_name("data") / "mmt.ico"))
         self._configure_responsive_window()
 
         self.messages: queue.Queue = queue.Queue()
@@ -490,6 +532,7 @@ class VortexTransferApp(tk.Tk):
             label = ttk.Label(frame, text=self._t(body_key), justify="left", wraplength=1220)
             label.pack(anchor="w", fill="x")
             self._info_labels[key] = label
+            self._info_labels[f"{key}_title"] = frame
             return frame
 
         features_frame = section("features", "info_features_title", "info_features_body")
@@ -936,6 +979,7 @@ class VortexTransferApp(tk.Tk):
         backup_log_scroll.pack(side="right", fill="y")
         self.backup_log_text.tag_configure("ERROR", foreground="#b00020")
         self.backup_log_text.tag_configure("WARNING", foreground="#9a6500")
+        self.backup_log_text.tag_configure(USER_NOTIFICATION_NAME, foreground="#0b5cad")
 
     def _build_cleanup_tab(self) -> None:
         from .cleanup import ensure_gamefolder_rule_file
@@ -965,12 +1009,11 @@ class VortexTransferApp(tk.Tk):
         self.cleanup_gamefolder_var = tk.BooleanVar(value=False)
         self.cleanup_mode_vars: dict[str, tk.BooleanVar] = {
             key: tk.BooleanVar(value=False)
-            for key in ("uninstalled", "disabled", "all", "uninstalled_archives")
+            for key in ("disabled", "all", "not_installed")
         }
         # Game-category removal is a separate operation for both managers.
-        # Do not overload the fourth (uninstalled archive) checkbox: that
-        # action remains available independently for Vortex and MO2.
         self.cleanup_game_category_var = tk.BooleanVar(value=False)
+        self.cleanup_category_and_folder_var = tk.BooleanVar(value=False)
         self._cleanup_widgets: dict[str, Any] = {}
 
         header = ttk.Label(self.cleanup_content, text=self._t("cleanup_intro"), wraplength=1120, justify="left")
@@ -992,38 +1035,36 @@ class VortexTransferApp(tk.Tk):
         )
         manager_group.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 8))
         self._cleanup_widgets["manager_group"] = manager_group
-        self._cleanup_widgets["mode_uninstalled"] = ttk.Checkbutton(
-            manager_group, text=self._t("cleanup_uninstalled_option"), variable=self.cleanup_mode_vars["uninstalled"],
-            command=lambda: self._on_cleanup_mode_changed("uninstalled"),
-        )
-        self._cleanup_widgets["mode_uninstalled"].grid(row=0, column=0, sticky="w", pady=2)
+        # Every option has a short description of what it removes and what stays.
         self._cleanup_widgets["mode_disabled"] = ttk.Checkbutton(
             manager_group, text=self._t("cleanup_disabled_option"), variable=self.cleanup_mode_vars["disabled"],
             command=lambda: self._on_cleanup_mode_changed("disabled"),
         )
-        self._cleanup_widgets["mode_disabled"].grid(row=1, column=0, sticky="w", pady=2)
         self._cleanup_widgets["mode_all"] = ttk.Checkbutton(
             manager_group, text=self._t("cleanup_all_option"), variable=self.cleanup_mode_vars["all"],
             command=lambda: self._on_cleanup_mode_changed("all"),
         )
-        self._cleanup_widgets["mode_all"].grid(row=2, column=0, sticky="w", pady=2)
-        self._cleanup_widgets["mode_archives_uninstalled"] = ttk.Checkbutton(
-            manager_group, text=self._t("cleanup_archives_uninstalled_option"),
-            variable=self.cleanup_mode_vars["uninstalled_archives"],
-            command=lambda: self._on_cleanup_mode_changed("uninstalled_archives"),
+        self._cleanup_widgets["mode_not_installed"] = ttk.Checkbutton(
+            manager_group, text=self._t("cleanup_not_installed_option"), variable=self.cleanup_mode_vars["not_installed"],
+            command=lambda: self._on_cleanup_mode_changed("not_installed"),
         )
-        self._cleanup_widgets["mode_archives_uninstalled"].grid(row=3, column=0, sticky="w", pady=2)
         self._cleanup_widgets["game_category"] = ttk.Checkbutton(
-            manager_group,
-            text=self._t("cleanup_game_category_option"),
-            variable=self.cleanup_game_category_var,
+            manager_group, text=self._t("cleanup_game_category_option"), variable=self.cleanup_game_category_var,
             command=self._on_cleanup_game_category_changed,
         )
-        self._cleanup_widgets["game_category"].grid(row=4, column=0, sticky="w", pady=(6, 2))
+        self._cleanup_widgets["category_and_folder"] = ttk.Checkbutton(
+            manager_group, text=self._t("cleanup_category_and_folder_option"), variable=self.cleanup_category_and_folder_var,
+            command=self._on_cleanup_category_and_folder_changed,
+        )
+        for index, (key, text_key) in enumerate(CLEANUP_OPTION_DESCRIPTIONS.items()):
+            self._cleanup_widgets[key].grid(row=2 * index, column=0, sticky="w", pady=(2, 0))
+            description = ttk.Label(manager_group, text=self._t(text_key), wraplength=1060, justify="left")
+            description.grid(row=2 * index + 1, column=0, sticky="w", padx=(22, 0), pady=(0, 6))
+            self._cleanup_widgets[f"{key}_description"] = description
         # The manager/game selectors belong to the Modmanager cleanup choices,
         # and are revealed only after one of the manager operations is selected.
         source = ttk.LabelFrame(manager_group, text=self._t("cleanup_source_group"), padding=8)
-        source.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        source.grid(row=2 * len(CLEANUP_OPTION_DESCRIPTIONS), column=0, columnspan=4, sticky="ew", pady=(8, 0))
         self._cleanup_widgets["source_group"] = source
         self._cleanup_widgets["manager_label"] = ttk.Label(source, text=self._t("cleanup_manager"))
         self._cleanup_widgets["manager_label"].grid(row=0, column=0, sticky="w", pady=3)
@@ -1033,32 +1074,41 @@ class VortexTransferApp(tk.Tk):
         self.cleanup_manager_combo.bind("<<ComboboxSelected>>", self._on_cleanup_manager_changed)
         self._cleanup_widgets["manager_combo"] = self.cleanup_manager_combo
         self._cleanup_widgets["vortex_instance_label"] = ttk.Label(source, text=self._t("cleanup_vortex_instance"))
-        self._cleanup_widgets["vortex_instance_label"].grid(row=0, column=2, sticky="w", padx=(14, 4), pady=3)
+        self._cleanup_widgets["vortex_instance_label"].grid(row=1, column=0, sticky="w", pady=3)
         self.cleanup_vortex_instance_combo = ttk.Combobox(
             source, textvariable=self.cleanup_vortex_instance_var,
             values=tuple(str(number) for number in range(1, 11)),
             state="disabled", width=8,
         )
-        self.cleanup_vortex_instance_combo.grid(row=0, column=3, sticky="w", padx=7, pady=3)
+        self.cleanup_vortex_instance_combo.grid(row=1, column=1, sticky="w", padx=7, pady=3)
         self.cleanup_vortex_instance_combo.bind(
             "<<ComboboxSelected>>", self._on_cleanup_vortex_instance_changed
         )
         self._cleanup_widgets["vortex_instance_combo"] = self.cleanup_vortex_instance_combo
         self._cleanup_widgets["root_label"] = ttk.Label(source, text=self._t("cleanup_root"))
-        self._cleanup_widgets["root_label"].grid(row=1, column=0, sticky="w", pady=3)
+        self._cleanup_widgets["root_label"].grid(row=2, column=0, sticky="w", pady=3)
         root_entry = ttk.Entry(source, textvariable=self.cleanup_root_var)
-        root_entry.grid(row=1, column=1, sticky="ew", padx=7, pady=3)
+        root_entry.grid(row=2, column=1, sticky="ew", padx=7, pady=3)
         root_entry.bind("<KeyRelease>", lambda _event: self._clear_cleanup_preview())
         self._cleanup_widgets["browse_root"] = ttk.Button(source, text=self._t("browse"), command=self._browse_cleanup_root)
-        self._cleanup_widgets["browse_root"].grid(row=1, column=2, sticky="ew", pady=3)
+        self._cleanup_widgets["browse_root"].grid(row=2, column=2, sticky="ew", pady=3)
         self._cleanup_widgets["game_label"] = ttk.Label(source, text=self._t("cleanup_game"))
-        self._cleanup_widgets["game_label"].grid(row=2, column=0, sticky="w", pady=3)
+        self._cleanup_widgets["game_label"].grid(row=3, column=0, sticky="w", pady=3)
         self.cleanup_game_combo = ttk.Combobox(source, textvariable=self.cleanup_game_var, state="readonly", width=48)
-        self.cleanup_game_combo.grid(row=2, column=1, sticky="w", padx=7, pady=3)
+        self.cleanup_game_combo.grid(row=3, column=1, sticky="w", padx=7, pady=3)
         self.cleanup_game_combo.bind("<<ComboboxSelected>>", lambda _event: self._clear_cleanup_preview())
         self._cleanup_widgets["load_games"] = ttk.Button(source, text=self._t("cleanup_load_games"), command=self._load_cleanup_games)
-        self._cleanup_widgets["load_games"].grid(row=2, column=2, sticky="ew", pady=3)
+        self._cleanup_widgets["load_games"].grid(row=3, column=2, sticky="ew", pady=3)
+        # "Delete not installed mods" compares all instances with the same download folder.
+        self._cleanup_widgets["add_instance_note"] = ttk.Label(
+            source, text=self._t("cleanup_add_instance_note"), wraplength=820, justify="left")
+        self._cleanup_widgets["add_instance_note"].grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 3))
+        self._cleanup_widgets["add_instance"] = ttk.Button(
+            source, text=self._t("cleanup_add_instance"), command=self._add_cleanup_instance)
+        self._cleanup_widgets["add_instance"].grid(row=4, column=2, sticky="ew", pady=(6, 3))
         source.columnconfigure(1, weight=1)
+        self.cleanup_manager_var.trace_add("write", self._show_cleanup_vortex_instance)
+        self._show_cleanup_vortex_instance()
         manager_group.columnconfigure(0, weight=1)
 
         separator = ttk.Separator(options, orient="horizontal")
@@ -1175,6 +1225,7 @@ class VortexTransferApp(tk.Tk):
         cleanup_log_scroll.pack(side="right", fill="y")
         self.cleanup_log_text.tag_configure("ERROR", foreground="#b00020")
         self.cleanup_log_text.tag_configure("WARNING", foreground="#9a6500")
+        self.cleanup_log_text.tag_configure(USER_NOTIFICATION_NAME, foreground="#0b5cad")
         self._update_cleanup_option_visibility()
         # Populate the standalone game-folder field from the actual installed
         # game metadata without blocking GUI startup.
@@ -1202,9 +1253,12 @@ class VortexTransferApp(tk.Tk):
             "browse_gamefolder": "browse", "open_rules": "cleanup_open_rules",
             "detect_gamefolder": "cleanup_detect_gamefolder",
             "gamefolder_detection_note": "cleanup_gamefolder_autodetect",
-            "mode_uninstalled": "cleanup_uninstalled_option", "mode_disabled": "cleanup_disabled_option",
-            "mode_all": "cleanup_all_option", "mode_archives_uninstalled": "cleanup_archives_uninstalled_option",
+            "mode_disabled": "cleanup_disabled_option", "mode_all": "cleanup_all_option",
+            "mode_not_installed": "cleanup_not_installed_option",
+            "add_instance_note": "cleanup_add_instance_note", "add_instance": "cleanup_add_instance",
+            **{f"{key}_description": text_key for key, text_key in CLEANUP_OPTION_DESCRIPTIONS.items()},
             "game_category": "cleanup_game_category_option",
+            "category_and_folder": "cleanup_category_and_folder_option",
             "manager_label": "cleanup_manager", "vortex_instance_label": "cleanup_vortex_instance",
             "root_label": "cleanup_root", "game_label": "cleanup_game",
             "gamefolder_path_label": "cleanup_gamefolder_path",
@@ -1315,20 +1369,21 @@ class VortexTransferApp(tk.Tk):
             self.cleanup_vortex_instance_combo.configure(state="readonly")
             selected_path = self._cleanup_vortex_instance_path(selected_number, selected_anchor, *candidate_roots)
             self.cleanup_root_var.set(str(selected_path))
-            for key in ("vortex_instance_label", "vortex_instance_combo"):
-                widget = self._cleanup_widgets.get(key)
-                if widget is not None:
-                    widget.grid()
         else:
             self.cleanup_vortex_instance_combo.configure(state="disabled")
             self.cleanup_root_var.set(str(self.backup_manager_paths.get("MO2", "")))
-            for key in ("vortex_instance_label", "vortex_instance_combo"):
-                widget = self._cleanup_widgets.get(key)
-                if widget is not None:
-                    widget.grid_remove()
 
         self._update_cleanup_option_visibility()
         self._reset_cleanup_game_selection()
+
+    def _show_cleanup_vortex_instance(self, *_args: Any) -> None:
+        """Show the instance selector only for Vortex."""
+        for key in ("vortex_instance_label", "vortex_instance_combo"):
+            widget = self._cleanup_widgets[key]
+            if self.cleanup_manager_var.get() == "Vortex":
+                widget.grid()
+            else:
+                widget.grid_remove()
 
     def _on_cleanup_vortex_instance_changed(self, _event: Any = None) -> None:
         if self.cleanup_manager_var.get() != "Vortex":
@@ -1357,6 +1412,7 @@ class VortexTransferApp(tk.Tk):
                 if key != selected:
                     variable.set(False)
             self.cleanup_game_category_var.set(False)
+            _clear_category_and_folder(self)
             self.cleanup_gamefolder_var.set(False)
         self._update_cleanup_option_visibility()
         self._clear_cleanup_preview()
@@ -1366,9 +1422,22 @@ class VortexTransferApp(tk.Tk):
         if self.cleanup_game_category_var.get():
             for variable in self.cleanup_mode_vars.values():
                 variable.set(False)
+            _clear_category_and_folder(self)
             self.cleanup_gamefolder_var.set(False)
             # Do not silently switch managers: MO2 and Vortex have separate
             # category planners, roots, and safety checks.
+            self._on_cleanup_manager_changed()
+            return
+        self._update_cleanup_option_visibility()
+        self._clear_cleanup_preview()
+
+    def _on_cleanup_category_and_folder_changed(self) -> None:
+        """Select game-category removal together with the cleanup of the registered game folder."""
+        if self.cleanup_category_and_folder_var.get():
+            for variable in self.cleanup_mode_vars.values():
+                variable.set(False)
+            self.cleanup_game_category_var.set(False)
+            self.cleanup_gamefolder_var.set(False)
             self._on_cleanup_manager_changed()
             return
         self._update_cleanup_option_visibility()
@@ -1379,6 +1448,7 @@ class VortexTransferApp(tk.Tk):
             for variable in self.cleanup_mode_vars.values():
                 variable.set(False)
             self.cleanup_game_category_var.set(False)
+            _clear_category_and_folder(self)
         self._update_cleanup_option_visibility()
         self._clear_cleanup_preview()
         # Game-folder discovery is intentionally deferred until this mode is
@@ -1393,7 +1463,7 @@ class VortexTransferApp(tk.Tk):
         game_category_selected = bool(
             getattr(self, "cleanup_game_category_var", None)
             and self.cleanup_game_category_var.get()
-        )
+        ) or _category_and_folder_selected(self)
         manager_selected = any(variable.get() for variable in self.cleanup_mode_vars.values()) or game_category_selected
 
         manager_combo = self._cleanup_widgets.get("manager_combo")
@@ -1405,6 +1475,12 @@ class VortexTransferApp(tk.Tk):
                 source.grid()
             else:
                 source.grid_remove()
+
+        not_installed = self.cleanup_mode_vars.get("not_installed")
+        for key in ("add_instance_note", "add_instance"):
+            widget = self._cleanup_widgets.get(key)
+            if widget is not None:
+                widget.grid() if not_installed is not None and not_installed.get() else widget.grid_remove()
 
         # Keep the game-folder checkbox visible so the user can enable this
         # mode, but hide its path, auto-detection and protection-list controls
@@ -1439,22 +1515,9 @@ class VortexTransferApp(tk.Tk):
         generations.clear()
 
     def _update_cleanup_apply_state(self) -> None:
-        plan = getattr(self, "cleanup_plan", None)
-        summary = plan.get("summary", {}) if isinstance(plan, dict) else {}
-        metadata_only_vortex_reset = bool(
-            isinstance(plan, dict)
-            and plan.get("manager") == "Vortex"
-            and plan.get("mode") == "all"
-            and (plan.get("vortex_full_reset_profile_prefixes") or plan.get("vortex_full_reset_settings_prefixes"))
-        )
-        metadata_only_vortex_forget = bool(
-            isinstance(plan, dict) and plan.get("manager") == "Vortex" and plan.get("vortex_forget_game")
-        )
-        can_apply = bool(
-            isinstance(plan, dict)
-            and not getattr(self, "cleanup_worker_running", False)
-            and (summary.get("delete_count", 0) or summary.get("path_count", 0)
-                 or metadata_only_vortex_reset or metadata_only_vortex_forget)
+        can_apply = (
+            not getattr(self, "cleanup_worker_running", False)
+            and _cleanup_has_work(getattr(self, "cleanup_plan", None))
         )
         self.cleanup_apply_button.configure(state="normal" if can_apply else "disabled")
 
@@ -1504,6 +1567,20 @@ class VortexTransferApp(tk.Tk):
             self.cleanup_game_map.clear()
             self.cleanup_game_combo.configure(values=[])
             self._clear_cleanup_preview()
+
+    def _add_cleanup_instance(self) -> None:
+        """Let the user name an MO2 or Vortex instance that MMT did not find."""
+        selected = filedialog.askdirectory(title=self._t("cleanup_add_instance"), initialdir=str(Path.home()))
+        if not selected:
+            return
+        try:
+            from .cleanup_not_installed import remember_instance
+            manager, root = remember_instance(selected)
+        except (OSError, RuntimeError, ValueError):
+            messagebox.showwarning(self._t("cleanup_warning_title"), self._t("cleanup_add_instance_invalid", path=selected))
+            return
+        self._clear_cleanup_preview()
+        self.cleanup_status_var.set(self._t("cleanup_instance_added", instance=f"{manager}: {root}"))
 
     def _browse_cleanup_gamefolder(self) -> None:
         current = self.cleanup_game_folder_var.get().strip().strip('"') or str(Path.home())
@@ -1590,7 +1667,8 @@ class VortexTransferApp(tk.Tk):
                 str(Path(self.cleanup_rules_file).expanduser()),
             )
         mode = (
-            "game_category" if getattr(self, "cleanup_game_category_var", None) and self.cleanup_game_category_var.get()
+            "category_and_folder" if _category_and_folder_selected(self)
+            else "game_category" if getattr(self, "cleanup_game_category_var", None) and self.cleanup_game_category_var.get()
             else next((key for key, value in self.cleanup_mode_vars.items() if value.get()), "")
         )
         return (
@@ -1606,10 +1684,9 @@ class VortexTransferApp(tk.Tk):
         game_category = bool(
             getattr(self, "cleanup_game_category_var", None)
             and self.cleanup_game_category_var.get()
-        )
+        ) or _category_and_folder_selected(self)
         if game_category:
-            # Use the selected manager's dedicated category planner, separate
-            # from the MO2/Vortex uninstalled-archive operation.
+            # Use the selected manager's dedicated category planner.
             return "game_category", True
         return next((key for key, value in self.cleanup_mode_vars.items() if value.get()), None), False
 
@@ -1704,14 +1781,15 @@ class VortexTransferApp(tk.Tk):
                 messagebox.showwarning(self._t("cleanup_warning_title"), self._t("cleanup_load_game_first"))
                 return
 
-        # The dedicated checkbox alone requests game-category removal. The
-        # separate uninstalled-archive cleanup remains archive-only for both
-        # managers. Vortex additionally performs Stop Managing; MO2 removes
+        # The dedicated checkbox alone requests game-category removal. Vortex additionally performs Stop Managing; MO2 removes
         # the selected instance's installed mods and profiles.
         forget_game = bool(manager == "Vortex" and game_category_enabled)
+        with_game_folder = _category_and_folder_selected(self)
 
+        from .cleanup import cleanup_manager_names
+        managers = cleanup_manager_names(manager, mode)
         if manager in {"MO2", "Vortex"} and not confirm_and_close_running_mod_managers(
-            self, self._t, manager_names=(manager,), status_var=self.cleanup_status_var,
+            self, self._t, manager_names=managers, status_var=self.cleanup_status_var,
         ):
             return
         self._clear_cleanup_preview()
@@ -1743,13 +1821,18 @@ class VortexTransferApp(tk.Tk):
                 from .cleanup import build_cleanup_plan
                 if manager != "GameFolder":
                     from .vortex_direct import ensure_mod_managers_closed
-                    ensure_mod_managers_closed(manager_names=(manager,))
-                plan = build_cleanup_plan(
-                    manager, root, game_id=game_id, mode=mode,
-                    game_folder=game_folder if gamefolder_enabled else None,
-                    rules_file=self.cleanup_rules_file if gamefolder_enabled else None,
-                    forget_game=forget_game,
-                )
+                    ensure_mod_managers_closed(manager_names=managers)
+                if with_game_folder:
+                    from .cleanup_category_and_folder import build_category_and_folder_plan
+                    plan = build_category_and_folder_plan(manager, root, str(game_id), self.cleanup_rules_file)
+                    self.messages.put(("cleanup_log", f"Registered game folder: {plan['game_folder_plan']['root']}", logging.INFO))
+                else:
+                    plan = build_cleanup_plan(
+                        manager, root, game_id=game_id, mode=mode,
+                        game_folder=game_folder if gamefolder_enabled else None,
+                        rules_file=self.cleanup_rules_file if gamefolder_enabled else None,
+                        forget_game=forget_game,
+                    )
                 plan["_ui_selection_signature"] = selection_signature
                 summary = plan.get("summary", {})
                 scan_finished_at = datetime.now().astimezone()
@@ -1832,7 +1915,8 @@ class VortexTransferApp(tk.Tk):
             work = ("deleting_game_category",)
         else:
             work = ("recycling",)
-        return "revalidating", "validating", *work, "metadata"
+        after = ("recycling",) if plan.get("game_folder_plan") else ()
+        return "revalidating", "validating", *work, "metadata", *after
 
     def _set_cleanup_progress(self, phase: str, completed: int = 0, total: int = 0, **details: Any) -> None:
         """Update the Delete & Clean progress indicator on the Tk thread."""
@@ -1994,18 +2078,20 @@ class VortexTransferApp(tk.Tk):
             self._set_cleanup_progress("preview_ready", keep=summary.get("keep_count", len(self.cleanup_preview_rows.get("keep", []))),
                                        delete=summary.get("delete_count", len(self.cleanup_preview_rows.get("delete", []))))
 
+    def _cleanup_failure_text(self, exc: Exception) -> str:
+        """Say first what is already gone when only the game folder is left."""
+        if not getattr(exc, "category_removed", False):
+            return str(exc)
+        option = self._t("cleanup_gamefolder_option").lstrip("⚠ ")
+        return self._t("cleanup_category_and_folder_partial", option=option) + "\n\n" + str(exc)
+
     def _confirm_cleanup(self) -> None:
         plan = self.cleanup_plan
         if not isinstance(plan, dict):
             return
-        has_vortex_metadata_reset = bool(
-            plan.get("manager") == "Vortex"
-            and plan.get("mode") == "all"
-            and (plan.get("vortex_full_reset_profile_prefixes") or plan.get("vortex_full_reset_settings_prefixes"))
-        )
         has_vortex_forget_game = bool(plan.get("manager") == "Vortex" and plan.get("vortex_forget_game"))
         has_mo2_game_category = bool(plan.get("manager") == "MO2" and plan.get("mo2_game_category"))
-        if not plan.get("delete") and not plan.get("paths_to_trash") and not has_vortex_metadata_reset and not has_vortex_forget_game and not has_mo2_game_category:
+        if not _cleanup_has_work(plan):
             messagebox.showinfo(self._t("cleanup_warning_title"), self._t("cleanup_nothing_to_delete"))
             return
         game_label = plan.get("game_name") or plan.get("game_id") or ""
@@ -2036,16 +2122,23 @@ class VortexTransferApp(tk.Tk):
         else:
             confirmation_key = (
                 "cleanup_archives_confirm_message"
-                if plan.get("mode") == "uninstalled_archives" else "cleanup_confirm_message"
+                if plan.get("mode") == "not_installed" else "cleanup_confirm_message"
             )
             confirmation = self._t(confirmation_key).format(
                 game=game_label,
-                mods=len(plan.get("delete", [])), archives=len(plan.get("delete", [])),
+                mods=len(plan.get("delete", [])), archives=plan.get("not_installed_archives", 0),
                 files=len(plan.get("paths_to_trash", [])),
                 profiles=len(plan.get("profiles", [])), backup="",
             )
             if plan.get("manager") == "Vortex" and plan.get("mode") == "all":
                 confirmation += "\n\n" + self._t("cleanup_vortex_full_game_reset_warning")
+        folder_plan = plan.get("game_folder_plan")
+        if folder_plan:
+            confirmation = self._t("cleanup_category_and_folder_confirm_message").format(
+                game=game_label, manager=plan.get("manager"),
+                paths="\n".join(plan.get("paths_to_trash", [])) or self._t("cleanup_missing_path"),
+                files=len(folder_plan.get("delete", [])), folder=folder_plan["root"],
+            )
         # On Windows, let the Shell display the authoritative file list,
         # confirmation prompt, and progress dialog. Keep the Bridge's own
         # confirmation for non-Windows platforms or metadata-only cleanups.
@@ -2056,8 +2149,9 @@ class VortexTransferApp(tk.Tk):
             if not messagebox.askyesno(self._t("cleanup_confirm_title"), confirmation, icon="warning"):
                 return
         cleanup_manager = str(plan.get("manager") or "")
+        from .cleanup import cleanup_manager_names
         if cleanup_manager in {"MO2", "Vortex"} and not confirm_and_close_running_mod_managers(
-            self, self._t, manager_names=(cleanup_manager,), status_var=self.cleanup_status_var,
+            self, self._t, manager_names=cleanup_manager_names(cleanup_manager, plan.get("mode")), status_var=self.cleanup_status_var,
         ):
             return
         try:
@@ -2105,7 +2199,10 @@ class VortexTransferApp(tk.Tk):
                         self.messages.put(("cleanup_progress", phase, current, maximum))
                         last_progress.update({"phase": phase, "percent": percent, "time": now})
 
-                result = execute_cleanup_plan(
+                execute = execute_cleanup_plan
+                if folder_plan:
+                    from .cleanup_category_and_folder import execute_category_and_folder_plan as execute
+                result = execute(
                     approved_plan, logger=context.logger, shell_owner_hwnd=shell_owner_hwnd,
                     progress_callback=report_progress,
                 )
@@ -2116,12 +2213,14 @@ class VortexTransferApp(tk.Tk):
                 status = "cancelled"
                 if context:
                     context.logger.warning("Windows Shell cleanup cancelled or interrupted: %s", exc)
-                self.messages.put(("cleanup_cancelled", str(exc)))
+                # The preview is out of date as soon as one of its entries is gone.
+                outdated = bool(exc.succeeded_paths or exc.already_missing_paths or getattr(exc, "category_removed", False))
+                self.messages.put(("cleanup_cancelled", self._cleanup_failure_text(exc), outdated))
             except Exception as exc:
                 status = "failed"
                 if context:
                     context.logger.exception("Manager cleanup failed: %s", exc)
-                self.messages.put(("cleanup_error", str(exc)))
+                self.messages.put(("cleanup_error", self._cleanup_failure_text(exc), True))
             finally:
                 if context:
                     finish_run(context, status)
@@ -2133,7 +2232,7 @@ class VortexTransferApp(tk.Tk):
             return
         try:
             widget.configure(state="normal")
-            tag = "ERROR" if level and level >= logging.ERROR else "WARNING" if level and level >= logging.WARNING else None
+            tag = log_level_tag(level)
             widget.insert("end", line + "\n", tag or ())
             widget.see("end")
             widget.configure(state="disabled")
@@ -2766,8 +2865,8 @@ class VortexTransferApp(tk.Tk):
                                          ("storefront", "info_storefront_note"), ("dlc", "info_dlc_note"),
                                          ("scope", "info_support_note"), ("game_filter", "info_game_filter_label")):
                 self._info_labels[key].configure(text=self._t(translation_key))
-            self._info_labels["games_title"].configure(text=self._t("info_games_title"))
-            self._info_labels["recommended_title"].configure(text=self._t("info_recommended_title"))
+            for key in ("features_title", "pages_title", "games_title", "recommended_title"):
+                self._info_labels[key].configure(text=self._t(f"info_{key}"))
             for column, translation_key in self.info_games_heading_keys.items():
                 self.info_games_tree.heading(column, text=self._t(translation_key))
             for text_key, label in self._info_link_labels.items():
@@ -2949,6 +3048,10 @@ class VortexTransferApp(tk.Tk):
                     self.cleanup_pending_signature = None
                     preview_keep = [*plan.get("keep", []), *plan.get("game_data_keep", [])]
                     preview_delete = [*plan.get("delete", []), *plan.get("game_data_delete", [])]
+                    folder_plan = plan.get("game_folder_plan")
+                    if folder_plan:
+                        preview_keep += folder_plan["keep"]
+                        preview_delete += folder_plan["delete"]
                     self.cleanup_preview_rows = {"keep": preview_keep, "delete": preview_delete}
                     self.cleanup_preview_pages = {"keep": 0, "delete": 0}
                     self.cleanup_preview_rendered_rows = 0
@@ -2964,6 +3067,14 @@ class VortexTransferApp(tk.Tk):
                     if plan.get("manager") == "GameFolder":
                         detected = plan.get("gamefolder", {})
                         preview_status += " · " + self._t("cleanup_gamefolder_detected", game=plan.get("game_name"), variant=detected.get("variant", ""))
+                    if folder_plan:
+                        preview_status += f"\n{self._t('cleanup_gamefolder_path')} {folder_plan['root']}"
+                    for key, text_key in (("checked_instances", "cleanup_checked_instances"),
+                                          ("other_instances", "cleanup_other_instances")):
+                        if plan.get(key):
+                            preview_status += "\n" + self._t(text_key, instances="; ".join(plan[key]))
+                    if not _cleanup_has_work(plan):
+                        preview_status += "\n" + self._t("cleanup_nothing_to_delete")
                     warnings = plan.get("warnings", [])
                     if isinstance(warnings, str):
                         warnings = [warnings]
@@ -2974,13 +3085,14 @@ class VortexTransferApp(tk.Tk):
                     self._update_cleanup_apply_state()
                 elif kind == "cleanup_done":
                     _, result, plan = message
-                    self.cleanup_plan = None
+                    # Before the message box, so that it does not show the deleted entries behind it.
+                    self._clear_cleanup_preview()
                     self.cleanup_status_var.set(self._t("cleanup_done_status"))
                     self._set_cleanup_progress("complete")
                     done_key = (
                         "cleanup_game_category_done_message" if plan.get("manager") == "Vortex" and plan.get("vortex_game_category")
                         else "cleanup_mo2_game_category_done_message" if plan.get("manager") == "MO2" and plan.get("mo2_game_category")
-                        else "cleanup_archives_done_message" if plan.get("mode") == "uninstalled_archives"
+                        else "cleanup_archives_done_message" if plan.get("mode") == "not_installed"
                         else "cleanup_done_message"
                     )
                     deployment_status = str(plan.get("vortex_forget_game_deployment_status") or "unknown")
@@ -2993,6 +3105,12 @@ class VortexTransferApp(tk.Tk):
                         profiles=result.get("mo2_profiles_removed", 0) if plan.get("mo2_game_category") else result.get("profile_entries_removed", 0),
                         backup="", deployment_result=self._t(deployment_result_key),
                     )
+                    if plan.get("game_folder_plan"):
+                        details = self._t("cleanup_category_and_folder_done_message").format(
+                            game=plan.get("game_name") or plan.get("game_id") or "",
+                            paths=len(result.get("permanently_deleted_paths", [])),
+                            folder=result["game_folder"], files=len(result["game_folder_trashed_paths"]),
+                        )
                     messagebox.showinfo(self._t("cleanup_done_title"), details)
                     self._append_category_log(
                         self.cleanup_log_text,
@@ -3000,11 +3118,15 @@ class VortexTransferApp(tk.Tk):
                     )
                     self._clear_cleanup_preview()
                 elif kind == "cleanup_cancelled":
+                    if message[2]:
+                        self._clear_cleanup_preview()
                     self.cleanup_status_var.set(self._t("cleanup_cancelled_status"))
                     self._set_cleanup_progress("failed")
                     self._append_category_log(self.cleanup_log_text, "CLEANUP CANCELLED: " + str(message[1]), logging.WARNING)
                     messagebox.showwarning(self._t("cleanup_cancelled_title"), str(message[1]))
                 elif kind == "cleanup_error":
+                    if len(message) > 2 and message[2]:
+                        self._clear_cleanup_preview()
                     self.cleanup_status_var.set(self._t("cleanup_failed_status"))
                     self._set_cleanup_progress("failed")
                     self._append_category_log(self.cleanup_log_text, "CLEANUP ERROR: " + str(message[1]), logging.ERROR)
@@ -3129,7 +3251,7 @@ class VortexTransferApp(tk.Tk):
 
 
 def main() -> int:
-    configure_localization(_load_language_files(_project_root() / "languages"), "en")
+    configure_localization(_load_language_files(resource_root() / "languages"), "en")
     # Always re-check the dependency in this exact process. The status flag is
     # deliberately not trusted: it may have been inherited from a stale shell
     # environment or set by a launcher running a different Python executable.

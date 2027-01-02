@@ -183,6 +183,7 @@ def _run_import(monkeypatch, tmp_path, rows, previous=None, installer=None):
     monkeypatch.setattr("mo2_vortex_bridge.wabbajack_installer.install_list", run)
     panel = SimpleNamespace(
         app=SimpleNamespace(project_root=tmp_path), _t=lambda key, **_values: key,
+        _confirm_profile_overwrite=lambda _context, _target, args: (*args, "asked"),
         _wabbajack_finalize_worker=lambda _context, _prepared, name: {"finished": name})
     context = SimpleNamespace(
         logger=LOGGER, progress=lambda *_args: None, cancel_event=threading.Event(), check_cancelled=lambda: None)
@@ -191,6 +192,7 @@ def _run_import(monkeypatch, tmp_path, rows, previous=None, installer=None):
     result = CollectionTransferPanel._wabbajack_import_worker(
         panel, context, record, "mo2", options, "cli", str(originals), str(tmp_path / "wj"), False,
         [str(tmp_path / "browser")], previous)
+    assert options["args"] == ("x", {}, [], "asked"), "the overwrite question comes before the downloads"
     return result, len(starts)
 
 

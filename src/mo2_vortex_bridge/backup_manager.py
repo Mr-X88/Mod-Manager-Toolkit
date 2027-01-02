@@ -11,6 +11,7 @@ transfer may replace.
 from __future__ import annotations
 
 import configparser
+import filecmp
 import hashlib
 import json
 import logging
@@ -18,11 +19,14 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .app_paths import data_root
 from .privacy import expand_restore_path, portable_restore_path
 from .selection import normalize_selection
 from .mo2_instance import mo2_instance_paths
@@ -36,13 +40,9 @@ MAX_VORTEX_METADATA_BACKUP_BYTES = 2 * 1024 * 1024 * 1024
 def default_backup_directory() -> Path:
     """Return the portable backups folder beside the extracted application.
 
-    For the normal source/portable distribution, backup archives live in
-    ``<application-root>/backups`` so they remain next to the program.
-    ``backup_manager.py`` is stored in ``src/mo2_vortex_bridge``; parents[2]
-    resolves to the extracted project root.
+    The backups remain next to the program, see ``app_paths.data_root``.
     """
-    application_root = Path(__file__).resolve().parents[2]
-    return application_root / "backups"
+    return data_root() / "backups"
 
 
 def new_pre_transfer_backup_path(
@@ -1754,6 +1754,107 @@ def _restore_optional_payload_sidecar(backup_path: str | Path, manifest: dict[st
     return restored
 
 
+def _move_path(source: Path, destination: Path) -> None:
+    """Rename one file or folder; wait briefly if another program is just using it."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(5):
+        try:
+            source.rename(destination)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+
+
+def _same_as_archived(path: Path, archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bool:
+    """Return whether a file still has the content that the backup has for it."""
+    try:
+        file_info = path.lstat()
+        if not stat.S_ISREG(file_info.st_mode) or file_info.st_size != info.file_size:
+            return False
+        checksum = 0
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                checksum = zlib.crc32(chunk, checksum)
+        return checksum == info.CRC
+    except OSError:
+        return False
+
+
+def _restore_root_in_place(
+    item: dict[str, Any], target: Path, stage_root: Path, previous: Path,
+    manifest: dict[str, Any], archived: list[str], moves: list[tuple[Path, Path]],
+) -> None:
+    """Put the staged files into an existing root without renaming the root itself.
+
+    Windows does not rename a folder while any program uses it or something in
+    it. Here only files that differ are exchanged, and files that the backup
+    would contain if they had existed are moved away. The replaced files are
+    collected in ``previous``. Everything the backup never covers (mods, logs,
+    caches) stays where it is. ``moves`` records (new place, old place).
+    """
+    def move(source: Path, destination: Path) -> None:
+        _move_path(source, destination)
+        moves.append((destination, source))
+
+    def key(relative: PurePosixPath) -> str:
+        return os.path.normcase(str(relative))
+
+    names = [PurePosixPath(name) for name in archived]
+    archived_files = {key(name) for name in names}
+    archived_folders = {key(parent) for name in names for parent in name.parents}
+    preserved = [PurePosixPath(str(value)) for value in item.get("preserve_existing") or []]
+    preserved_keys = {key(value) for value in preserved}
+
+    def is_preserved(relative: PurePosixPath) -> bool:
+        return any(key(value) in preserved_keys for value in (relative, *relative.parents))
+
+    # Files that appeared after the backup was made.
+    extra: list[PurePosixPath] = []
+    manager = str(manifest["manager"])
+    if manager == "MO2":
+        for path in _iter_files(
+            target, manager, root_spec={**item, "include_files": []},
+            include_mod_files=str(manifest.get("backup_mode")) == "full",
+            selection=manifest.get("backup_selection"),
+        ):
+            relative = PurePosixPath(path.relative_to(target).as_posix())
+            if (key(relative) not in archived_files and not is_preserved(relative)
+                    and relative.name.casefold() != "userlist.yaml"):
+                extra.append(relative)
+    for relative in extra:
+        move(target.joinpath(*relative.parts), previous.joinpath(*relative.parts))
+
+    # The files of a LevelDB database belong together and are never mixed.
+    units = [stage_root / "state.v2"] if (stage_root / "state.v2").is_dir() else []
+    units += sorted(path for path in stage_root.rglob("*")
+                    if path.is_file() and not any(unit in path.parents for unit in units))
+    for unit in units:
+        relative = unit.relative_to(stage_root)
+        current = target / relative
+        if (unit.is_file() and current.is_file() and not _is_reparse_point(current)
+                and filecmp.cmp(unit, current, shallow=False)):
+            continue
+        if current.exists() or current.is_symlink():
+            move(current, previous / relative)
+        move(unit, current)
+
+    # Remove the empty folders of a profile that did not exist before.
+    for relative in extra:
+        top = None
+        for folder in relative.parents:
+            if folder.parts and key(folder) not in archived_folders:
+                top = target.joinpath(*folder.parts)
+        if top is None or not top.is_dir():
+            continue
+        for current, _dirs, _files in os.walk(top, topdown=False, followlinks=False):
+            try:
+                Path(current).rmdir()
+            except OSError:
+                pass  # not empty: it contains something the backup does not cover
+
+
 def restore_manager_backup(
     backup_path: str | Path,
     logger: logging.Logger | None = None,
@@ -1771,6 +1872,8 @@ def restore_manager_backup(
     The current manager data is backed up first. Each restored directory is
     staged beside its destination and swapped in only after extraction passes.
     The replaced pre-restore directories are retained as an additional fallback.
+    Undoing a run in MO2 (``create_safety_backup=False``) and every root whose
+    folder is in use exchange only the changed files inside the folder.
     ``target_overrides`` may remap a manifest root id (for example
     ``vortex_user_data``) to the currently selected Vortex --user-data folder.
     """
@@ -1886,6 +1989,10 @@ def restore_manager_backup(
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     staged: list[tuple[dict[str, Any], Path, Path]] = []
     replaced: list[tuple[Path, Path | None, list[tuple[Path, Path]]]] = []
+    in_place_moves: list[tuple[Path, Path]] = []
+    previous_roots: list[Path] = []
+    prefer_in_place = manager == "MO2" and not create_safety_backup
+    archived_names: dict[Path, list[str]] = {}
     restore_total_bytes = 0
     restore_total_files = 0
     with zipfile.ZipFile(Path(backup_path).expanduser().resolve(), "r") as count_archive:
@@ -1914,6 +2021,7 @@ def restore_manager_backup(
                 expected_root_infos = [info for info in archive.infolist()
                                        if info.filename.startswith(prefix) and not info.filename.endswith("/")
                                        and PurePosixPath(info.filename[len(prefix):]).name.casefold() != "userlist.yaml"]
+                archived_names[target] = [info.filename[len(prefix):] for info in expected_root_infos]
                 restored_root_files = 0
                 restored_root_bytes = 0
                 for name in sorted(info.filename for info in expected_root_infos):
@@ -1923,8 +2031,18 @@ def restore_manager_backup(
                     if relative.is_absolute() or ".." in relative.parts:
                         raise ValueError(f"Unsafe restore path in backup: {name}")
                     destination = stage_root.joinpath(*relative.parts)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
                     info = archive.getinfo(name)
+                    if prefer_in_place and _same_as_archived(target.joinpath(*relative.parts), archive, info):
+                        restored_root_files += 1
+                        restored_root_bytes += info.file_size
+                        restore_done_bytes += info.file_size
+                        if callable(progress_callback):
+                            progress_callback(
+                                restore_done_bytes, restore_progress_total,
+                                f"Restoring {destination.name}", "rollback",
+                            )
+                        continue
+                    destination.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info, "r") as source, destination.open("wb") as out:
                         while True:
                             chunk = source.read(1024 * 1024)
@@ -1975,7 +2093,34 @@ def restore_manager_backup(
                 while previous.exists():
                     previous = target.with_name(f"{target.name}.pre_restore_{timestamp}_{suffix}")
                     suffix += 1
-                target.rename(previous)
+                in_place = prefer_in_place
+                if not in_place:
+                    try:
+                        target.rename(previous)
+                    except OSError as exc:
+                        in_place = True
+                        if logger:
+                            logger.info(
+                                "The folder is in use and cannot be exchanged as a whole; restoring the changed files inside it: %s (%s)",
+                                target, exc,
+                            )
+                if in_place:
+                    _restore_root_in_place(
+                        item, target, stage_root, previous, manifest, archived_names[target], in_place_moves,
+                    )
+                    if previous.exists():
+                        previous_roots.append(previous)
+                    if logger:
+                        logger.info("Restored %s backup root: %s (replaced files: %s)",
+                                    item.get("label", item["id"]), target, previous if previous.exists() else "none")
+                    restore_done_bytes += 1
+                    if callable(progress_callback):
+                        progress_callback(
+                            min(restore_done_bytes, restore_progress_total), restore_progress_total,
+                            f"Restored {item.get('label', item['id'])}", "rollback",
+                        )
+                    continue
+                previous_roots.append(previous)
             try:
                 # A manager-state backup does not contain mod payloads. Move
                 # those existing folders into the staged tree before swapping,
@@ -2015,6 +2160,12 @@ def restore_manager_backup(
                     f"Restored {item.get('label', item['id'])}", "rollback",
                 )
     except Exception:
+        for new_place, old_place in reversed(in_place_moves):
+            try:
+                _move_path(new_place, old_place)
+            except OSError:
+                if logger:
+                    logger.exception("Could not put a file back during restore rollback: %s", old_place)
         # Roll back directory swaps that completed before a later root failed.
         for target, previous, moved_preserved in reversed(replaced):
             try:
@@ -2047,6 +2198,6 @@ def restore_manager_backup(
         "backup": str(Path(backup_path).expanduser().resolve()),
         "restored_roots": [str(target) for _item, target in targets],
         "restored_payload_roots": restored_payload_roots,
-        "previous_roots": [str(previous) for _target, previous, _preserved in replaced if previous is not None],
+        "previous_roots": [str(previous) for previous in previous_roots],
         "safety_backup": safety_backup,
     }

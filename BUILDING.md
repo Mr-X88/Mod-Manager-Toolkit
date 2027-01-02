@@ -1,48 +1,75 @@
-# Building Mod Manager Toolkit on Windows
+# Building Mod Manager Toolkit
 
 ## Requirements
 
 - Windows 10 or Windows 11
-- Python 3.12 or 3.13, 64-bit (3.13 recommended)
-- PowerShell 5.1 or later
-- Git (to clone the repository)
+- Python 3.13 or 3.12, 64-bit, from https://www.python.org/
 
-## Run from source
+## The three packages
+
+| Package | File in `dist` | Content |
+|---|---|---|
+| Source | `Mod_Manager_Toolkit_v<version>_Source.zip` | The program with its language files. No tests, no build files, no `.exe`. |
+| Developer | `Mod_Manager_Toolkit_v<version>_Developer.zip` | The complete project: program, tests, build files, documents, translation worklists. |
+| Standalone | `Mod_Manager_Toolkit_v<version>_Standalone.exe` | The whole program in one file. Runs without Python. |
+
+Each file gets a `.sha256` file with its checksum.
+
+`build.py` does the work. `build.cmd` and `build.ps1` look for a suitable Python and start it, so the three ways give the same result:
+
+```powershell
+python build.py all
+```
+
+```bat
+build.cmd all
+```
+
+```powershell
+.\build.ps1 all
+```
+
+Instead of `all`, name one package: `source`, `developer` or `standalone`. `--output <folder>` chooses another target folder.
+
+If PowerShell does not allow scripts, use `python build.py` or `build.cmd`. You do not have to change a setting of Windows.
+
+Source and Developer need nothing but Python, and the same files always give the same ZIP. The lists at the top of `build.py` name the files and folders that go into a package. Anything else stays out.
+
+## The Standalone App
+
+`standalone` creates the folder `.build-venv`, downloads `plyvel-next` and the fixed PyInstaller version of `requirements-build.txt` into it, and packs the program. Your normal Python stays unchanged. Then the `.exe` has to pass its self-test: it loads every module, the language files and the database module and opens the main window. You can repeat this test:
+
+```powershell
+.\Mod_Manager_Toolkit_v0.200_Standalone.exe --self-test result.json
+```
+
+Logs, backups, exports and editable lists are stored beside the `.exe`. If Windows does not allow writing there, they are stored in `%LOCALAPPDATA%\Mod Manager Toolkit`.
+
+### Virus scanners
+
+Scanners often report small programs made with PyInstaller by mistake, because harmful programs use it as well. The build avoids what makes this more likely:
+
+- no compression with UPX,
+- a product name, version and icon in the file,
+- no request for administrator rights,
+- no parts of Python that MMT does not need,
+- with `--compile-bootloader`, a start program that is compiled during the build. The ready-made one of PyInstaller is known to scanners from other programs. This needs the Visual Studio Build Tools; the releases on GitHub are built this way.
+
+This lowers the risk but cannot rule out a false alarm. A code-signing certificate helps most. If a scanner reports a release, send the file to its maker as a false positive, for Microsoft at https://www.microsoft.com/wdsi/filesubmission.
+
+Nexus Mods may hold back an upload with an `.exe`, a similar file type or an archive inside an archive until it has been checked. The Source package contains no `.exe`, no `.cmd` or `.ps1` file and no nested archive. Its start file `Mod_Manager_Toolkit.pyw` is a readable Python file.
+
+## Work on the program
 
 ```powershell
 git clone https://github.com/Mr-X88/Mod-Manager-Toolkit.git
 Set-Location Mod-Manager-Toolkit
 py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[direct-vortex]"
-python .\Mod_Manager_Toolkit.pyw
+.\.venv\Scripts\python.exe -m pip install -e ".[direct-vortex,test]"
+.\.venv\Scripts\python.exe .\Mod_Manager_Toolkit.pyw
 ```
 
-The `direct-vortex` extra enables direct Vortex LevelDB access where a compatible `plyvel-next` wheel is available. Python 3.12 is also supported.
-
-## Create a portable Windows build
-
-From the project root: 
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\build_windows.ps1 -PythonVersion 3.13
-```
-
-The script creates or reuses an isolated `.build-venv`, installs the application and PyInstaller dependencies, runs PyInstaller in one-folder mode, copies the required data and license notices, and creates a versioned ZIP under `dist`. For this source version the expected archive is:
-
-`dist\Mod-Manager-Toolkit-v0.152-Windows-x64.zip`
-
-The portable build is a ZIP containing the application executable and its supporting files. Extract the complete folder before running the executable. Test it on a clean Windows machine before publishing it.
-
-## Build the clean source package
-
-```powershell
-python .\tools\build_release_packages.py --output-dir .\dist
-```
-
-This creates `Mod_Manager_Toolkit_v<version>_source.zip` and a matching `.sha256` file. The package uses an explicit project allowlist. It includes the application source, language catalogs, documentation, tests, build files and the localization worklists needed by development checks. It excludes generated audit reports, caches, virtual environments and build output.
+The pictures in `docs/images` show an invented demo setup. Do not add pictures with real user names, paths or mod lists.
 
 ## Run focused regression tests
 
@@ -51,7 +78,18 @@ python -m pip install -e ".[direct-vortex]"
 python -m unittest -v tests.test_release_packaging tests.test_project_layout tests.test_localization tests.test_cleanup_ui_layout tests.test_requires_recommends_warning_label tests.test_manager_close_prompt
 ```
 
-The GitHub Windows build workflow runs these regression areas plus the localization-worklist integrity checks before creating the portable application. The broader test suite can also be run with `python -m unittest discover -s tests -v`; some localization-completeness assertions may report untranslated catalog entries that are tracked separately in the localization audit.
+The GitHub workflows run these tests and the localization-worklist checks before they build the packages.
+
+## Run all tests
+
+```powershell
+python -m pip install -e ".[direct-vortex,test]"
+python .\tests\run_all_tests.py
+```
+
+The script runs every test file in its own process, several at a time, and shows the result: passed, failed and skipped tests, the reason of every failure and the duration. The same text is saved as `reports/tests/latest.txt`. The exit code is 0 only if no test failed. Give names to run only some files, for example `python .\tests\run_all_tests.py cleanup fomod`.
+
+The tests get an empty user folder of their own. They do not read or change your MO2 and Vortex data. `python -m unittest discover` is not enough: it finds only the tests that are written as `unittest` classes.
 
 ## Audit translations
 
@@ -68,7 +106,7 @@ The audit worklists are stored in `localization/worklists/`. Generated audit sna
 
 ## Automated GitHub workflows
 
-- `.github/workflows/build-windows.yml` runs focused regression tests, validates the PowerShell build script and builds the portable Windows application on pushes, pull requests and manual dispatch.
-- `.github/workflows/release.yml` builds the deterministic source ZIP and portable Windows ZIP, calculates SHA-256 sidecars, and creates or updates the release matching `vAPP_VERSION`. It runs for version tags (`v*`) or a manual dispatch.
+- `.github/workflows/build.yml` runs on pushes to `main`, pull requests and by hand. It tests the program, builds Source with Python, Developer with `build.cmd` and Standalone with `build.ps1`, and keeps the files for download at the run.
+- `.github/workflows/release.yml` does the same for version tags (`v*`) or by hand and publishes the files as a release. The tag must be `v` and `APP_VERSION`.
 
-Update `APP_VERSION` in `src/mo2_vortex_bridge/version.py` before creating a subsequent release.
+Before a release, change `APP_VERSION` in `src/mo2_vortex_bridge/version.py` and the version in `README.md`, and describe the changes in `CHANGELOG.md`.

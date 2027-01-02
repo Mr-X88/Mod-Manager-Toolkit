@@ -608,7 +608,7 @@ def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
             # profiles/<profile>/saves are stronger evidence than that stale flag.
             if save_files and not local_saves:
                 local_saves = True
-                logger.warning(
+                logger.info(
                     "Detected profile-owned MO2 save files although LocalSaves was disabled/missing; "
                     "enabling the target profile's own-save feature (files=%d profile=%s)",
                     len(save_files), profile_dir.name,
@@ -631,7 +631,7 @@ def capture_mo2_profile_payload(profile_dir: Path, game_id: str,
             # Presence of profile-local game INIs proves that this profile has
             # its own settings, even if settings.ini has an outdated flag.
             local_settings = True
-            logger.warning(
+            logger.info(
                 "Detected profile-owned game INIs although LocalSettings was disabled/missing; "
                 "enabling the target profile's own-settings feature (files=%d profile=%s)",
                 len(game_files), profile_dir.name,
@@ -968,8 +968,11 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
                 )
                 logger.warning("Vortex Morrowind game settings were not captured because the game-root Morrowind.ini was unavailable; plugin activation remains in the selected profile Redux array.")
     elif selection.get("plugin_order", True):
+        from .vortex_plugin_lists import current_plugin_folder
+
+        plugin_folder = current_plugin_folder(user_data, profile_dir, logger)
         for filename in ("plugins.txt", "loadorder.txt"):
-            file_path = profile_dir / filename
+            file_path = plugin_folder / filename
             if not file_path.exists():
                 continue
             if not _is_safe_file(file_path):
@@ -1003,7 +1006,7 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
             save_files, _ = _collect_files(save_dir, "profile-data/saves", logger)
             if save_files and not local_saves:
                 local_saves = True
-                logger.warning(
+                logger.info(
                     "Detected Vortex profile save files although local_saves was disabled/missing; "
                     "enabling the target profile's own-save feature (files=%d profile=%s)",
                     len(save_files), profile_id,
@@ -1031,7 +1034,7 @@ def capture_vortex_profile_payload(user_data: Path, game_id: str, game_name: str
         )
         if game_files and not local_settings:
             local_settings = True
-            logger.warning(
+            logger.info(
                 "Detected Vortex profile game INIs although local_game_settings was disabled/missing; "
                 "enabling the target profile's own-settings feature (files=%d profile=%s)",
                 len(game_files), profile_id,
@@ -1251,14 +1254,17 @@ def _parse_bethesda_plugins_text(
 def _normalize_mo2_plugins_for_vortex(
     payload: bytes | str,
     game_id: str,
+    source_manager: Any = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Convert MO2's profile plugins.txt into Vortex's '*' activation format.
+    """Convert a profile's plugins.txt into the format which Vortex uses for the game.
 
-    For Gamebryo games (including Skyrim SE), MO2's profile plugins.txt is a
-    list of active plugins; the entries are not individually marked. Vortex
-    requires a leading '*' to activate each entry. Starfield is the exception:
-    MO2 uses explicit '*' activation markers there, so disabled entries must
-    remain unmarked rather than being activated by assumption.
+    Newer games need a leading '*' to activate an entry. A list from MO2 without
+    any '*' names only active plugins, so every entry gets one. As soon as the
+    list has a '*', and always for Starfield and for a Vortex source with this
+    format, an entry without it is a disabled plugin and stays disabled.
+
+    The list of an older game names only the active plugins. Vortex and MO2 would
+    take a '*' there as part of the file name.
     """
     target_format = _vortex_plugins_txt_format(game_id)
     if target_format == "morrowind_game_files":
@@ -1277,6 +1283,10 @@ def _normalize_mo2_plugins_for_vortex(
     newline = "\r\n" if "\r\n" in text else ("\r" if "\r" in text and "\n" not in text else "\n")
     had_trailing_newline = text.endswith(("\n", "\r"))
     is_starfield = str(game_id or "").strip().casefold().startswith("starfield")
+    active_only = target_format == "original"
+    explicit_markers = (
+        is_starfield or any(line.lstrip().startswith("*") for line in text.splitlines())
+        or (not active_only and str(source_manager or "").strip().casefold() == "vortex"))
     output_lines: list[str] = []
     plugin_entries = 0
     enabled_entries = 0
@@ -1300,17 +1310,16 @@ def _normalize_mo2_plugins_for_vortex(
             continue
 
         plugin_entries += 1
-        # All listed Gamebryo plugins in MO2's profile file are active.
-        # Starfield records explicit activation per line, so preserve it.
-        enabled = (marker == "*") if is_starfield else True
+        enabled = marker == "*" if explicit_markers else True
         if enabled:
             enabled_entries += 1
-            if marker != "*":
+            if marker != "*" and not active_only:
                 newly_marked_active += 1
-            output_lines.append(f"*{name}")
+            output_lines.append(name if active_only else f"*{name}")
         else:
             disabled_entries += 1
-            output_lines.append(name)
+            if not active_only:
+                output_lines.append(name)
 
     normalized = newline.join(output_lines)
     if had_trailing_newline and output_lines:
@@ -1319,13 +1328,23 @@ def _normalize_mo2_plugins_for_vortex(
         normalized = "\ufeff" + normalized
     result = normalized.encode("utf-8")
     diagnostics = {
-        "format": "starfield_explicit_markers" if is_starfield else "gamebryo_all_listed_plugins_active",
+        "format": ("starfield_explicit_markers" if is_starfield
+                   else "active_plugins_only" if active_only
+                   else "explicit_markers" if explicit_markers else "gamebryo_all_listed_plugins_active"),
         "pluginEntries": plugin_entries,
         "enabledPlugins": enabled_entries,
         "disabledPlugins": disabled_entries,
         "newlyMarkedActive": newly_marked_active,
     }
     return result, diagnostics
+
+
+def _vortex_plugin_file(payload: bytes) -> bytes:
+    """Write the first line of Vortex. Without it Vortex sees the list as changed by another program."""
+    lines = [line for line in payload.removeprefix(b"\xef\xbb\xbf").splitlines()
+             if line.strip() and not line.lstrip().startswith((b"#", b";"))]
+    return b"\r\n".join([b"# Automatically generated by Vortex", *lines]) + b"\r\n"
+
 
 def _parse_bethesda_loadorder(payload: bytes | str | list[Any] | None, label: str) -> list[str]:
     if payload is None:
@@ -1362,6 +1381,7 @@ def _verify_plugin_payload_readback(
     profile_dir: Path,
     expected_payloads: dict[str, bytes],
     target_label: str,
+    game_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify the actual on-disk Bethesda plugin files in a destination profile.
 
@@ -1384,6 +1404,7 @@ def _verify_plugin_payload_readback(
         "diskReadbackVerified": False,
     }
     verified_files = 0
+    plugin_format = _vortex_plugins_txt_format(game_id)
     for filename in ("plugins.txt", "loadorder.txt"):
         expected = expected_payloads.get(filename)
         if expected is None:
@@ -1409,10 +1430,10 @@ def _verify_plugin_payload_readback(
 
         if filename == "plugins.txt":
             source_names, source_states = _parse_bethesda_plugins_text(
-                expected, f"source {target_label} plugins.txt"
+                expected, f"source {target_label} plugins.txt", format=plugin_format,
             )
             target_names, target_states = _parse_bethesda_plugins_text(
-                actual, f"written {target_label} plugins.txt"
+                actual, f"written {target_label} plugins.txt", format=plugin_format,
             )
             missing = sorted(set(source_states) - set(target_states))
             extra = sorted(set(target_states) - set(source_states))
@@ -1458,12 +1479,11 @@ def _build_mo2_plugin_payloads(
     implicit_active_names: list[str] | tuple[str, ...] | set[str] | None = None,
     game_id: str | None = None,
 ) -> tuple[bytes, bytes, dict[str, Any]]:
-    """Normalize Vortex's Bethesda plugin list into MO2's explicit activation form.
+    """Convert Vortex's Bethesda plugin list into MO2's list for the same game.
 
-    Vortex uses either its original active-only format or its Fallout 4
-    explicit-marker format, depending on the game. MO2's output is normalized
-    to its explicit activation convention. Disabled plugins omitted by Vortex's
-    original format remain disabled when they are present in loadorder.txt.
+    Both managers use the same two formats: older games list only the active
+    plugins, newer ones mark them with a '*'. Plugins that are only in
+    loadorder.txt are disabled.
     """
     source_plugin_format = _vortex_plugins_txt_format(game_id)
     if source_plugin_format != "original" and source_plugin_format != "fallout4":
@@ -1515,16 +1535,21 @@ def _build_mo2_plugin_payloads(
     # unmarked (disabled) entries in MO2's plugins.txt. MO2/the game handles
     # these entries through its primary/official-content metadata.
     plugin_file_names = [name for name in ordered_names if _plugin_name_key(name) not in implicit_keys]
-
-    plugins_lines = ["# Created by Mod Manager Toolkit. '*' marks enabled plugins."]
-    for name in plugin_file_names:
-        plugins_lines.append(("*" if _plugin_name_key(name) in enabled_keys else "") + name)
+    if source_plugin_format == "original":
+        # MO2 activates every listed plugin of these games and takes a '*' as part of the file name.
+        plugin_file_names = [name for name in plugin_file_names if _plugin_name_key(name) in enabled_keys]
+        plugins_lines = ["# Created by Mod Manager Toolkit.", *plugin_file_names]
+    else:
+        plugins_lines = ["# Created by Mod Manager Toolkit. '*' marks enabled plugins."]
+        for name in plugin_file_names:
+            plugins_lines.append(("*" if _plugin_name_key(name) in enabled_keys else "") + name)
     loadorder_lines = list(ordered_names)
     plugins_text = ("\r\n".join(plugins_lines) + "\r\n").encode("utf-8")
     loadorder_text = (("\r\n".join(loadorder_lines) + "\r\n") if loadorder_lines else "").encode("utf-8")
 
     # Read the generated bytes back before they are accepted as a complete import.
-    readback_names, readback_states = _parse_bethesda_plugins_text(plugins_text, "generated MO2 plugins.txt")
+    readback_names, readback_states = _parse_bethesda_plugins_text(
+        plugins_text, "generated MO2 plugins.txt", format=source_plugin_format)
     readback_order = _parse_bethesda_loadorder(loadorder_text, "generated MO2 loadorder.txt")
     expected_states = {
         _plugin_name_key(name): _plugin_name_key(name) in enabled_keys
@@ -1746,7 +1771,8 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
         # Verify the actual files on disk (not just the in-memory payload)
         # before reporting the activation state as imported successfully.
         persisted_names, persisted_states = _parse_bethesda_plugins_text(
-            plugins_target.read_bytes(), "written MO2 plugins.txt"
+            plugins_target.read_bytes(), "written MO2 plugins.txt",
+            format=plugin_diagnostics.get("sourcePluginFormat", "fallout4"),
         )
         persisted_order = _parse_bethesda_loadorder(
             loadorder_target.read_bytes(), "written MO2 loadorder.txt"
@@ -1787,13 +1813,13 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
             plugin_diagnostics["pluginOrderSource"],
         )
         if plugin_diagnostics["activationEntriesMissingFromLoadOrder"]:
-            logger.warning(
+            logger.info(
                 "%d Vortex plugin activation entries were absent from loadorder.txt; they were retained at the end in source plugins.txt order: %s",
                 len(plugin_diagnostics["activationEntriesMissingFromLoadOrder"]),
                 ", ".join(plugin_diagnostics["activationEntriesMissingFromLoadOrder"][:20]),
             )
         if plugin_diagnostics["loadOrderEntriesMissingFromActivationFile"]:
-            logger.warning(
+            logger.info(
                 "%d non-engine-managed loadorder.txt plugin entries had no explicit activation status in Vortex plugins.txt; they were retained as disabled instead of being activated by assumption: %s",
                 len(plugin_diagnostics["loadOrderEntriesMissingFromActivationFile"]),
                 ", ".join(plugin_diagnostics["loadOrderEntriesMissingFromActivationFile"][:20]),
@@ -1817,7 +1843,7 @@ def write_profile_payload_to_mo2(profile_dir: Path, profile: dict[str, Any],
             elif filename == "plugins.txt":
                 stats["pluginActivationImported"] = True
         raw_readback = _verify_plugin_payload_readback(
-            profile_dir, raw_written_payloads, "MO2 profile"
+            profile_dir, raw_written_payloads, "MO2 profile", game_id or profile.get("gameDomain"),
         )
         stats["pluginActivationVerified"] = bool(raw_readback.get("pluginActivationVerified"))
         stats["pluginOrderVerified"] = bool(raw_readback.get("pluginOrderVerified"))
@@ -1908,9 +1934,8 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
                                     selection: dict[str, bool], logger: logging.Logger) -> dict[str, Any]:
     """Write profile-local files, including native plugin activation and order, into Vortex.
 
-    The selected MO2 ``plugins.txt`` is normalized to Vortex's leading-``*``
-    activation format. For Gamebryo games each listed source entry is active;
-    Starfield's explicit per-entry activation states remain intact. Source
+    The selected ``plugins.txt`` is converted to the format Vortex uses for the
+    game (see ``_normalize_mo2_plugins_for_vortex``). Source
     ``loadorder.txt`` order is retained. Older bundles fall back to equivalent
     fields in the profile manifest.
     """
@@ -1985,7 +2010,9 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
         target = profile_dir / relative.name
         payload = bytes(members[member])
         if relative.name.casefold() == "plugins.txt":
-            payload, plugin_activation_conversion = _normalize_mo2_plugins_for_vortex(payload, game_id)
+            payload, plugin_activation_conversion = _normalize_mo2_plugins_for_vortex(
+                payload, game_id, profile.get("manager"))
+            payload = _vortex_plugin_file(payload)
             stats["pluginActivationFormat"] = plugin_activation_conversion["format"]
             stats["pluginEntriesWritten"] = int(plugin_activation_conversion["pluginEntries"])
             stats["pluginEntriesMarkedActive"] = int(plugin_activation_conversion["enabledPlugins"])
@@ -2026,7 +2053,9 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
         if "plugins.txt" not in written_plugin_names:
             plugins_text = profile_settings.get("pluginsTxt")
             if isinstance(plugins_text, str) and plugins_text.strip():
-                payload, plugin_activation_conversion = _normalize_mo2_plugins_for_vortex(plugins_text, game_id)
+                payload, plugin_activation_conversion = _normalize_mo2_plugins_for_vortex(
+                    plugins_text, game_id, profile.get("manager"))
+                payload = _vortex_plugin_file(payload)
                 stats["pluginActivationFormat"] = plugin_activation_conversion["format"]
                 stats["pluginEntriesWritten"] = int(plugin_activation_conversion["pluginEntries"])
                 stats["pluginEntriesMarkedActive"] = int(plugin_activation_conversion["enabledPlugins"])
@@ -2039,7 +2068,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
     stats["pluginOrderFilesWritten"] += fallback_plugin_files
     if plugin_activation_conversion is not None:
         logger.info(
-            "MO2 -> Vortex plugins.txt activation markers normalized: profile=%s format=%s entries=%d enabled=%d newly_marked_active=%d left_disabled=%d",
+            "Vortex plugins.txt activation markers written: profile=%s format=%s entries=%d enabled=%d newly_marked_active=%d left_disabled=%d",
             profile_id, plugin_activation_conversion["format"],
             plugin_activation_conversion["pluginEntries"],
             plugin_activation_conversion["enabledPlugins"],
@@ -2049,7 +2078,7 @@ def write_profile_payload_to_vortex(user_data: Path, game_id: str, game_name: st
 
     if selection.get("plugin_order", True) and not is_morrowind:
         plugin_readback = _verify_plugin_payload_readback(
-            profile_dir, expected_plugin_payloads, "Vortex profile"
+            profile_dir, expected_plugin_payloads, "Vortex profile", game_id,
         )
         stats["pluginActivationVerified"] = bool(plugin_readback.get("pluginActivationVerified"))
         stats["pluginOrderVerified"] = bool(plugin_readback.get("pluginOrderVerified"))

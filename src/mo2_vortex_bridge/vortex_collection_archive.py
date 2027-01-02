@@ -1,6 +1,6 @@
-"""Let Vortex download the missing mods of a Collection that MMT created.
+"""Create a Collection like one that Vortex downloaded itself.
 
-Vortex only offers "Resume" for a Collection that is not in the Workshop
+Vortex only offers "Resume", which downloads missing mods, for a Collection that is not in the Workshop
 (``attributes.editable``) and that belongs to a download (``archiveId``). MMT
 therefore packs the Collection into the archive that Vortex would have
 downloaded, and registers it in the download list.
@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from .game_identity import record_nexus_domain
 from .wabbajack_downloads import nexus_domain
 
 _MARKER = "mmtCollectionId"  # in modInfo of the downloads that MMT created
@@ -26,7 +27,10 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def member_domain(record: dict[str, Any], default: str) -> str:
-    """Return the Nexus domain of a list's archive; tools belong to another one than the game."""
+    """Return the Nexus domain of a member; tools and mods of another game have their own."""
+    own = record_nexus_domain(record, default)
+    if own:
+        return own
     wabbajack = _mapping(_mapping(record.get("extensions")).get("wabbajack"))
     reference = _mapping(wabbajack.get("downloadReference"))
     if str(reference.get("kind") or "").casefold() != "nexus":

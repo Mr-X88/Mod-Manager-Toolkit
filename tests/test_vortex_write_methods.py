@@ -262,7 +262,13 @@ class CliTransferTests(unittest.TestCase):
         with self.assertRaisesRegex(DirectVortexMigrationError, "mod records missing.*no database package"):
             self.transfer(database=False)
         self.assertEqual((self.database / "marker").read_text(encoding="utf-8"), "original")
-        self.assertEqual(list(self.staging.iterdir()), [])
+        self.assertFalse(self.staging.exists(), "Vortex reports an empty unmarked staging folder as invalid")
+
+    def test_a_new_staging_folder_gets_the_marker_of_this_vortex_instance(self):
+        self.rows[b"app###instanceId"] = b'"abc-1"'
+        self.transfer()
+        marker = self.staging / "__vortex_staging_folder"
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"instance": "abc-1", "game": GAME})
 
     def test_profile_management_is_enabled_only_after_approval(self):
         key = b"settings###interface###profilesVisible"

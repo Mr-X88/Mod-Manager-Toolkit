@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import logging
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from mo2_vortex_bridge.bundle import create_bundle
 from mo2_vortex_bridge.transfer import (
+    _archives_of_other_games,
     _repair_vortex_to_mo2_archive_state, import_bundle_to_mo2_profile,
 )
 from mo2_vortex_bridge.companion import _manifest_base, _read_ini
@@ -256,6 +258,65 @@ class VortexToMo2DownloadStateTests(unittest.TestCase):
             self.assertEqual(result["unresolved"][0]["status"], "ambiguous_source_archive")
             self.assertEqual(result["linkedModsVerified"], 0)
             self.assertEqual(result["status"], "completed_with_warnings")
+
+    def test_missing_archive_of_an_installed_mod_is_a_note_and_no_warning(self):
+        with tempfile.TemporaryDirectory() as temp:
+            instance, _downloads, _mod_dir, matched, mods_by_id = self._fixture(Path(temp))
+            with self.assertLogs(LOGGER, logging.INFO) as logs:
+                result = _repair_vortex_to_mo2_archive_state(
+                    matched, mods_by_id, instance, None, archive_selected=True, logger=LOGGER)
+            self.assertEqual(result["unresolved"][0]["status"], "archive_not_found")
+            self.assertFalse([record for record in logs.records if record.levelno >= logging.WARNING])
+            self.assertEqual([record.mvtb_user_note[1:] for record in logs.records if hasattr(record, "mvtb_user_note")],
+                             [({"manager": "MO2"}, ["Example Mod"])])
+
+    def test_archive_in_the_download_folder_of_another_game_is_used(self):
+        with tempfile.TemporaryDirectory() as temp:
+            downloads, other = Path(temp) / "skyrimse", Path(temp) / "skyrim"
+            downloads.mkdir()
+            other.mkdir()
+            archive = other / "Old-5-1.rar"
+            archive.write_bytes(b"old game archive")
+            source = {"modId": 5, "fileId": 7, "md5": hashlib.md5(b"old game archive").hexdigest().upper()}
+            manifest = {
+                "mods": [{"id": "a", "archive": {"fileName": archive.name},
+                          "identifiers": {"nexusModId": 5, "nexusFileId": 7}}],
+                "extensions": {"vortexCollection": {"nativeCollection": {"mods": [
+                    {"domainName": "skyrim", "source": source}]}}},
+            }
+            self.assertEqual(_archives_of_other_games(manifest, downloads, LOGGER), {archive.name: archive})
+            source["md5"] = "0" * 32  # another file with the same name
+            self.assertEqual(_archives_of_other_games(manifest, downloads, LOGGER), {})
+
+    def test_vortex_finds_the_archive_in_the_folder_of_the_game_of_its_row(self):
+        from mo2_vortex_bridge.vortex_direct import _find_vortex_download_archive, _resolve_existing_vortex_download_file
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive = root / "skyrim" / "Old-5-1.rar"
+            archive.parent.mkdir()
+            (root / "skyrimse").mkdir()
+            archive.write_bytes(b"old game archive")
+            row = {"localPath": archive.name, "game": ["skyrim", "skyrimse"]}
+            self.assertEqual(_resolve_existing_vortex_download_file(row, root, "skyrimse"), archive)
+            for folder in (root, root / "skyrimse"):
+                self.assertEqual(_find_vortex_download_archive(folder, {}, row, "skyrimse")[0], archive)
+
+    def test_archive_is_found_after_mmt_marked_it_as_installed(self):
+        from mo2_vortex_bridge.mo2_archive_installer import find_mo2_download_archive
+        with tempfile.TemporaryDirectory() as temp:
+            instance, downloads, _mod_dir, matched, mods_by_id = self._fixture(Path(temp))
+            archive = downloads / "ExampleMod-123-1.0.7z"
+            archive.write_bytes(b"archive")
+            _repair_vortex_to_mo2_archive_state(
+                matched, mods_by_id, instance, None, archive_selected=True, logger=LOGGER)
+            sidecar = archive.with_name(archive.name + ".meta")
+            self.assertTrue(sidecar.is_file())
+            record = {"archive": {"fileName": archive.name}, "identifiers": {"nexusModId": 123, "nexusFileId": 7}}
+            self.assertEqual(find_mo2_download_archive(downloads, record), archive.resolve())
+            for ids, found in (("modID=123\nfileID=7", True), ("modID=0\nfileID=0", True), ("modID=123", True),
+                               ("modID=999\nfileID=7", False), ("modID=123\nfileID=8", False)):
+                sidecar.write_text(f"[General]\n{ids}\ninstalled=true\n", encoding="utf-8")
+                self.assertEqual(find_mo2_download_archive(downloads, record) is not None, found, ids)
 
     def test_archive_selection_off_does_not_touch_mod_or_download_metadata(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1238,7 +1238,7 @@ def _download_original_list_direct(item: dict[str, Any], output_path: str | Path
                 raise
             delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
             if logger:
-                logger.warning(
+                logger.info(
                     "Wabbajack CDN download attempt %d/%d failed; retrying in %.0f seconds: %s",
                     attempt, attempts, delay, exc,
                 )
@@ -1373,7 +1373,7 @@ def _read_wabbajack_cdn_definition(base_url: str, *, cancel_event: threading.Eve
             break
         delay = delays[min(attempt - 1, len(delays) - 1)]
         if logger:
-            logger.warning(
+            logger.info(
                 "Wabbajack CDN definition request failed; attempt %d/%d, retrying in %.0f seconds: %s",
                 attempt, attempts, delay, last_error,
             )
@@ -1473,7 +1473,7 @@ def _download_wabbajack_cdn_part(base_url: str, part: dict[str, int | str], *,
             break
         delay = delays[min(attempt - 1, len(delays) - 1)]
         if logger:
-            logger.warning(
+            logger.info(
                 "Wabbajack CDN part %d failed; attempt %d/%d, retrying in %.0f seconds: %s",
                 index, attempt, attempts, delay, last_error,
             )
@@ -1742,10 +1742,10 @@ def read_wabbajack_modlist_document(path: str | Path) -> dict[str, Any]:
         raise ValueError("The selected .wabbajack file is not a readable ZIP archive.") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"Could not parse the embedded Wabbajack modlist JSON: {exc}") from exc
-    except ValueError:
-        raise
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Could not read the embedded Wabbajack modlist metadata: {exc}") from exc
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(
             f"Could not read the embedded Wabbajack modlist metadata ({type(exc).__name__})."
@@ -1790,10 +1790,10 @@ def inspect_local_wabbajack_file(path: str | Path) -> dict[str, Any]:
         raise ValueError("The selected .wabbajack file is not a readable ZIP archive.") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"Could not parse the embedded Wabbajack modlist JSON: {exc}") from exc
-    except ValueError:
-        raise
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Could not read the embedded Wabbajack modlist metadata: {exc}") from exc
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(
             f"Could not read the embedded Wabbajack modlist metadata ({type(exc).__name__})."

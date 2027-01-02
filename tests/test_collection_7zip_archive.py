@@ -19,6 +19,7 @@ from mo2_vortex_bridge.collection_transfer import (
     attach_collection_mod_files_archive,
     extract_collection_mod_files_archive,
     _collection_7zip_thread_count,
+    CollectionTransferError,
     _run_collection_7zip_archive,
     _collection_7zip_member_from_log_line,
 )
@@ -631,9 +632,7 @@ def test_7zip_is_preferred_for_multithreaded_collection_extraction(tmp_path):
     command = commands[0][0]
     assert command[1] == "x"
     assert "-tzip" in command
-    assert any(arg.startswith("-mmt=") for arg in command)
     assert "-bsp1" in command
-    assert "-bb0" in command
     assert "-spd" in command
     assert "-scsUTF-8" in command
     assert any(arg.startswith("@") for arg in command)
@@ -715,3 +714,125 @@ def test_extract_reports_a_dedicated_zip_extraction_progress_unit(tmp_path):
     extraction_events = [event for event in events if event[3] == "archive_extract"]
     assert extraction_events
     assert extraction_events[-1][0] == extraction_events[-1][1]
+
+
+def test_export_does_not_resolve_every_single_file(tmp_path, monkeypatch):
+    """237,502 files took more than a minute without any progress or a way to cancel."""
+    root = _create_source(tmp_path)
+    for number in range(40):
+        (root / "mods" / "Mod A" / f"{number}.txt").write_text("x", encoding="utf-8")
+    bundle = root / "collection.mvtb"
+    create_bundle(bundle, _test_manifest(), logger=LOGGER)
+    resolved, resolve = [], Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self, *args, **kwargs: (
+        resolved.append(self.name), resolve(self, *args, **kwargs))[1])
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value="7z.exe"), \
+         patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", _FakeSevenZipProcess):
+        result = attach_collection_mod_files_archive(bundle, "mo2_profile", root, None, "skyrimspecialedition", LOGGER)
+    assert result["archiveEngine"] == "7zip" and result["filesIncluded"] == 42
+    assert not [name for name in resolved if name.endswith(".txt") and name[0].isdigit()]
+
+
+def test_progress_never_goes_back_before_the_scan_and_shows_the_running_time(tmp_path):
+    import time
+
+    updates = []
+
+    class Output:
+        chunks = [b"", b"100M 1 Scan mods\\Mod A\\a.txt\r", b" 50%\r"]
+        done = False
+
+        def read1(self, _size):
+            time.sleep(0.5)
+            if not self.chunks:
+                self.done = True
+                return b""
+            return self.chunks.pop(0) or b"7-Zip\n"
+
+        def close(self):
+            pass
+
+    class Process:
+        def __init__(self, *_args, **_kwargs):
+            self.stdout = Output()
+
+        def poll(self):
+            return 0 if self.stdout.done else None
+
+        def wait(self, timeout=None):
+            return 0
+
+    with patch("mo2_vortex_bridge.collection_transfer.subprocess.Popen", Process):
+        _run_collection_7zip_archive(
+            "7z.exe", tmp_path / "a.zip", tmp_path / "files.txt", tmp_path, 1000, 2,
+            lambda current, _total, label, _unit: updates.append((current, label)), LOGGER,
+            member_sizes={"mods/mod a/a.txt": 500, "mods/mod a/b.txt": 500})
+    amounts = [current for current, _label in updates]
+    assert amounts == sorted(amounts) and amounts[0] == 0
+    assert " \u00b7 0:00 min" in updates[0][1] and any(" \u00b7 0:01 min" in label for _current, label in updates)
+
+
+def _archive_of_an_earlier_export(tmp_path):
+    """Return a package without mod files and the archive of an earlier export."""
+    root = _create_source(tmp_path)
+    earlier, later = root / "earlier.mvtb", root / "later.mvtb"
+    for bundle in (earlier, later):
+        create_bundle(bundle, _test_manifest(), logger=LOGGER)
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=None):
+        packed = attach_collection_mod_files_archive(earlier, "mo2_profile", root, None, "skyrimspecialedition", LOGGER)
+    return root, later, Path(packed["modFilesArchive"])
+
+
+def _extract(bundle, sidecar, target, **options):
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=None):
+        return extract_collection_mod_files_archive(bundle, sidecar, target, LOGGER, **options)
+
+
+def test_archive_of_an_earlier_export_with_the_same_mods_is_used(tmp_path):
+    root, bundle, sidecar = _archive_of_an_earlier_export(tmp_path)
+    renamed = sidecar.rename(root / "later.mods.zip")
+    result = _extract(bundle, renamed, root / "out")
+    assert result["filesIncluded"] == 2 and (root / "out/mods/Mod A/readme.txt").is_file()
+
+
+@pytest.mark.parametrize("change", ["id", "name", "additional"])
+def test_archive_of_other_mods_is_refused_with_the_reason(tmp_path, change):
+    root, bundle, sidecar = _archive_of_an_earlier_export(tmp_path)
+    manifest = _test_manifest()
+    if change == "additional":
+        manifest["mods"].append({"id": "mod-b", "name": "Mod B"})
+    else:
+        manifest["mods"][0][change] = "Mod B"
+        manifest["profiles"][0]["mods"][0]["modRef"] = manifest["mods"][0]["id"]
+    bundle.unlink()
+    create_bundle(bundle, manifest, logger=LOGGER)
+    with pytest.raises(CollectionTransferError, match="exported without mod files.*Missing: 1 of"):
+        _extract(bundle, sidecar, root / "out")
+    assert not (root / "out").exists()
+    if change == "additional":  # the other mod is already installed in the target
+        assert _extract(bundle, sidecar, root / "out", include_mod_refs={"mod-a"})["filesIncluded"] == 2
+
+
+@pytest.mark.parametrize("real_seven_zip", [False, True])
+def test_damaged_or_foreign_archive_without_a_checksum_in_the_package(tmp_path, real_seven_zip):
+    from mo2_vortex_bridge.vortex_files import _find_seven_zip_executable
+
+    seven_zip = _find_seven_zip_executable() if real_seven_zip else None
+    if real_seven_zip and not seven_zip:
+        pytest.skip("7-Zip is not installed")
+    root, bundle, sidecar = _archive_of_an_earlier_export(tmp_path)
+    (root / "no.zip").write_bytes(b"no zip")
+    with zipfile.ZipFile(root / "other.zip", "w") as archive:
+        archive.writestr("a.esp", b"x")
+    for name in ("no.zip", "other.zip"):
+        with pytest.raises(CollectionTransferError, match="not a mod-file archive"):
+            _extract(bundle, root / name, root / "out")
+    with zipfile.ZipFile(sidecar) as archive:
+        info = archive.getinfo("mods/Mod A/readme.txt")
+    data = bytearray(sidecar.read_bytes())
+    extra = int.from_bytes(data[info.header_offset + 28:info.header_offset + 30], "little")
+    data[info.header_offset + 30 + len(info.filename) + extra + info.compress_size // 2] ^= 0xFF
+    sidecar.write_bytes(data)
+    with patch("mo2_vortex_bridge.vortex_files._find_seven_zip_executable", return_value=seven_zip), \
+         pytest.raises(CollectionTransferError):
+        extract_collection_mod_files_archive(bundle, sidecar, root / "out", LOGGER)

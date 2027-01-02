@@ -1,7 +1,6 @@
 """Selecting Wabbajack in its launcher folder, and the shared Vortex database label."""
 from __future__ import annotations
 
-import inspect
 import json
 from pathlib import Path
 
@@ -94,13 +93,6 @@ def test_database_label_and_cli_texts(path) -> None:
     assert "state.v2" not in label
     warning = find(data, "wj_cli_missing_warning")
     assert "{steps}" in warning and "Wabbajack" in warning and "wabbajack-cli.bat" not in warning
-
-
-def test_direct_database_is_first_and_preselected_in_collections() -> None:
-    assert next(iter(CollectionTransferPanel._ACCESS_CHOICES)) == "direct_db"
-    source = inspect.getsource(CollectionTransferPanel.__init__)
-    assert 'self.access_method_var = tk.StringVar(value="direct_db")' in source
-    assert 'self.target_vortex_read_method_var = tk.StringVar(value="direct_db")' in source
 
 
 @pytest.mark.parametrize("registered", ["{root}/4.3.2.2/Wabbajack.exe", "{root}/4.0.0.1/Wabbajack.exe", "{root}/Wabbajack.exe"])

@@ -1117,7 +1117,7 @@ class SharedRuleMatchingContextTests(unittest.TestCase):
         self.assertEqual((added, skipped), (1, 0))
         self.assertEqual(new_mods[new_owner]["rules"], [])
         self.assertEqual(new_mods[new_target]["rules"], [{
-            "type": "after", "reference": {"id": new_owner, "modRef": new_owner},
+            "type": "after", "reference": {"id": new_owner},
         }])
 
     def test_reverse_restores_before_as_after_with_swapped_endpoints_in_empty_vortex_database(self):

@@ -50,13 +50,13 @@ from .mod_matching import (
     ModMatchingContext, strip_mod_name_version_suffix,
     strip_mod_name_version_suffix_fields,
 )
-from .game_identity import normalize_game_domain
+from .game_identity import normalize_game_domain, record_nexus_domain
 from .versioning import versions_equivalent
 from .archive_preflight import installs_from_archive
+from .download_watch import archive_name
 from .fomod_matching import MATCH as FOMOD_MATCH, MISMATCH as FOMOD_MISMATCH, UNKNOWN as FOMOD_UNKNOWN, choose_equal_variant, compare_fomod_selections, fomod_signature, normalize_fomod_for_comparison, preserve_raw_fomod
 from .mo2_archive_installer import (
-    find_mo2_download_archive, find_archives_for_records,
-    deploy_mo2_archive_installer, write_mo2_archive_queue,
+    _md5, find_mo2_download_archive, find_archives_for_records,
 )
 from .version import APP_VERSION
 from .mo2_instance import (
@@ -66,6 +66,7 @@ from .mo2_instance import (
 from .worker_runtime import OperationCancelled
 from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file
 from .privacy import sanitize_diagnostic_value
+from .profile_summary import count_mo2_profile_mods
 from .logging_setup import mod_issue_group_extra
 from .mod_tools import register_mo2_tools_after_transfer
 from .root_injector import (
@@ -73,10 +74,13 @@ from .root_injector import (
     install_vortex_root_mod_direct,
     convert_existing_mo2_folder_to_root_builder,
     is_root_mod,
+    root_mod_reasons,
+    DEFAULT_NEXUS_MOD_IDS,
     source_folder_for_record,
     create_vortex_engine_injector_archive,
     annotate_manifest_for_root_mods,
 )
+from .user_notifications import user_note
 
 
 _BETHESDA_PLUGIN_GAME_DOMAINS = {
@@ -197,8 +201,7 @@ def inspect_mo2_instance(path: str | Path, logger: logging.Logger | None = None)
         folder = profiles_dir / profile_name
         modlist = folder / "modlist.txt"
         active = 0
-        known = 0
-        entries = 0
+        listed: dict[str, bool] = {}
         separators = 0
         foreign = 0
         if modlist.is_file():
@@ -217,16 +220,16 @@ def inspect_mo2_instance(path: str | Path, logger: logging.Logger | None = None)
                     if name.casefold().endswith("_separator"):
                         separators += 1
                         continue
-                    entries += 1
-                    known += 1
+                    listed[name] = marker == "+"
                     if marker == "+":
                         active += 1
         profiles.append({
             "name": folder.name,
             "path": str(folder),
             "activeModCount": active,
-            "statusKnownCount": known,
-            "totalModCount": entries,
+            "statusKnownCount": len(listed),
+            "listedModCount": len(listed),
+            **count_mo2_profile_mods(listed, mod_folders),
             "separatorCount": separators,
             "foreignEntryCount": foreign,
             "modlistExists": modlist.is_file(),
@@ -249,7 +252,7 @@ def inspect_mo2_instance(path: str | Path, logger: logging.Logger | None = None)
                     root, len(mod_folders), len(profiles), game_domain)
         for profile in profiles:
             logger.info("MO2 profile: %s active=%d listed=%d plugins=%d",
-                        profile["name"], profile["activeModCount"], profile["totalModCount"], profile["pluginCount"])
+                        profile["name"], profile["activeModCount"], profile["listedModCount"], profile["pluginCount"])
     return result
 
 
@@ -644,7 +647,7 @@ def _repair_vortex_to_mo2_archive_state(
                             result["archivesCopied"] += 1
                         item_result["filenameCollisionAvoided"] = True
                         item_result["existingArchivePreserved"] = str(download_dir / basename)
-                        logger.warning(
+                        logger.info(
                             "Existing MO2 archive had the same name but different bytes; preserved it and linked a uniquely named Vortex copy: %s -> %s",
                             basename, candidate_name,
                         )
@@ -704,9 +707,12 @@ def _repair_vortex_to_mo2_archive_state(
                 item_result.update({"status": "archive_not_found", "linkVerified": False})
                 result["items"].append(item_result)
                 result["unresolved"].append(item_result)
-                logger.warning(
+                # The mod itself is installed; its archive only matters for a later
+                # reinstallation, and not at all if the user cancels this run.
+                logger.info(
                     "No matching archive exists in MO2 downloads and no local Vortex archive was available to copy: mod=%s archive=%s download_dir=%s",
                     source_name, basename, download_dir,
+                    extra=user_note("user_note_archive_file_missing", [source_name], manager="MO2"),
                 )
                 continue
 
@@ -974,9 +980,9 @@ def clone_mo2_profile(source_instance: str | Path, source_profile: str,
     copy_saves = bool(include_saves and (local_saves or has_profile_save_files))
     copy_game_settings = bool(include_game_settings and (local_settings or source_game_ini_files))
     if include_saves and has_profile_save_files and not local_saves:
-        logger.warning("MO2 profile has save files although LocalSaves is disabled/missing; cloning them and enabling LocalSaves: %s", source_saves_dir)
+        logger.info("MO2 profile has save files although LocalSaves is disabled/missing; cloning them and enabling LocalSaves: %s", source_saves_dir)
     if include_game_settings and source_game_ini_files and not local_settings:
-        logger.warning("MO2 profile has game INIs although LocalSettings is disabled/missing; cloning them and enabling LocalSettings: %s", source_dir)
+        logger.info("MO2 profile has game INIs although LocalSettings is disabled/missing; cloning them and enabling LocalSettings: %s", source_dir)
     report_clone_scan("MO2 game settings scanned")
 
     target_mod_names = {
@@ -1114,15 +1120,15 @@ def clone_mo2_profile(source_instance: str | Path, source_profile: str,
                 source_dir, target_dir, len(source_mod_names), len(active_mod_names),
                 len(disabled_mod_names), len(separator_entries), len(foreign_entries), copied_files)
     if missing:
-        logger.warning(
+        logger.info(
             "Target MO2 instance is missing %d source profile mod folder(s): %s",
             len(missing), ", ".join(missing[:30]),
-            extra=mod_issue_group_extra(
+            extra={**user_note("user_note_folder_missing", missing), **mod_issue_group_extra(
                 "Missing target MO2 mod folder",
                 missing,
                 issue="A source-profile mod folder is not present in the target MO2 instance.",
                 details="The profile entry remains in the cloned modlist, but its installed mod folder is unavailable in the target instance.",
-            ),
+            )}
         )
     return {
         "operation": "mo2_to_mo2",
@@ -3349,6 +3355,67 @@ def plan_collection_mo2_mod_file_refs(
     return needed
 
 
+def _archives_of_other_games(manifest: dict[str, Any], downloads: Path, logger: logging.Logger) -> dict[str, Path]:
+    """Find archives that are in the download folder of another game.
+
+    Vortex keeps the archive of a Skyrim mod used in Skyrim SE in "skyrim",
+    next to "skyrimse". The Collection names the game and the MD5 of each
+    archive, so only the same file is accepted.
+    """
+    native: Any = manifest
+    for key in ("extensions", "vortexCollection", "nativeCollection", "mods"):
+        native = native.get(key) if isinstance(native, dict) else None
+    wanted = {}
+    for mod in native if isinstance(native, list) else []:
+        source = mod.get("source") if isinstance(mod, dict) else None
+        if isinstance(source, dict) and source.get("modId") and source.get("fileId") and source.get("md5"):
+            wanted[str(source["modId"]), str(source["fileId"])] = (
+                normalize_game_domain(mod.get("domainName")), str(source["md5"]).casefold())
+    found: dict[str, Path] = {}
+    folders: dict[str | None, list[Path]] | None = None
+    for record in manifest.get("mods") or []:
+        if not isinstance(record, dict):
+            continue
+        identifiers, archive = (value if isinstance(value, dict) else {}
+                                for value in (record.get("identifiers"), record.get("archive")))
+        domain, md5 = wanted.get(
+            (str(identifiers.get("nexusModId")), str(identifiers.get("nexusFileId"))), (None, ""))
+        name = Path(str(archive.get("fileName") or "").replace("\\", "/")).name
+        if not domain or not name or (downloads / name).exists():
+            continue
+        try:
+            if folders is None:
+                folders = {}
+                for folder in downloads.parent.iterdir():
+                    if folder != downloads and folder.is_dir() and not folder.is_symlink():
+                        folders.setdefault(normalize_game_domain(folder.name), []).append(folder)
+            for folder in folders.get(domain, []):
+                path = folder / name
+                if path.is_file() and not path.is_symlink() and _md5(path) == md5:
+                    found[name] = path
+                    logger.info("Archive found in the download folder of another game: %s", path)
+                    break
+        except OSError as exc:
+            logger.info("Could not check the download folders of other games: %s", exc)
+    return found
+
+
+def _archives_of_source(records: list[dict[str, Any]], downloads: str | Path | None,
+                        paths: dict[str, Path] | None, conflicts: set[str] | None,
+                        logger: logging.Logger) -> dict[str, Path]:
+    """Find archives which are only in the downloads of the source manager."""
+    found = find_archives_for_records(downloads, records, logger) if downloads and records else {}
+    by_name = {Path(str(name).replace("\\", "/")).name.casefold(): Path(path) for name, path in (paths or {}).items()}
+    skipped = {Path(str(name).replace("\\", "/")).name.casefold() for name in conflicts or ()}
+    for record in records:
+        archive = record.get("archive") if isinstance(record.get("archive"), dict) else {}
+        name = Path(str(archive.get("fileName") or "").replace("\\", "/")).name.casefold()
+        path = by_name.get(name)
+        if record["id"] not in found and path is not None and name not in skipped and path.is_file():
+            found[record["id"]] = path.resolve()
+    return found
+
+
 def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path,
                                  target_profile: str, logger: logging.Logger,
                                  include_mod_files: bool = False,
@@ -3370,7 +3437,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                                  fomod_version_matching: bool = True,
                                  archive_file_installer: bool | frozenset[str] = False,
                                  fomod_archive_file_installer_mode: bool = True,
-                                 target_choices: dict[str, str | None] | None = None) -> dict[str, Any]:
+                                 target_choices: dict[str, str | None] | None = None,
+                                 source_download_directory: str | Path | None = None) -> dict[str, Any]:
     """Create a new native MO2 profile from a bundle, matching already-installed mods.
 
     ``target_choices`` holds decisions made before: the mod folder to use for a
@@ -3432,6 +3500,9 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     source_profile_name = str((source_profile or {}).get("name") or "Unknown Profile").strip() or "Unknown Profile"
     archive_install_jobs: list[dict[str, Any]] = []
     queued_archive_mod_names: set[str] = set()
+    # Mods that are installed from their archives after the profile is created.
+    # They are sorted together with the mods that are there already.
+    queued_entries: list[dict[str, Any]] = []
     # Only persist a source FOMOD record onto a destination that was verified
     # to use that selection, or whose files were just copied from that source.
     # Unknown legacy targets must remain unknown rather than being labelled with
@@ -3514,6 +3585,9 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     ]
 
     mods_by_id = {item["id"]: item for item in manifest.get("mods", []) if isinstance(item, dict) and item.get("id")}
+    if source_manager == "vortex" and target_paths.get("downloads"):
+        source_archive_paths = {
+            **_archives_of_other_games(manifest, Path(target_paths["downloads"]), logger), **(source_archive_paths or {})}
     profile = next((p for p in manifest.get("profiles", []) if isinstance(p, dict)), None)
     if profile is None:
         raise ValueError("Transfer package does not contain a profile")
@@ -3606,6 +3680,10 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         archive_preflight_by_ref = find_archives_for_records(
             target_paths.get("downloads") or "", preflight_records, logger,
         )
+        archive_preflight_by_ref.update(_archives_of_source(
+            [item for item in preflight_records if item["id"] not in archive_preflight_by_ref],
+            source_download_directory, source_archive_paths, source_archive_conflicts, logger,
+        ))
         logger.info(
             "MO2 Archive file Installer parallel preflight completed: requested=%d found=%d",
             len(preflight_records), len(archive_preflight_by_ref),
@@ -3980,12 +4058,10 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                     nexus_file_id = int(identifiers.get("nexusFileId") or archive_data.get("fileId") or 0)
                 except (TypeError, ValueError):
                     nexus_mod_id = nexus_file_id = 0
-                # Category 2 (local archive) and Category 3 (Nexus download)
-                # share the same native MO2 installer queue. A missing archive
-                # may only become a download job when the exact Nexus ID pair
-                # is present; filename-only or fuzzy download guesses are not
-                # permitted.
-                if archive_path is not None or (nexus_mod_id > 0 and nexus_file_id > 0):
+                # A mod without a local archive becomes a job when the user can download
+                # it: its exact Nexus IDs or the file name of its archive are known.
+                if (archive_path is not None or (nexus_mod_id > 0 and nexus_file_id > 0)
+                        or archive_name(archive_data.get("fileName") or archive_data.get("filename"))):
                     if fomod_forced_new_variant:
                         fomod_matching_stats["variantsCreated"] += 1
                     base_name = str(record.get("name") or mod_ref).strip() or str(mod_ref)
@@ -4021,10 +4097,24 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                         "forceVariant": bool(fomod_forced_new_variant),
                     }
                     archive_install_jobs.append(job)
-                    logger.info("MO2 archive installer queued: mod=%s source=%s profile=%s fomod_mode=%s", base_name, "local" if archive_path is not None else "authenticated_nexus_download", target_name, bool(fomod_archive_file_installer_mode and fomod_version_matching))
+                    preserved_mo2_priority, preserved_mo2_source_folder = (
+                        _preserved_mo2_priority_for_vortex_record(record, mo2_priority_snapshot, mo2_priority_snapshot_id)
+                        if source_manager == "vortex" else (None, None)
+                    )
+                    queued_entries.append({
+                        "targetName": suggested_name,
+                        "enabled": entry.get("enabled") is True if transfer_mod_status else False,
+                        "priority": entry.get("priority") if isinstance(entry.get("priority"), int) else None,
+                        "preservedMo2Priority": preserved_mo2_priority,
+                        "preservedMo2SourceFolder": preserved_mo2_source_folder,
+                        "sourceName": record.get("name"),
+                        "strategy": "archive_install_queued",
+                        "modRef": str(mod_ref),
+                    })
+                    logger.info("MO2 archive installer queued: mod=%s source=%s profile=%s fomod_mode=%s", base_name, "local" if archive_path is not None else "download_required", target_name, bool(fomod_archive_file_installer_mode and fomod_version_matching))
                     set_mapping_status(mapping_entry, "archive_install_queued", details={"archivePath": str(archive_path) if archive_path is not None else None, "downloadRequired": archive_path is None, "suggestedModName": suggested_name})
                     continue
-                logger.info("Archive file Installer cannot automatically queue %s: no verified local archive and no exact Nexus mod/file ID pair; manual resolution is required", record.get("name") or mod_ref)
+                logger.info("Archive file Installer cannot automatically queue %s: no verified local archive, no exact Nexus mod/file ID pair and no archive file name; manual resolution is required", record.get("name") or mod_ref)
                 unmatched.append({
                     "modRef": mod_ref,
                     "name": str(record.get("name") or mod_ref),
@@ -4303,7 +4393,10 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 unmatched.append({"modRef": mod_ref, "name": str(record.get("name") or mod_ref), "status": strategy})
                 set_mapping_status(mapping_entry, strategy)
                 continue
-            if root_mod and root_action == "rootbuilder":
+            # The Archive file Installer runs without the Auto Root Injector; a mod
+            # it finds already installed still has to work.
+            if (root_mod and root_action == "rootbuilder") or (
+                    archive_file_installer and root_builder_available and root_mod_reasons(record, DEFAULT_NEXUS_MOD_IDS)):
                 try:
                     converted = convert_existing_mo2_folder_to_root_builder(target, logger)
                     if converted:
@@ -4438,6 +4531,11 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 f"Reasons: {reason_text}"
             )
 
+    queued_refs = {str(item["modRef"]) for item in queued_entries}
+    if queued_entries:
+        positions = {str(entry.get("modRef")): index for index, entry in enumerate(profile_entries)}
+        matched = sorted([*matched, *queued_entries], key=lambda item: positions.get(str(item.get("modRef")), len(positions)))
+
     # The dependency sorter returns the desired top-to-bottom MO2 left-pane
     # order. MO2 stores modlist.txt in reverse pane order, so the Vortex writer
     # reverses this sequence when adding the native requires separators.
@@ -4544,6 +4642,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     created_separator_paths: list[Path] = []
     active_separator_folder_names: set[str] = set()
     dlc_cc_separator_details: dict[str, Any] | None = None
+    planned_order: list[str] = []
+    planned_separators: dict[str, str] = {}
     try:
         mod_lines = [
             "# Created by Mod Manager Toolkit.",
@@ -4595,8 +4695,21 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             for item in modlist_file_order:
                 mod_lines.append(("+" if item["enabled"] else "-") + item["targetName"])
         # Archive jobs are installed after the profile is created. Do not write
-        # phantom modlist rows for them: MO2 should add the mod only after its
-        # native installer has successfully created the actual mod directory.
+        # phantom modlist rows for them: finalize_mo2_archive_install_metadata()
+        # adds each mod at its place in this order once its folder exists.
+        if queued_entries:
+            ref_by_name = {str(item["targetName"]).casefold(): str(item["modRef"]) for item in matched}
+            kept_lines = []
+            for line in mod_lines:
+                ref = None if line.startswith("#") else ref_by_name.get(line[1:].casefold())
+                if not line.startswith("#"):
+                    if ref is None:
+                        planned_separators[f"separator:{line[1:]}"] = line[1:]
+                    planned_order.append(ref or f"separator:{line[1:]}")
+                if ref not in queued_refs:
+                    kept_lines.append(line)
+            mod_lines = kept_lines
+            matched = [item for item in matched if str(item.get("modRef")) not in queued_refs]
         # Make all remaining installed target mods explicitly disabled in the new profile.
         for folder, _ini in sorted(target_index, key=lambda x: x[0].name.casefold()):
             # Native separator folders are UI group labels, never installed
@@ -4680,9 +4793,10 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 "Morrowind profile order/activation files were restored, but the complete MO2 plugin-origin File-Time order could not be verified. See pluginFileTimeDiagnostics; unresolved native or virtual origins were not stamped.",
             )
         if plugin_activation_incomplete:
-            logger.warning(
+            logger.info(
                 "Vortex -> MO2 plugin activation was not imported: selected Bethesda source profile has no readable explicit plugins.txt activation list; plugin enabled states were not guessed (game_domain=%s)",
                 source_game_domain,
+                extra=user_note("user_note_plugin_list_missing"),
             )
         has_vortex_rules = any(
             isinstance(record, dict)
@@ -4808,9 +4922,12 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             "profileDataRestore": dict(profile_data_stats),
         }
         report["fomodVersionMatching"] = deepcopy(fomod_matching_stats)
-        report["archiveFileInstaller"] = {"enabled": bool(archive_file_installer), "queued": len(archive_install_jobs), "queueRunsInsideMO2": True}
+        report["archiveFileInstaller"] = {"enabled": bool(archive_file_installer), "queued": len(archive_install_jobs), "installedBy": "Mod Manager Toolkit"}
         _write_text_atomic(temporary / "transfer_report.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         os.replace(temporary, target_dir)
+        if created_mod_folders is not None:
+            # A cancellation after this point also removes the new separators.
+            created_mod_folders.extend(str(path.resolve()) for path in created_separator_paths)
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)
         for path in reversed(created_separator_paths):
@@ -4886,18 +5003,16 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "skipFomodRefs": sorted(selected_mod_refs - fomod_persist_safe_refs),
         "deferredUntilArchiveQueueCompletes": bool(archive_install_jobs),
     }
-    if (source_manager != "vortex" and str(profile.get("manager") or source_manager).casefold() == "mo2"
-            and all(isinstance(item.get("priority"), int) for item in profile_entries)):
-        # MO2 puts every new mod at the end of the list. Remember the source
-        # order (as in modlist.txt) so the installed archives can be moved there.
-        ordered_entries = sorted(profile_entries, key=lambda item: item["priority"], reverse=True)
-        deferred_metadata_plan["modOrder"] = [str(item.get("modRef")) for item in ordered_entries]
+    if queued_entries:
+        # The complete order as in modlist.txt, with the separators, so that the
+        # installed archives get their rows at the right place.
+        deferred_metadata_plan["modOrder"] = planned_order
+        deferred_metadata_plan["orderSeparators"] = planned_separators
         deferred_metadata_plan["disabledRefs"] = [
-            str(item.get("modRef")) for item in ordered_entries if item.get("enabled") is False
+            str(item["modRef"]) for item in queued_entries if not item["enabled"]
         ]
     if archive_install_jobs:
-        # Phase 4 is intentionally deferred. A queued archive does not create
-        # an MO2 IModInterface until MO2's own install pipeline has completed.
+        # Phase 4 is intentionally deferred: the archives are installed first.
         # Applying metadata here would write against a folder that does not yet
         # exist (or accidentally bind it to a different pre-existing folder).
         metadata_result = {
@@ -4907,7 +5022,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
             "deferred": True,
         }
         logger.info(
-            "Deferring MO2 mod metadata until the native archive queue is terminal: matched_refs=%d queued_installs=%d",
+            "The MO2 mod metadata follows after the archive installation: matched_refs=%d archives=%d",
             len(selected_mod_refs), len(archive_install_jobs),
         )
     else:
@@ -4957,7 +5072,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
     report["metadataApply"] = {
         "updated": metadata_result.get("updated", 0),
         "matchedOrPlanned": metadata_result.get("matchedOrPlanned", 0),
-        "status": "deferred_until_native_archive_installation_finishes" if metadata_result.get("deferred") else "completed",
+        "status": "deferred_until_archive_installation_finishes" if metadata_result.get("deferred") else "completed",
     }
     metadata_incomplete = (
         False if metadata_result.get("deferred")
@@ -5041,7 +5156,11 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         logger.warning("MO2 metadata application incomplete: updated=%d active_matches=%d",
                        metadata_result.get("updated", 0), len(matched))
     if archive_state_incomplete:
-        logger.warning(
+        only_missing = all(
+            isinstance(item, dict) and item.get("status") == "archive_not_found"
+            for item in archive_state_result.get("unresolved", []))
+        logger.log(
+            logging.INFO if only_missing else logging.WARNING,
             "MO2 download archive verification incomplete: verified=%d unresolved=%d copied=%d repaired_sidecars=%d",
             archive_state_result.get("linkedModsVerified", 0),
             len(archive_state_result.get("unresolved", [])),
@@ -5054,11 +5173,13 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         copied_mod_stats["modsCopied"], copied_mod_stats["filesCopied"],
     )
     if report["pluginOrderWritten"] and not report["pluginActivationImported"]:
-        logger.warning("Plugin load order was written, but the selected source profile did not contain a plugins.txt activation list")
+        logger.info("Plugin load order was written, but the selected source profile did not contain a plugins.txt activation list",
+                    extra=user_note("user_note_plugin_list_missing"))
     if unmatched:
-        logger.warning(
+        logger.info(
             "MO2 profile created with %d unmatched source mod(s)", len(unmatched),
-            extra=mod_issue_group_extra(
+            extra={**user_note("user_note_not_transferred", [
+                item.get("name") or item.get("modName") or item.get("modRef") for item in unmatched if isinstance(item, dict)]), **mod_issue_group_extra(
                 "Unmatched source mods",
                 [
                     {
@@ -5070,56 +5191,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 ],
                 issue="These source-profile mods could not be fully mapped or installed in the target MO2 profile.",
                 details="See the per-mod details for the reported mapping or installation status.",
-            ),
+            )}
         )
-    archive_queue_path = None
-    if archive_install_jobs:
-        try:
-            deploy_mo2_archive_installer(target_root, logger)
-            archive_queue_path = write_mo2_archive_queue(target_root, target_name, archive_install_jobs, logger)
-        except (OSError, ValueError, RuntimeError) as exc:
-            logger.exception("Could not stage MO2 archive installation queue")
-            for job in archive_install_jobs:
-                unmatched.append({"modRef": job.get("sourceModRef"), "name": job.get("modName"), "status": "archive_queue_stage_failed", "error": str(exc)})
-            # Queue staging failed before MO2 could install anything. Preserve
-            # the already matched target mods by applying metadata only to the
-            # authoritative precomputed target map. Queued/missing source mods
-            # are intentionally excluded and remain unresolved.
-            try:
-                metadata_result = apply_to_mo2(
-                    bundle_path, target_mods_dir, False, True, logger,
-                    only_mod_refs=selected_mod_refs,
-                    matching_rows=matching_rows,
-                    bundle_data=(manifest, members),
-                    precomputed_target_by_mod_ref=precomputed_target_by_mod_ref,
-                    skip_fomod_refs=(selected_mod_refs - fomod_persist_safe_refs),
-                )
-                metadata_incomplete = int(metadata_result.get("updated", 0) or 0) < len(selected_mod_refs)
-                report["metadataApply"] = {
-                    "updated": int(metadata_result.get("updated", 0) or 0),
-                    "matchedOrPlanned": int(metadata_result.get("matchedOrPlanned", len(selected_mod_refs)) or 0),
-                    "status": "existing_targets_only_after_archive_queue_stage_failure",
-                }
-                logger.info(
-                    "Applied metadata to %d already-installed MO2 targets after archive queue staging failed; missing archive jobs were not treated as installed",
-                    int(metadata_result.get("updated", 0) or 0),
-                )
-            except Exception as metadata_exc:
-                metadata_result = {
-                    "updated": 0,
-                    "matchedOrPlanned": len(selected_mod_refs),
-                    "items": [],
-                    "error": str(metadata_exc),
-                }
-                metadata_incomplete = True
-                report["metadataApply"] = {
-                    "updated": 0,
-                    "matchedOrPlanned": len(selected_mod_refs),
-                    "status": "failed_after_archive_queue_stage_failure",
-                    "error": str(metadata_exc),
-                }
-                logger.exception("Could not safely apply metadata to existing MO2 targets after archive queue staging failed")
-            deferred_metadata_plan = None
     archive_preflight_plan = None
     if archive_file_installer:
         from .archive_preflight import build_archive_preflight_plan
@@ -5143,6 +5216,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 continue
             archive_data = record.get("archive") if isinstance(record.get("archive"), dict) else {}
             identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+            source_page = record.get("source") if isinstance(record.get("source"), dict) else {}
             plan_items.append({
                 "modRef": mod_ref,
                 "name": str(record.get("name") or entry.get("name") or mod_ref),
@@ -5151,6 +5225,9 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
                 "archivePath": str(archive_preflight_by_ref.get(mod_ref) or "") or None,
                 "nexusModId": identifiers.get("nexusModId") or archive_data.get("modId"),
                 "nexusFileId": identifiers.get("nexusFileId") or archive_data.get("fileId"),
+                "gameDomain": record_nexus_domain(record, matching_game_id),
+                "sourceUrl": source_page.get("url"),
+                "sourceKind": source_page.get("kind") or source_page.get("name"),
                 "queueJob": queued_by_ref.get(mod_ref),
                 "targetInstalled": mod_ref in matched_refs,
                 "reason": str((unmatched_by_ref.get(mod_ref) or {}).get("status") or ""),
@@ -5168,7 +5245,7 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "targetInstance": str(target_root),
         "targetProfile": str(target_dir),
         "targetModsDir": str(target_mods_dir),
-        "deferredMetadata": deferred_metadata_plan if archive_queue_path else None,
+        "deferredMetadata": deferred_metadata_plan if archive_install_jobs else None,
         "sourceActiveMods": sum(1 for entry in profile_entries if entry.get("enabled") is True),
         "sourceProfileMembers": len(profile_entries),
         "excludedDisabledOrUnknown": excluded_non_active,
@@ -5194,9 +5271,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "modFilesCopied": copied_mod_stats["modsCopied"],
         "modFilesCopiedCount": copied_mod_stats["filesCopied"],
         "fomodVersionMatching": deepcopy(fomod_matching_stats),
-        "archiveInstallQueue": len(archive_install_jobs) if archive_queue_path else 0,
-        "archiveInstallQueuePath": str(archive_queue_path) if archive_queue_path else None,
-        "archiveInstallQueueJobs": deepcopy(archive_install_jobs) if archive_queue_path else [],
+        "archiveInstallQueue": len(archive_install_jobs),
+        "archiveInstallQueueJobs": deepcopy(archive_install_jobs),
         "archivePreflightPlan": deepcopy(archive_preflight_plan),
         "modFilesCopiedBytes": copied_mod_stats["bytesCopied"],
         "rootInjector": root_injector_stats,
@@ -5204,8 +5280,8 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
         "status": "created_with_warnings" if (unmatched or metadata_incomplete or plugin_activation_incomplete or plugin_order_unsupported or morrowind_activation_incomplete or morrowind_filetime_incomplete or archive_state_incomplete) else "created",
         "report": report,
     }
-    if archive_queue_path:
-        return result  # MO2 installs mods first; finalize_mo2_archive_install_metadata() adds the tools
+    if archive_install_jobs:
+        return result  # the archives are installed first; finalize_mo2_archive_install_metadata() adds the tools
     return register_mo2_tools_after_transfer(result, manifest, logger)
 
 
@@ -5213,20 +5289,26 @@ def import_bundle_to_mo2_profile(bundle: str | Path, target_instance: str | Path
 def _place_installed_mods(
     modlist: Path, order: list[str], disabled_refs: set[str], target_map: dict[str, Path],
     installed_by_source: dict[str, str], logger: logging.Logger,
+    separators: dict[str, str] | None = None,
 ) -> int:
-    """Move archive-installed mods to their place in the source order.
+    """Add archive-installed mods to the MO2 mod list at their place in the source order.
 
-    Only the rows of these new mods change. MO2 must be closed, because it
-    writes modlist.txt when it exits.
+    Without its row a mod is not part of the profile. Only the rows of these new
+    mods change. ``separators`` names the separator rows that occur in ``order``.
+    MO2 must be closed, because it writes modlist.txt when it exits.
     """
-    if not order or not installed_by_source:
+    if not installed_by_source:
         return 0
+    # A mod without a known place goes to the end of the MO2 list, like every new mod.
+    known = set(order)
+    order = [*(ref for ref in installed_by_source if ref not in known), *order]
     try:
         rows = modlist.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError) as exc:
         logger.warning("Could not read the MO2 mod list to sort the installed mods: %s", exc)
         return 0
     names = {ref: target_map[ref].name for ref in order if ref in target_map}
+    names.update(separators or {})
     moving = {names[ref].casefold() for ref in installed_by_source if ref in names}
 
     def key(row: str) -> str:
@@ -5245,7 +5327,8 @@ def _place_installed_mods(
                 # Nothing below it: stay below the last mod of the source order.
                 used = {value.casefold() for value in names.values()} - moving
                 last = [index for index, row in enumerate(kept) if key(row) in used]
-                position = last[-1] + 1 if last else sum(1 for row in kept if not key(row))
+                position = last[-1] + 1 if last else next(
+                    (index for index, row in enumerate(kept) if row.strip() and not row.startswith("#")), len(kept))
             kept.insert(position, ("-" if ref in disabled_refs else "+") + name)
             placed += 1
         else:
@@ -5255,7 +5338,7 @@ def _place_installed_mods(
     except OSError as exc:
         logger.warning("Could not sort the installed mods in the MO2 mod list: %s", exc)
         return 0
-    logger.info("Archive-installed mods moved to their place in the source order: %d", placed)
+    logger.info("Archive-installed mods added to the MO2 mod list at their place in the source order: %d", placed)
     return placed
 
 
@@ -5268,13 +5351,10 @@ def finalize_mo2_archive_install_metadata(
     bundle_data: tuple[dict[str, Any], dict[str, bytes]] | None = None,
     matching_rows: list[list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Apply Phase 4 metadata only after MO2 confirms real installed mod entries.
+    """Add the archive-installed mods to the MO2 profile and write their metadata.
 
-    Existing Mod Matching targets are retained from the original match table.
-    Newly installed targets are added only from successful queue results whose
-    reported MO2 mod key resolves to an actual directory under the selected
-    instance's Mods directory. A failed/cancelled/incomplete queue job never
-    receives the source mod's metadata.
+    The Toolkit created the folder of every completed job, so its source mod is
+    known and needs no matching. Failed jobs never receive metadata.
     """
     plan = import_result.get("deferredMetadata")
     if not isinstance(plan, dict):
@@ -5306,129 +5386,33 @@ def finalize_mo2_archive_install_metadata(
     job_results: list[dict[str, Any]] = []
     installed_by_source: dict[str, str] = {}
 
-    # Phase 3 is over. Now perform a SECOND configured Mod Matching pass over
-    # the actual MO2 folders created by the native queue. The queue's installed
-    # key only defines which new folders are eligible for this pass; it is not
-    # accepted as a matching result. The configured rows must independently
-    # identify each source record and the reported installed folder uniquely.
     if bundle_data is None:
         post_manifest, _post_members = _manifest_and_members(Path(bundle_path).expanduser().resolve())
     else:
         post_manifest = bundle_data[0]
-    source_records = {
-        str(item.get("id")): item for item in (post_manifest.get("mods", []) if isinstance(post_manifest, dict) else [])
-        if isinstance(item, dict) and item.get("id") not in (None, "")
-    }
-    profile_rows = post_manifest.get("profiles") if isinstance(post_manifest, dict) else []
-    source_profile = next((item for item in profile_rows if isinstance(item, dict)), {}) if isinstance(profile_rows, list) else {}
-    game_metadata = post_manifest.get("game") if isinstance(post_manifest, dict) and isinstance(post_manifest.get("game"), dict) else {}
-    matching_game_id = source_profile.get("gameDomain") or game_metadata.get("domain")
-    matching_context = ModMatchingContext(matching_rows, logger, game_id=matching_game_id)
-    eligible_new_targets: dict[str, Path] = {}
-    job_by_source: dict[str, dict[str, Any]] = {}
-    source_job_names_by_target: dict[str, list[str]] = {}
     for job in jobs:
         source_ref = str(job.get("sourceModRef") or "").strip()
-        status = str(job.get("status") or "queued").casefold()
+        status = str(job.get("status") or "")
         installed_key = str(job.get("installedMod") or "").strip()
-        target_path = target_mods_dir / installed_key if installed_key else None
-        target_exists = False
-        if status == "completed" and source_ref and target_path is not None:
-            try:
-                resolved = target_path.resolve(strict=True)
-                resolved.relative_to(target_mods_dir.resolve(strict=True))
-                target_exists = resolved.is_dir() and not resolved.is_symlink()
-            except (OSError, RuntimeError, ValueError):
-                target_exists = False
-            if target_exists:
-                eligible_new_targets[installed_key] = resolved
-                job_by_source[source_ref] = job
-                source_job_name = str(job.get("sourceModName") or "").strip()
-                if source_job_name:
-                    source_job_names_by_target.setdefault(installed_key, []).append(source_job_name)
+        folder = target_mods_dir / installed_key if installed_key else None
+        installed = bool(status == "completed" and source_ref and folder is not None
+                         and folder.parent == target_mods_dir and folder.is_dir() and not folder.is_symlink())
+        if installed:
+            target_map[source_ref] = folder
+            selected_refs.add(source_ref)
+            skip_fomod_refs.add(source_ref)  # the installer already saved the choice that it used
+            installed_by_source[source_ref] = installed_key
         job_results.append({
             "sourceModRef": source_ref or None,
             "status": status,
             "installedMod": installed_key or None,
-            "targetExists": target_exists,
-            "targetVerified": False,
-            "postInstallMatch": "pending" if target_exists else "not_eligible",
-            "error": job.get("error") or job.get("warning"),
+            "targetVerified": installed,
+            "error": job.get("error"),
         })
-
-    # Build the fresh destination inventory from the just-installed MO2 mod
-    # folders. All completed queue targets participate in the same catalogue,
-    # so duplicate/newly-colliding identities stay ambiguous instead of being
-    # assigned in queue order.
-    for installed_key, folder in sorted(eligible_new_targets.items(), key=lambda item: item[0].casefold()):
-        ini = _read_ini(folder / "meta.ini")
-        general = ini["General"] if ini.has_section("General") else None
-        custom = _metadata_section(ini)
-        name_aliases = [folder.name]
-        for alias in (
-            *source_job_names_by_target.get(installed_key, []),
-            _get(custom, "sourcefoldername"), _get(custom, "customfilename"), _get(custom, "modname"),
-        ):
-            alias_text = str(alias or "").strip()
-            if alias_text and alias_text.casefold() not in {value.casefold() for value in name_aliases}:
-                name_aliases.append(alias_text)
-        matching_context.add_target(folder.name, (folder, ini), name_aliases=name_aliases, version=_get(general, 'version') or _get(custom, 'version'), nexus_mod_id=_get(general, 'modid', 'nexusmodid') if _get(general, 'modid', 'nexusmodid') is not None else _get(custom, 'nexusmodid', 'modid'), file_id=_get(custom, 'nexusfileid', 'fileid') or _get(general, 'fileid'), field_sources={'name': 'MO2 installed mod folder / Bridge Metadata aliases', 'version': 'MO2 [General].version or [Bridge Metadata].version', 'archive_filename': 'MO2 [General].installationFile/archive or [Bridge Metadata].archiveName', 'nexus_mod_id': 'MO2 [General].modid or [Bridge Metadata].nexusModId', 'file_id': 'MO2 [Bridge Metadata].nexusFileId or [General].fileid'}, archive_file_metadata={'fileName': _get(general, 'installationfile', 'archive', 'archivefile', 'filename') or _get(custom, 'archivename', 'installationfile', 'filename'), 'format': None, 'sizeBytes': None})
-
-    post_install_matches: dict[str, str] = {}
-    claimed_new_targets: dict[str, str] = {}
-    for source_ref, job in sorted(job_by_source.items(), key=lambda item: item[0].casefold()):
-        installed_key = str(job.get("installedMod") or "").strip()
-        source_record = source_records.get(source_ref)
-        match_status = "source_record_missing"
-        candidates: list[tuple[str, Any]] = []
-        if isinstance(source_record, dict) and installed_key:
-            strip_mod_name_version_suffix_fields(source_record)
-            candidates = matching_context.find_candidates_across_rows(
-                source_record, logger=logger, target_label="MO2 post-install targets",
-            )
-            if matching_context.last_ambiguous:
-                match_status = "ambiguous_post_install_matching"
-            elif len(candidates) == 1 and str(candidates[0][0]) == installed_key:
-                previous_source = claimed_new_targets.get(installed_key)
-                if previous_source and previous_source != source_ref:
-                    match_status = "duplicate_post_install_target_claim"
-                else:
-                    target_path = eligible_new_targets[installed_key]
-                    target_map[source_ref] = target_path
-                    selected_refs.add(source_ref)
-                    # MO2's native installer saved its own FOMOD selections.
-                    # They must not be overwritten by the source profile JSON.
-                    skip_fomod_refs.add(source_ref)
-                    installed_by_source[source_ref] = installed_key
-                    post_install_matches[source_ref] = installed_key
-                    claimed_new_targets[installed_key] = source_ref
-                    match_status = "matched_unique_configured_rows"
-            elif len(candidates) == 1:
-                match_status = "matched_different_new_target_than_install_job"
-            else:
-                match_status = "no_unique_post_install_match"
-        logger.info(
-            "Second MO2 Mod Matching pass: source_ref=%s installed_key=%s result=%s candidates=%s rows=%s",
-            source_ref, installed_key, match_status,
-            [str(key) for key, _value in candidates], matching_context.rows,
-        )
-        for item in job_results:
-            if item.get("sourceModRef") == source_ref:
-                item["targetVerified"] = match_status == "matched_unique_configured_rows"
-                item["postInstallMatch"] = match_status
-                if match_status != "matched_unique_configured_rows" and not item.get("error"):
-                    item["error"] = match_status
-                break
-
-    logger.info(
-        "Second MO2 Mod Matching pass completed: initial_matches_retained=%d completed_install_targets=%d newly_matched=%d unresolved=%d; metadata has not been written yet; FOMOD Version Matching is not rerun",
-        len(target_map) - len(post_install_matches), len(eligible_new_targets),
-        len(post_install_matches), len(eligible_new_targets) - len(post_install_matches),
-    )
     mods_placed = _place_installed_mods(
         Path(str(import_result.get("targetProfile") or "")) / "modlist.txt",
         [str(ref) for ref in plan.get("modOrder", [])], {str(ref) for ref in plan.get("disabledRefs", [])},
-        target_map, installed_by_source, logger,
+        target_map, installed_by_source, logger, plan.get("orderSeparators"),
     )
     # The target folder map is deliberately authoritative: no second matcher,
     # fuzzy name search or fallback lookup is allowed during metadata writing.
@@ -5493,20 +5477,16 @@ def finalize_mo2_archive_install_metadata(
     }
     report["postInstallModMatching"] = {
         "status": "completed",
-        "matchingRows": deepcopy(matching_context.rows),
-        "initialMatchedRefsRetained": sorted(
-            str(ref) for ref in (plan.get("onlyModRefs", []) or [])
-            if str(ref) in target_map and str(ref) not in post_install_matches
-        ),
-        "newlyInstalledRefs": sorted(job_by_source),
-        "newlyMatchedRefs": sorted(post_install_matches),
+        "initialMatchedRefsRetained": sorted(set(target_map) - set(installed_by_source)),
+        "newlyInstalledRefs": sorted(installed_by_source),
+        "newlyMatchedRefs": sorted(installed_by_source),
         "finalMatchedRefs": sorted(target_map),
         "fomodVersionMatchingRerun": False,
     }
     report["metadataApply"] = {
         "updated": int(metadata_result.get("updated", 0) or 0),
         "matchedOrPlanned": int(metadata_result.get("matchedOrPlanned", len(selected_refs)) or 0),
-        "status": "completed_after_native_installation",
+        "status": "completed_after_archive_installation",
         "targetRefs": len(target_map),
     }
     report["metadataVerification"] = {

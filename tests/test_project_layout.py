@@ -10,7 +10,7 @@ class ProjectLayoutTests(unittest.TestCase):
         root_json = sorted(path.name for path in ROOT.glob("*.json"))
         self.assertEqual(root_json, [])
         allowed_markdown = {
-            "README.md", "BUILDING.md", "CONTRIBUTING.md", "FORKING.md",
+            "README.md", "CHANGELOG.md", "BUILDING.md", "CONTRIBUTING.md", "FORKING.md",
             "NOTICE.md", "THIRD_PARTY_NOTICES.md",
         }
         root_markdown = {path.name for path in ROOT.glob("*.md")}

@@ -303,6 +303,121 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         self.assertEqual(len(mods), 2)
         self.assertEqual({entry["collectionRuleType"] for entry in entries}, {"requires", "recommends"})
 
+    def test_export_keeps_public_mod_credits_but_not_the_collection_owner(self):
+        from mo2_vortex_bridge.export_sanitization import sanitize_portable_collection_export
+        mods = self.state["persistent"]["mods"]["skyrimse"]
+        mods["vortex-mod-required"]["attributes"].update(author="Mod Author", uploader="Mod Uploader", uploaderId=7)
+        info = self.state["persistent"]["downloads"]["files"]["archive-recommended"]["modInfo"]
+        info["nexus"] = {"modInfo": {"author": "Second Author", "user": {"name": "Second Uploader"}}}
+        safe, _files, _stats = sanitize_portable_collection_export(
+            _manifest_for_collection(self.state, self.collection, None, self.logger))
+        self.assertEqual([mod["metadata"] for mod in safe["mods"]], [
+            {"author": "Mod Author", "uploader": "Mod Uploader", "uploaderId": 7},
+            {"author": "Second Author", "uploader": "Second Uploader"}])
+        self.assertNotIn("private", json.dumps(safe))
+
+    def test_only_the_uploader_id_of_a_mod_is_exported(self):
+        from mo2_vortex_bridge.export_sanitization import sanitize_portable_collection_export
+        manifest = _manifest_for_collection(self.state, self.collection, None, self.logger)
+        manifest["mods"][0]["metadata"] = {"uploader": "Up", "uploaderId": 7, "userId": 8}
+        manifest["mods"][1]["metadata"] = {"uploader": "Me", "uploaderId": 9, "collectionId": 1}
+        manifest["extensions"]["vortexCollection"]["attributes"] = {"uploaderId": 9}
+        safe, _files, _stats = sanitize_portable_collection_export(manifest)
+        self.assertEqual(safe["mods"][0]["metadata"], {"uploader": "Up", "uploaderId": 7})
+        self.assertNotIn("uploaderId", safe["mods"][1]["metadata"])
+        self.assertEqual(json.dumps(safe).count("uploaderId"), 1)
+
+    def test_uploader_id_comes_from_another_local_mod_of_the_same_uploader(self):
+        from mo2_vortex_bridge.vortex_files import known_uploader_ids
+        mods = self.state["persistent"]["mods"]["skyrimse"]
+        mods["vortex-mod-required"]["attributes"].update(uploader="meh321")
+        url = "https://www.nexusmods.com/users/2964753"
+        mods["other"] = {"id": "other", "attributes": {"uploader": "meh321", "uploaderUrl": url}}
+        manifest = _manifest_for_collection(self.state, self.collection, None, self.logger)
+        self.assertEqual(manifest["mods"][0]["metadata"]["uploaderId"], 2964753)
+        mods["third"] = {"id": "third", "attributes": {"uploader": "meh321", "uploaderId": 5}}
+        mods["own"] = {"id": "own", "type": "collection", "attributes": {"uploader": "Me", "uploaderId": 9}}
+        self.assertEqual(known_uploader_ids(self.state["persistent"]), {}, "ambiguous, and a Collection owner")
+
+    def test_uploader_link_is_completed_only_for_the_same_uploader(self):
+        from mo2_vortex_bridge.vortex_files import add_uploader_link, missing_nexus_credits, public_mod_credits
+        row = {"modInfo": {"nexus": {"ids": {"modId": 5}, "modInfo": {
+            "author": "A", "uploaded_by": "Up", "user": {"name": "Up", "member_id": 7}}}}}
+        self.assertEqual(public_mod_credits({"uploader": "Other"}, row), {"author": "A", "uploader": "Other"})
+        self.assertEqual(missing_nexus_credits(row, {"uploader": "Up"}), {
+            "user": {"id": 7}, "uploaded_users_profile_url": "https://www.nexusmods.com/users/7"})
+        del row["modInfo"]["nexus"]["modInfo"]["user"]["member_id"]
+        self.assertEqual(missing_nexus_credits(row, {"uploader": "Other", "uploaderId": 8}), {})
+        attributes = {"uploader": "Up", "uploaderId": 7}
+        add_uploader_link(attributes)
+        self.assertEqual(attributes["uploaderUrl"], "https://www.nexusmods.com/users/7")
+
+    def test_credits_come_from_local_data_and_replace_nothing(self):
+        from mo2_vortex_bridge.vortex_files import (
+            _safe_vortex_download_metadata, missing_nexus_credits, public_mod_credits)
+        row = {"modInfo": {"meta": {"details": {"author": "Mod Author", "modId": "5"}},
+                           "nexus": {"ids": {"modId": 5}}}}
+        self.assertEqual(public_mod_credits({"author": "Anonymous"}, row), {"author": "Mod Author"})
+        self.assertEqual(_safe_vortex_download_metadata(row)["modInfo"]["meta"]["details"]["author"], "Mod Author")
+        both = {"author": "Mod Author", "uploader": "Up"}
+        self.assertEqual(missing_nexus_credits(row, {"author": "Mod Author"}, "5"), {"author": "Mod Author"})
+        self.assertEqual(missing_nexus_credits(row, both, 6), {}, "another mod")
+        self.assertEqual(missing_nexus_credits({"modInfo": {"meta": {}}}, both), {}, "not a Nexus download")
+        row["modInfo"]["nexus"]["modInfo"] = {"author": "Kept", "uploaded_by": "Kept too", "user": {"name": "Kept too"}}
+        self.assertEqual(missing_nexus_credits(row, both), {})
+
+    def test_export_writes_the_category_names_that_vortex_expects(self):
+        self.state["persistent"]["categories"] = {"skyrimse": {"51": {"name": "Animation", "order": 1}}}
+        mods = self.state["persistent"]["mods"]["skyrimse"]
+        mods["vortex-mod-required"]["attributes"]["category"] = "51,1704"
+        mods["vortex-mod-recommended"]["attributes"]["category"] = 99
+        manifest = _manifest_for_collection(self.state, self.collection, None, self.logger)
+        native = manifest["extensions"]["vortexCollection"]["nativeCollection"]["mods"]
+        self.assertEqual([mod["details"] for mod in native], [{"type": "", "category": "Animation"}, {"type": ""}])
+        self.assertEqual([mod["categories"][0]["name"] for mod in manifest["mods"]], ["Animation", None])
+
+    def test_category_name(self):
+        from mo2_vortex_bridge.vortex_files import vortex_category_name
+        catalog = {"26": {"name": "Body"}, "own1": {"name": "Mine"}}
+        self.assertEqual([vortex_category_name(value, catalog) for value in
+                          (26, "26,1704", "own1", "Bug Fixes", "Models, Textures", 7, "7,8", None, {}, "")],
+                         ["Body", "Body", "Mine", "Bug Fixes", "Models, Textures", "", "", "", "", ""])
+
+    def test_version_match_is_one_exact_version(self):
+        from mo2_vortex_bridge.collection_transfer import _exact_version_match
+        self.assertEqual([_exact_version_match(value) for value in 
+                          ("1.1", "13", "Final", "5.8a", "1.2.3", "v1.2.3-b", "*", "1.x", ">=2", "", None)],
+                         ["1.1", "13", "Final", "5.8a", "1.2.3", "1.2.3-b", None, None, None, None, None])
+
+    def test_nexus_source_of_a_member_is_complete_or_left_out(self):
+        """Vortex repeats its Nexus query forever for a file without a game or a file ID."""
+        from mo2_vortex_bridge.collection_transfer import _complete_member_reference
+
+        def completed(**repo):
+            reference = {"repo": {"repository": "nexus", **repo}}
+            _complete_member_reference(reference, "skyrimspecialedition")
+            return reference.get("repo")
+
+        self.assertEqual(completed(modId="1", fileId="2")["gameId"], "skyrimspecialedition")
+        self.assertEqual(completed(modId="1", fileId="2", gameId="skyrim")["gameId"], "skyrim")
+        self.assertIsNone(completed(modId="1"))
+        self.assertIsNone(completed(modId="1", fileId="0"))
+        download = {"game": ["skyrimse"], "modInfo": {
+            "source": "nexus", "nexus": {"ids": {"modId": 1, "fileId": 2}}, "meta": {"domainName": "skyrim"}}}
+        self.assertEqual(_vortex_reference_for_download(download, "a", "skyrimse", "x")["repo"]["gameId"], "skyrim")
+
+    def test_download_from_another_website_is_found_by_its_hash(self):
+        """Vortex never compares the hash if there is a repo, or fileMD5 if any version is allowed."""
+        for source in ("unknown", "website"):
+            download = {"game": ["skyrimse"], "localPath": "Mod v1.7z", "fileMD5": "ab" * 16,
+                        "modInfo": {"source": source, "meta": {}}}
+            reference = _vortex_reference_for_download(download, "a", "skyrimse", "x", {"versionMatch": "1.0"})
+            self.assertNotIn("repo", reference)
+            self.assertNotIn("md5Hint", reference)
+            self.assertEqual(reference["fileMD5"], "ab" * 16)
+            reference = _vortex_reference_for_download(download, "a", "skyrimse", "x", {"versionMatch": "*"})
+            self.assertEqual(reference["md5Hint"], "ab" * 16)
+
     def test_synthesized_vortex_reference_uses_canonical_download_identity(self):
         download = self.state["persistent"]["downloads"]["files"]["archive-required"]
         reference = _vortex_reference_for_download(
@@ -310,7 +425,8 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         )
         self.assertNotIn("id", reference)
         self.assertEqual(reference["archiveId"], "target-archive-id")
-        self.assertEqual(reference["repo"], {"repository": "nexus", "modId": "100", "fileId": "101"})
+        self.assertEqual(reference["repo"], {
+            "repository": "nexus", "modId": "100", "fileId": "101", "gameId": "skyrimspecialedition"})
         self.assertEqual(reference["fileMD5"], "md5-required")
         self.assertEqual(reference["gameId"], "skyrimse")
         self.assertEqual(reference["logicalFileName"], "required-mod.zip")
@@ -344,7 +460,8 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             },
         )
         self.assertNotIn("id", reference)
-        self.assertEqual(reference["repo"], {"repository": "nexus", "modId": "100", "fileId": "101"})
+        self.assertEqual(reference["repo"], {
+            "repository": "nexus", "modId": "100", "fileId": "101", "gameId": "skyrimspecialedition"})
         self.assertEqual(reference["fileMD5"], "md5-required")
         self.assertEqual(reference["gameId"], "skyrimse")
         self.assertEqual(reference["logicalFileName"], "required-mod.zip")
@@ -489,6 +606,48 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
         self.assertIn("patches", vortex_ext["installSpec"])
 
 
+    def test_other_homepage_of_a_nexus_mod_is_exported(self):
+        attributes = self.state["persistent"]["mods"]["skyrimse"]["vortex-mod-required"]["attributes"]
+        self.state["persistent"]["profiles"] = {"profile-1": {
+            "id": "profile-1", "gameId": "skyrimse", "name": "Source Profile",
+            "modState": {"vortex-mod-required": {"enabled": True}}}}
+        attributes.update(modId=100, fileId=101, source="nexus", homepage="https://example.org/mod")
+        with tempfile.TemporaryDirectory(prefix="mvtb-collection-test-") as temporary:
+            output = Path(temporary) / "collection.json"
+            export_vortex_profile_as_collection_bundle(self.state, "skyrimse", "profile-1", output, self.logger)
+            source = read_bundle_contents(output)[0]["mods"][0]["source"]
+        self.assertEqual((source["kind"], source["url"]), ("nexus", "https://example.org/mod"))
+
+    def test_website_entered_for_a_mod_wins_over_its_nexus_ids(self):
+        from mo2_vortex_bridge.archive_preflight import build_archive_preflight_plan
+
+        page = "https://www.patreon.com/posts/example-1"
+        attributes = self.state["persistent"]["mods"]["skyrimse"]["vortex-mod-required"]["attributes"]
+        attributes.update(modId=100, fileId=101, url=page,
+                          homepage="https://www.nexusmods.com/skyrimspecialedition/mods/100/")
+        self.state["persistent"]["profiles"] = {"profile-1": {
+            "id": "profile-1", "gameId": "skyrimse", "name": "Source Profile",
+            "modState": {"vortex-mod-required": {"enabled": True}}}}
+        for source, expected, native in (("website", page, "browse"), ("nexus", None, "nexus")):
+            attributes["source"] = source
+            with tempfile.TemporaryDirectory(prefix="mvtb-collection-test-") as temporary:
+                output = Path(temporary) / "collection.json"
+                export_vortex_profile_as_collection_bundle(self.state, "skyrimse", "profile-1", output, self.logger)
+                manifest, _members = read_bundle_contents(output)
+            record = manifest["mods"][0]
+            self.assertEqual(str(record["identifiers"]["nexusModId"]), "100")
+            self.assertEqual(record["source"].get("url"), expected)
+            plan = build_archive_preflight_plan([{
+                "modRef": "m", "name": "M", "nexusModId": 100, "nexusFileId": 101,
+                "sourceUrl": record["source"].get("url"), "sourceKind": record["source"]["kind"],
+                "queueJob": {"jobId": "1", "nexusModId": 100, "nexusFileId": 101},
+            }], target_manager="Vortex", game_domain="skyrimse")
+            self.assertEqual(plan["categories"]["downloadRequired"][0]["modPageUrl"],
+                             expected or "https://www.nexusmods.com/skyrimspecialedition/mods/100")
+            members = manifest["extensions"]["vortexCollection"].get("nativeCollection", {}).get("mods", [])
+            self.assertEqual([item["source"]["type"] for item in members], [native])
+            self.assertEqual(members[0]["source"].get("url"), expected)
+
     def test_vortex_collection_profile_import_preserves_exact_source_plugin_activation(self):
         """The Collection route must activate only plugins marked active in the exported Vortex profile."""
         self.state["persistent"]["profiles"] = {
@@ -573,6 +732,31 @@ class CollectionRuleRoundTripTests(unittest.TestCase):
             self.assertTrue((mo2 / "mods").is_dir())
             self.assertFalse((mo2 / "mods" / "DLCs and CC_separator").exists())
             self.assertTrue(result["status"].startswith("created"))
+
+            # Cancelling a later import leaves nothing of it behind, even while
+            # another program has a file of the instance open.
+            from mo2_vortex_bridge.backup_manager import create_manager_backup, restore_manager_backup
+            from mo2_vortex_bridge.transfer import rollback_created_mo2_mod_folders
+            (mo2 / "logs").mkdir()
+            with (mo2 / "logs" / "mo_interface.log").open("w", encoding="utf-8") as open_log:
+                open_log.write("kept")
+                open_log.flush()
+                before = sorted(path.relative_to(mo2) for path in mo2.rglob("*"))
+                backup = create_manager_backup(
+                    "MO2", mo2, output_path=root / "before.mvtbackup", include_mod_files=False,
+                    include_downloads=False, logger=self.logger,
+                )
+                created: list[str] = []
+                import_bundle_to_mo2_profile(
+                    bundle, mo2, "Cancelled", self.logger, include_mod_files=False, auto_root_injector=False,
+                    matching_rows=[["name", "version"]], created_mod_folders=created,
+                    selection={"profile_membership": True, "plugin_order": True, "requires_separators": True},
+                )
+                self.assertIn("DLCs and CC_separator", [Path(path).name for path in created])
+                self.assertTrue((mo2 / "profiles" / "Cancelled").is_dir())
+                restore_manager_backup(backup["path"], self.logger, create_safety_backup=False)
+                rollback_created_mo2_mod_folders(created, mo2, self.logger)
+                self.assertEqual(sorted(path.relative_to(mo2) for path in mo2.rglob("*")), before)
 
     def test_vortex_profile_can_export_to_profile_data_json_for_any_import_target(self):
         self.state["persistent"]["profiles"] = {

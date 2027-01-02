@@ -27,8 +27,10 @@ from .desktop_export import export_vortex_profile
 from .logging_setup import (
     attach_mod_matching_log_handler, create_deferred_scan_logger,
     finish_deferred_scan_logger, finish_run, start_run, write_summary,
-    gui_log_preview, mod_tools_notice, no_effect_notice,
+    gui_log_preview,
 )
+from .completion_window import completion_segments, finished_with_issues, show_completion_window
+from .user_notifications import USER_NOTIFICATION, USER_NOTIFICATION_NAME, log_level_tag, user_note
 from .selection import DEFAULT_SELECTION, SELECTION_UI_GROUPS
 from .privacy import redact_sensitive_text
 from .profile_data import profile_data_metadata
@@ -75,6 +77,7 @@ from .vortex_direct import (
     _resolve_vortex_game_id,
 )
 from .gui import QueueLogHandler, format_source_profile_counts
+from .profile_summary import mo2_profile_labels
 from .manager_dialogs import (
     confirm_and_close_running_mod_managers, close_manager_from_guard_error,
     required_managers_for_transfer, request_manager_close_async,
@@ -432,35 +435,23 @@ def _resolve_exclusive_mod_file_modes(
 def _should_offer_target_manager_launch(
     source_manager: str, target_manager: str, result: dict[str, Any] | None = None,
 ) -> bool:
-    """Offer an explicit launch prompt after a successful cross-manager transfer.
+    """Return whether the user is asked to start the destination manager.
 
-    Both MO2 and Vortex destinations require user confirmation. Prepared
-    handoff packages are not completed imports and must never trigger the prompt.
+    The question comes after every transfer or import that wrote into MO2 or
+    Vortex, also between two instances of the same manager. A prepared handoff
+    package has not been imported yet, so there is nothing to look at.
     """
-    source = str(source_manager or "").strip().casefold()
-    target = str(target_manager or "").strip().casefold()
-    if source not in {"mo2", "vortex"} or target not in {"mo2", "vortex"} or source == target:
+    if str(target_manager or "").strip().casefold() not in {"mo2", "vortex"}:
         return False
     if result is None:
         return True
     if not isinstance(result, dict):
         return False
-
-    operation = str(result.get("operation") or "").strip().casefold()
-    status = str(result.get("status") or "").strip().casefold()
-    transfer_status = str(result.get("transferStatus") or "").strip().casefold()
-    if operation in {"handoff_prepared", "vortex_handoff", "prepare_vortex_handoff"} or status in {
-        "handoff_prepared", "handoff_prepared_with_missing_archives",
-    }:
+    if "handoff" in str(result.get("operation") or "").casefold():
         return False
-    unsuccessful = {"failed", "error", "cancelled", "canceled", "rolled_back"}
-    if status in unsuccessful or transfer_status in unsuccessful:
-        return False
-
-    successful_statuses = {
-        "created", "created_with_warnings", "success", "completed", "completed_with_warnings",
-    }
-    return status in successful_statuses or transfer_status in successful_statuses
+    unsuccessful = ("handoff", "failed", "error", "cancelled", "canceled", "rolled_back")
+    return not any(str(result.get(key) or "").strip().casefold().startswith(unsuccessful)
+                   for key in ("status", "transferStatus"))
 
 
 def _target_manager_launch_label(target_manager: str) -> str:
@@ -921,148 +912,6 @@ def _collect_transfer_issue_rows(
 
 
 
-def _read_logged_transfer_issues(log_dir: str | Path) -> tuple[list[str], list[str]]:
-    """Read finalized WARNING and ERROR/CRITICAL records from summary.log.
-
-    The transfer result object does not necessarily contain warnings emitted by
-    source readers (for example Vortex CLI/GraphQL lookups). The per-run summary
-    log is the authoritative issue stream for the completion UI.
-    """
-    summary_path = Path(log_dir) / "summary.log"
-    warnings: list[str] = []
-    errors: list[str] = []
-    seen_warnings: set[str] = set()
-    seen_errors: set[str] = set()
-    try:
-        lines = summary_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return warnings, errors
-
-    pattern = re.compile(
-        r"^\S+\s+(WARNING|ERROR|CRITICAL)\s+\[[^]]+\]\s+\[part=[^]]+\]\s+(.*)$"
-    )
-    for line in lines:
-        match = pattern.match(line.strip())
-        if not match:
-            continue
-        severity, message = match.group(1), match.group(2).strip()
-        if not message:
-            continue
-        if severity == "WARNING":
-            if message.casefold() not in seen_warnings:
-                seen_warnings.add(message.casefold())
-                warnings.append(message)
-        else:
-            if message.casefold() not in seen_errors:
-                seen_errors.add(message.casefold())
-                errors.append(message)
-    return warnings, errors
-
-
-def _format_profile_transfer_report(
-    result: dict[str, Any], log_dir: str | Path, operation_label: str,
-    *, direction: str | None = None, information: str = "",
-) -> str:
-    """Build the consistent, copyable completion report shown after a transfer."""
-    destination = str(
-        result.get("targetProfile") or result.get("output") or result.get("targetUserData") or "(see logs)"
-    )
-
-    matched_value = result.get("matchedMods")
-    if isinstance(matched_value, int) and not isinstance(matched_value, bool):
-        matched_count = max(0, matched_value)
-    elif isinstance(matched_value, (list, tuple, set, dict)):
-        matched_count = len(matched_value)
-    else:
-        fallback_matched = result.get("modsInProfile", result.get("sourceActiveMods", 0))
-        try:
-            matched_count = max(0, int(fallback_matched or 0))
-        except (TypeError, ValueError):
-            matched_count = 0
-
-    unmatched_value = result.get("unmatchedMods", [])
-    if isinstance(unmatched_value, int) and not isinstance(unmatched_value, bool):
-        unmatched_count = max(0, unmatched_value)
-    elif isinstance(unmatched_value, (list, tuple, set, dict)):
-        unmatched_count = len(unmatched_value)
-    else:
-        unmatched_count = 1 if unmatched_value else 0
-
-    def clean_messages(value: Any) -> list[str]:
-        if isinstance(value, str):
-            values = [value]
-        elif isinstance(value, (list, tuple, set)):
-            values = list(value)
-        else:
-            values = []
-        return list(dict.fromkeys(str(item).strip() for item in values if str(item).strip()))
-
-    warnings = clean_messages(result.get("transferWarningMessages"))
-    if not warnings:
-        warnings = clean_messages(result.get("warnings"))
-    errors = clean_messages(result.get("errors"))
-    for key in ("errorMessages", "transferErrors"):
-        errors.extend(item for item in clean_messages(result.get(key)) if item not in errors)
-    # summary.log is the authoritative WARNING/ERROR/CRITICAL stream. Source
-    # readers can emit warnings directly through logging without adding them
-    # to result["warnings"], so merge the finalized log into both report lists.
-    logged_warnings, logged_errors = _read_logged_transfer_issues(log_dir)
-    warnings.extend(item for item in logged_warnings if item not in warnings)
-    errors.extend(item for item in logged_errors if item not in errors)
-
-    notice = str(result.get("profileOrderEnforcementNotice") or "").strip()
-    notices = [text for text in (f"- {notice}" if notice else "", information) if text]
-    notice_text = "Information:\n" + "\n".join(notices) + "\n\n" if notices else ""
-    warning_text = "\n".join(f"- {item}" for item in warnings) if warnings else "none"
-    error_text = "\n".join(f"- {item}" for item in errors) if errors else "none"
-
-    archive_check = result.get("mo2DownloadArchiveVerification")
-    archive_lines: list[str] = []
-    if isinstance(archive_check, dict):
-        if not archive_check.get("enabled"):
-            archive_lines.append("Not performed (archive metadata was excluded by the transfer selection).")
-        else:
-            archive_lines.extend([
-                f"Status: {archive_check.get('status') or 'not available'}",
-                f"Download directory: {archive_check.get('downloadDirectory') or '(not resolved)'}",
-                f"Mods checked: {int(archive_check.get('checkedMods', 0) or 0)}",
-                f"With archive reference: {int(archive_check.get('modsWithArchiveReference', 0) or 0)}",
-                f"Without archive reference (not applicable): {int(archive_check.get('noArchiveReference', 0) or 0)}",
-                f"Verified Installed + linked: {int(archive_check.get('linkedModsVerified', 0) or 0)}",
-                f"Archive contents additionally verified: {int(archive_check.get('archiveContentVerifiedCount', 0) or 0)}",
-                f"Filename-only links (source bytes unavailable): {int(archive_check.get('filenameOnlyVerifiedCount', 0) or 0)}",
-                f"Links repaired: {int(archive_check.get('linksRepaired', 0) or 0)}",
-                f"Vortex archives copied: {int(archive_check.get('archivesCopied', 0) or 0)}",
-                f"Download .meta files created/repaired: {int(archive_check.get('downloadSidecarsCreated', 0) or 0)}/{int(archive_check.get('downloadSidecarsRepaired', 0) or 0)}",
-                f"Already Installed: {int(archive_check.get('alreadyInstalled', 0) or 0)}",
-                f"Unresolved: {len(archive_check.get('unresolved') or [])}",
-            ])
-            for item in (archive_check.get("unresolved") or []):
-                if isinstance(item, dict):
-                    label = item.get("targetMod") or item.get("sourceMod") or item.get("modRef") or "(unknown mod)"
-                    detail = item.get("detail") or item.get("expectedArchive") or ""
-                    archive_lines.append(f"  - {label}: {item.get('status') or 'unresolved'}{f' ({detail})' if detail else ''}")
-    else:
-        archive_lines.append("No MO2 download/archive verification data in this result.")
-    archive_text = "\n".join(archive_lines)
-
-    direction_line = f"Direction: {direction}\n" if direction else ""
-    report = (
-        "Profile transfer prepared\n\n"
-        f"Operation: {operation_label}\n"
-        f"{direction_line}\n"
-        f"Destination: {destination}\n"
-        f"Matched mods: {matched_count}\n"
-        f"Unmatched mods: {unmatched_count}\n\n"
-        f"MO2 download status / archive links:\n{archive_text}\n\n"
-        f"{notice_text}"
-        f"Warnings:\n{warning_text}\n\n"
-        f"Errors:\n{error_text}\n\n"
-        f"Logs:\n{log_dir}"
-    )
-    return redact_sensitive_text(report)
-
-
 def _collect_transfer_warning_messages(result: dict[str, Any]) -> list[str]:
     """Return non-mod-specific warnings for the completion details window."""
     messages: list[str] = []
@@ -1078,10 +927,6 @@ def _collect_transfer_warning_messages(result: dict[str, Any]) -> list[str]:
         ("hiddenMO2FilesExcluded", "MO2 hidden files excluded"),
         ("skippedReparsePoints", "Reparse points skipped"),
         ("unrepresentedConflictPairs", "Existing-mod conflict pairs not represented"),
-        ("modsSkippedNoFileTransfer", "Mod/profile entries skipped (see detailed log entries for the reason)"),
-        ("archiveFilesMissingOrUnverified", "Missing-import-data"),
-        ("archiveDownloadRowsQueued", "Queued Vortex archive placeholders created (archive bytes unavailable)"),
-        ("archiveDownloadRowsInvalid", "Existing Vortex download rows found incomplete/invalid and handled"),
     )
     for key, label in count_messages:
         try:
@@ -1148,6 +993,66 @@ def _build_target_manager_launch_spec(
         return command, executable.parent
 
     raise ValueError(f"Unsupported target mod manager: {target_manager}")
+
+
+def launch_target_manager(panel: Any, options: dict[str, Any], result: dict[str, Any]) -> None:
+    """Open the destination manager after completion without changing Vortex profile selection."""
+    target_manager = str(options.get("target_manager") or "")
+    if target_manager.strip().casefold() == "vortex":
+        try:
+            running = find_running_mod_managers()
+        except DirectVortexMigrationError as exc:
+            panel._append_log(
+                _tr_source("Vortex was not started because its process state could not be verified: {error}", error=exc),
+                logging.WARNING,
+            )
+            return
+        if "Vortex" in running:
+            panel._append_log(
+                _tr_source("Vortex is already running. A second launch was skipped to avoid a single-instance/LOCK error. The imported profile was not selected automatically."),
+                logging.WARNING,
+            )
+            return
+    command, working_directory = _build_target_manager_launch_spec(
+        target_manager,
+        options.get("target_path") or "",
+        str(options.get("target_profile") or ""),
+        vortex_executable=options.get("vortex_executable"),
+        game_id=(
+            str(options.get("source_game") or options.get("vortex_game_id") or options.get("game_domain") or "")
+            if options.get("source_manager") == "Vortex"
+            else str(options.get("vortex_game_id") or options.get("game_domain") or "")
+        ) or None,
+        result=result,
+    )
+    subprocess.Popen(
+        command,
+        cwd=str(working_directory),
+        close_fds=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    panel._append_log(
+        _tr_source("Started destination manager {manager}: {command}", manager=target_manager, command=" ".join(command))
+    )
+
+
+def offer_target_manager_launch(panel: Any, prompt_key: str, options: dict[str, Any], result: dict[str, Any] | None) -> None:
+    """Ask after a successful run whether the destination manager is started."""
+    target_manager = str(options.get("target_manager") or "").strip()
+    if not _should_offer_target_manager_launch(str(options.get("source_manager") or ""), target_manager, result):
+        return
+    if not panel._show_centered_confirmation(
+        panel._t("launch_manager_title"),
+        panel._t(prompt_key).format(manager=_target_manager_launch_label(target_manager)),
+        panel._t("launch_manager_yes"),
+        panel._t("launch_manager_no"),
+    ):
+        return
+    try:
+        launch_target_manager(panel, options, result or {})
+    except (OSError, ValueError, DirectVortexMigrationError) as exc:
+        panel._append_log(_tr_source("Could not start target manager: {error}", error=exc), logging.ERROR)
+        messagebox.showerror(panel._t("transfer_launch_error_title"), str(exc), parent=panel)
 
 
 class ProfileTransferDialog(ttk.Frame):
@@ -1375,9 +1280,8 @@ class ProfileTransferDialog(ttk.Frame):
         enabled = available and bool(self.archive_file_installer_var.get())
         checkbox = getattr(self, "fomod_archive_file_installer_mode_check", None)
         if checkbox is not None:
-            # Both managers use their native installer. When enabled, saved
-            # selections are supplied to Vortex's native install API or the
-            # MO2 plugin; otherwise the manager presents its normal FOMOD UI.
+            # When enabled, the Toolkit installs with the saved selections;
+            # otherwise it asks for every FOMOD choice.
             fomod_selected = bool(self.transfer_selection_vars["fomod"].get())
             checkbox.configure(state="normal" if enabled and fomod_selected else "disabled")
 
@@ -1499,6 +1403,7 @@ class ProfileTransferDialog(ttk.Frame):
         if self.status_var.get() == getattr(self, "_direction_scan_hint_text", ""):
             self.status_var.set(translated_hint)
         self._direction_scan_hint_text = translated_hint
+        self._translate_source_profiles()
         self._render_matching_rows()
 
     def _direction(self) -> tuple[str, str]:
@@ -1864,6 +1769,7 @@ class ProfileTransferDialog(ttk.Frame):
         scroll.pack(side="right", fill="y")
         self.log_text.tag_configure("ERROR", foreground="#b00020")
         self.log_text.tag_configure("WARNING", foreground="#9a6500")
+        self.log_text.tag_configure(USER_NOTIFICATION_NAME, foreground="#0b5cad")
 
     def _build_order_rule_storage_choice(self, parent: Any, row: int) -> None:
         """Create the global/profile choice; it is placed only when Vortex supports both."""
@@ -2578,7 +2484,7 @@ class ProfileTransferDialog(ttk.Frame):
                 else:
                     snapshot = discover_vortex_state_file(source_path, logger=logger)
                     state = load_vortex_state(snapshot, logger)
-                    logger.warning(
+                    logger.info(
                         "No live state.v2 database was available in the selected Vortex source folder; "
                         "the newest available JSON state snapshot is being used instead."
                     )
@@ -2629,6 +2535,27 @@ class ProfileTransferDialog(ttk.Frame):
         active_id = summary.get("activeProfileId")
         chosen = next((x for x in options if self.source_profiles[x] == active_id), options[0] if options else "")
         self.source_profile_var.set(chosen)
+
+    def _populate_mo2_profiles(self) -> list[str]:
+        """List the MO2 profiles with the same mod counts as Vortex profiles."""
+        self.source_profiles = mo2_profile_labels(self.mo2_info["profiles"], self._t)
+        labels = list(self.source_profiles)
+        self.profile_combo["values"] = labels
+        self.source_profile_var.set(labels[0] if labels else "")
+        return labels
+
+    def _translate_source_profiles(self) -> None:
+        """Write the mod counts in the new language and keep the selected profile."""
+        scan, selected = self.source_scan, self._profile_id()
+        if not scan or not self.source_profiles:
+            return
+        if scan.get("manager") == "vortex":
+            self._refresh_vortex_profiles(scan["summary"])
+        else:
+            self._populate_mo2_profiles()
+        label = next((label for label, value in self.source_profiles.items() if value == selected), None)
+        if label is not None:
+            self.source_profile_var.set(label)
 
     def _on_game_changed(self, _event: Any = None) -> None:
         if self.source_scan and self.source_scan.get("manager") == "vortex":
@@ -3417,7 +3344,15 @@ class ProfileTransferDialog(ttk.Frame):
             self.messages.put(("archive_preflight_request", deepcopy(plan), event, response))
             # The main-thread dialog supplies the decision; no Tk calls happen in this worker.
             event.wait()
+            plan.update(response.get("plan") or {})
             return bool(response.get("accepted", False))
+
+        def request_fomod_choice(job: dict[str, Any], wizard: Any) -> Any:
+            event = threading.Event()
+            response: dict[str, Any] = {"answers": None}
+            self.messages.put(("fomod_choice_request", job, wizard, event, response))
+            event.wait()
+            return response["answers"]
 
         def request_fomod_enrichment(plan: dict[str, Any]) -> str:
             event = threading.Event()
@@ -3427,12 +3362,24 @@ class ProfileTransferDialog(ttk.Frame):
             event.wait()
             return str(response.get("decision") or "cancel")
 
+        def confirm_inactive_plugins(report: dict[str, Any] | None) -> None:
+            if report is None:
+                return
+            event = threading.Event()
+            response: dict[str, Any] = {"accepted": False}
+            self.messages.put(("inactive_plugins_request", report, event, response))
+            event.wait()
+            if not response["accepted"]:
+                raise OperationCancelled("The transfer was cancelled because plugins are not active in the source profile.")
+
         def request_mo2_fomod_plus_notice(diagnostics: dict[str, Any]) -> None:
             if not isinstance(diagnostics, dict) or not diagnostics.get("notificationRequired"):
                 return
             event = threading.Event()
             self.messages.put(("mo2_fomod_plus_notice", deepcopy(diagnostics), event))
             event.wait()
+
+        from .plugin_activation import inactive_mo2_plugins, inactive_vortex_plugins
 
         status = "success"
         completion_message: tuple[Any, ...] | None = None
@@ -3445,7 +3392,7 @@ class ProfileTransferDialog(ttk.Frame):
         rollback_restored = False
         rollback_failed = False
         mutation_started = False
-        created_mo2_mod_folders: list[str] = []
+        created_mod_folders: list[str] = []
         source_game_root: Path | None = None
         try:
             stage = "early manager process preflight"
@@ -3608,6 +3555,10 @@ class ProfileTransferDialog(ttk.Frame):
                 source_mods_root: Path | None = None
                 if source_manager == "MO2":
                     source_mods_root = Path(mo2_instance_paths(source_path)["mods"])
+                    if transfer_selection.get("plugin_order", True):
+                        confirm_inactive_plugins(inactive_mo2_plugins(
+                            Path(mo2_instance_paths(source_path)["profiles"]) / str(source_profile), source_mods_root,
+                            options["game_domain"], context.logger))
                     source_export_result = export_mo2_bundle(
                         source_path, source_profile, options["game_domain"], bundle_path,
                         context.logger, options["downloads_dir"],
@@ -3720,9 +3671,10 @@ class ProfileTransferDialog(ttk.Frame):
                                 )
                             snapshot = discover_vortex_state_file(source_path, logger=context.logger)
                             state = load_vortex_state(snapshot, context.logger)
-                        context.logger.warning(
+                        context.logger.info(
                             "No live state.v2 database was available in the selected Vortex source folder; "
-                            "the available JSON state snapshot is being used and may be older than the live profile."
+                            "the available JSON state snapshot is being used and may be older than the live profile.",
+                            extra=user_note("user_note_old_state")
                         )
                     source_game_root = resolve_vortex_game_root(state, str(options.get("source_game") or ""))
                     if source_game_root:
@@ -3732,6 +3684,9 @@ class ProfileTransferDialog(ttk.Frame):
                         state, source_path, str(options.get("source_game") or options.get("vortex_game_id") or "skyrimse")
                     )
                     context.logger.info("Resolved Vortex source mod staging directory: %s", source_mods_root)
+                    if transfer_selection.get("plugin_order", True):
+                        confirm_inactive_plugins(inactive_vortex_plugins(
+                            state, source_path, options["source_game"], source_profile, context.logger))
                     stage = "export active Vortex profile"
                     # The exporter gathers matching metadata, dependency and
                     # FOMOD data, and optional local archive paths in one pass
@@ -3808,6 +3763,14 @@ class ProfileTransferDialog(ttk.Frame):
                         # in-memory manifest and sidecars.
                         inspect_bundle(bundle_path, logger=context.logger)
                     context.logger.info("Auto Root Injector scan: %d root mod(s) detected", root_mod_count)
+                def report_archive_progress(current: int, total: int, current_mod: str) -> None:
+                    emit_profile_progress(
+                        phase_percent(current, total, "archive_install"),
+                        f"{_tr_source('Installing mods from their archives')}: {current_mod}", "archive_install",
+                        counter={"phase": "archive_install", "kind": "archives", "current": current, "total": total},
+                        force=True,
+                    )
+
                 if target_manager == "MO2":
                     stage = f"import {source_manager} profile into MO2"
                     check_cancelled()
@@ -3826,59 +3789,30 @@ class ProfileTransferDialog(ttk.Frame):
                                                          bundle_data=bundle_data,
                                                          source_archive_paths=archive_paths,
                                                          source_archive_conflicts=archive_path_conflicts,
+                                                         source_download_directory=(
+                                                             options.get("downloads_dir") if source_manager == "MO2" else None),
                                                          cancel_check=check_cancelled,
-                                                         created_mod_folders=created_mo2_mod_folders,
+                                                         created_mod_folders=created_mod_folders,
                                                          fomod_version_matching=bool(options.get("fomod_version_matching", True)),
                                                          archive_file_installer=bool(options.get("archive_file_installer", False)),
                                                          fomod_archive_file_installer_mode=bool(options.get("fomod_archive_file_installer_mode", True)))
                     archive_plan = result.get("archivePreflightPlan")
                     if isinstance(archive_plan, dict) and archive_plan.get("enabled"):
                         if not request_archive_preflight(archive_plan):
-                            queue_path = result.get("archiveInstallQueuePath")
-                            if queue_path:
-                                try:
-                                    Path(queue_path).unlink(missing_ok=True)
-                                except OSError:
-                                    context.logger.warning("Could not remove the unstarted MO2 archive queue after preflight cancellation: %s", queue_path)
                             raise OperationCancelled("Archive file Installer preflight was cancelled by the user.")
                     if int(result.get("archiveInstallQueue", 0) or 0) > 0:
-                        from .mo2_archive_installer import (
-                            launch_mo2_archive_queue, wait_for_mo2_archive_queue,
-                            wait_for_mo2_to_close,
-                        )
+                        from .archive_installer import Mo2Target, install_archives
+                        from .download_watch import with_downloaded_archives
                         from .transfer import finalize_mo2_archive_install_metadata
 
-                        def report_mo2_archive_progress(current: int, total: int, current_mod: str) -> None:
-                            percent = phase_percent(current, total, "archive_install")
-                            emit_profile_progress(
-                                percent,
-                                f"MO2 native archive installation: {current}/{total} {current_mod}".strip(),
-                                "archive_install",
-                                counter={"phase": "archive_install", "kind": "archives", "current": current, "total": total},
-                                force=True,
-                            )
-
-                        queue_path = result.get("archiveInstallQueuePath")
-                        if not queue_path:
-                            raise RuntimeError("MO2 reported queued archive jobs without a queue file path.")
-                        process = launch_mo2_archive_queue(target_path, target_profile, context.logger)
-                        queue_result = wait_for_mo2_archive_queue(
-                            queue_path, process, context.logger,
-                            cancel_check=check_cancelled,
-                            progress_callback=report_mo2_archive_progress,
+                        stage = "install mods from their archives into MO2"
+                        queue_result = install_archives(
+                            with_downloaded_archives(result, context.logger), Mo2Target(target_path, bundle_data[0], context.logger),
+                            bundle_data[0], context.logger, package_files=bundle_data[1], ask_fomod=request_fomod_choice,
+                            created_folders=created_mod_folders, cancel_check=check_cancelled,
+                            source_mods_root=source_mods_root,
+                            progress_callback=report_archive_progress,
                         )
-                        wait_for_mo2_to_close(
-                            process, context.logger,
-                            progress_callback=lambda text: emit_profile_progress(
-                                phase_percent(1, 1, "archive_install"), text, "archive_install_close",
-                                counter={"phase": "archive_install", "kind": "archives", "current": len([j for j in queue_result.get("jobs", []) if j.get("status") == "completed"]), "total": len(queue_result.get("jobs", []))},
-                                force=True,
-                            ),
-                        )
-                        # If the user cancelled while an installer dialog was
-                        # active, queued jobs are stopped by the MO2 plugin. Do
-                        # not write source metadata after that cancellation.
-                        check_cancelled()
                         progress_state["mods_step"] = "metadata_apply"
                         emit_profile_progress(
                             phase_percent(0, 0, "metadata_apply"),
@@ -3932,42 +3866,20 @@ class ProfileTransferDialog(ttk.Frame):
                                 archive_plan = result.get("archivePreflightPlan")
                                 if isinstance(archive_plan, dict) and archive_plan.get("enabled"):
                                     if not request_archive_preflight(archive_plan):
-                                        queue_path = result.get("archiveInstallQueuePath")
-                                        if queue_path:
-                                            try:
-                                                Path(queue_path).unlink(missing_ok=True)
-                                            except OSError:
-                                                context.logger.warning("Could not remove the unstarted Vortex archive queue after preflight cancellation: %s", queue_path)
                                         raise OperationCancelled("Archive file Installer preflight was cancelled by the user.")
-                                from .vortex_archive_installer import (
-                                    launch_vortex_archive_queue, wait_for_vortex_archive_queue,
-                                    wait_for_vortex_to_close,
-                                )
-                                vortex_executable = discover_vortex_executable(options.get("vortex_executable"))
-                                queue_process = launch_vortex_archive_queue(target_path, vortex_executable, context.logger)
+                                from .archive_installer import VortexTarget, install_archives
+                                from .download_watch import with_downloaded_archives
 
-                                def report_vortex_archive_progress(current: int, total: int, current_mod: str) -> None:
-                                    emit_profile_progress(
-                                        phase_percent(current, total, "archive_install"),
-                                        _tr_source("Transferring profile"), "archive_install",
-                                        counter={"phase": "archive_install", "kind": "archives", "current": current, "total": total},
-                                        force=True,
-                                    )
-
-                                queue_result = wait_for_vortex_archive_queue(
-                                    result["archiveInstallQueuePath"], queue_process, context.logger,
-                                    cancel_check=check_cancelled,
-                                    progress_callback=report_vortex_archive_progress,
+                                stage = "install mods from their archives into Vortex"
+                                queue_result = install_archives(
+                                    with_downloaded_archives(result, context.logger),
+                                    VortexTarget(target_path, result["gameId"], context.logger, transfer_selection),
+                                    bundle_data[0], context.logger, package_files=bundle_data[1], ask_fomod=request_fomod_choice,
+                                    created_folders=created_mod_folders, cancel_check=check_cancelled,
+                                    source_mods_root=source_mods_root,
+                                    progress_callback=report_archive_progress,
                                 )
-                                wait_for_vortex_to_close(
-                                    context.logger,
-                                    progress_callback=lambda text: emit_profile_progress(
-                                        phase_percent(1, 1, "archive_install"), _tr_source("Transferring profile"), "archive_install_close",
-                                        counter={"phase": "archive_install", "kind": "archives", "current": len([j for j in queue_result.get("jobs", []) if j.get("status") == "completed"]), "total": len(queue_result.get("jobs", []))},
-                                        force=True,
-                                    ),
-                                )
-                                # Installation was completed in Vortex. Re-read
+                                # The archives are installed now. Re-read
                                 # state.v2 and run a SECOND configured Mod Matching
                                 # pass before writing any ordinary mod metadata.
                                 # Merge the original matches with only successfully
@@ -3983,7 +3895,7 @@ class ProfileTransferDialog(ttk.Frame):
                                     counter={"phase": "metadata_apply", "kind": "mods", "current": 0, "total": 0},
                                     force=True,
                                 )
-                                # Preserve Vortex's native FOMOD selections only
+                                # Preserve the installed FOMOD selections only
                                 # for queue jobs whose installed mod record was
                                 # confirmed. The original FOMOD assessment remains
                                 # the Phase 2 result; it is not recomputed here.
@@ -4079,9 +3991,10 @@ class ProfileTransferDialog(ttk.Frame):
                                 }
                                 if (not queue_result.get("finished")
                                         or any(job.get("status") != "completed" for job in queue_jobs)):
-                                    result.setdefault("warnings", []).append(
-                                        "One or more native Vortex archive installs did not complete successfully. Only mods found installed during the post-install Mod Matching pass received profile metadata."
-                                    )
+                                    if any(job.get("status") not in {"completed", "failed", "download_required"} for job in queue_jobs):
+                                        result.setdefault("warnings", []).append(
+                                            "One or more mods could not be installed from their archives. Only installed mods were added to the profile."
+                                        )
                                     result["status"] = "created_with_warnings"
                                 context.logger.info(
                                     "Vortex Phase 4 post-installation pass completed: confirmed archive installs=%d failed=%d cancelled=%d final profile mods=%d",
@@ -4253,7 +4166,6 @@ class ProfileTransferDialog(ttk.Frame):
                 or int(result.get("modsSkippedNoFileTransfer", 0) or 0) > 0
                 or int(result.get("archiveFilesMissingOrUnverified", 0) or 0) > 0
                 or int(result.get("archiveDownloadRowsQueued", 0) or 0) > 0
-                or int(result.get("archiveDownloadRowsInvalid", 0) or 0) > 0
             )
             if (result_status not in {"created", "handoff_prepared", "success"}
                     or result.get("unmatchedMods") or result.get("missingTargetMods")
@@ -4497,18 +4409,22 @@ class ProfileTransferDialog(ttk.Frame):
                         "Cancellation rollback completed; previous destination state restored: %s",
                         restored.get("restored_roots", []),
                     )
-                    if target_manager == "MO2" and created_mo2_mod_folders:
+                    if target_manager == "MO2" and created_mod_folders:
                         from .transfer import rollback_created_mo2_mod_folders
                         rollback_stats = rollback_created_mo2_mod_folders(
-                            created_mo2_mod_folders, target_path, context.logger,
+                            created_mod_folders, target_path, context.logger,
                         )
                         context.logger.info("MO2 transaction rollback removed new mod folders: %s", rollback_stats)
+                    elif created_mod_folders:
+                        from .archive_installer import remove_installed_folders
+                        remove_installed_folders(created_mod_folders, context.logger)
                 except Exception as restore_exc:
                     rollback_failed = True
                     rollback_error = str(restore_exc)
-                    context.logger.exception(
+                    context.logger.info(
                         "Cancellation rollback failed; preserve this backup for manual recovery: %s",
-                        rollback_backup_path,
+                        rollback_backup_path, exc_info=True,
+                        extra=user_note("user_note_rollback_incomplete", backup=rollback_backup_path),
                     )
             elif mutation_started:
                 rollback_failed = True
@@ -4528,7 +4444,8 @@ class ProfileTransferDialog(ttk.Frame):
                 details=details + ([f"Persistent pre-transfer backup={pre_transfer_backup}"] if pre_transfer_backup else []),
             )
             if rollback_failed:
-                completion_message = ("transfer_cancelled", False, str(rollback_backup_path or ""), rollback_error or str(exc))
+                completion_message = ("transfer_cancelled", False, str(rollback_backup_path or ""), rollback_error or str(exc),
+                                      str(context.run_dir))
             elif rollback_restored:
                 completion_message = ("transfer_cancelled", True, str(rollback_backup_path or ""), "")
             else:
@@ -4547,17 +4464,21 @@ class ProfileTransferDialog(ttk.Frame):
                     )
                     rollback_restored = True
                     context.logger.warning("Failure rollback restored manager state: %s", restored.get("restored_roots", []))
-                    if options.get("target_manager") == "MO2" and created_mo2_mod_folders:
+                    if options.get("target_manager") == "MO2" and created_mod_folders:
                         from .transfer import rollback_created_mo2_mod_folders
                         rollback_stats = rollback_created_mo2_mod_folders(
-                            created_mo2_mod_folders, options["target_path"], context.logger,
+                            created_mod_folders, options["target_path"], context.logger,
                         )
                         context.logger.info("MO2 transaction rollback removed new mod folders: %s", rollback_stats)
+                    elif created_mod_folders:
+                        from .archive_installer import remove_installed_folders
+                        remove_installed_folders(created_mod_folders, context.logger)
                 except Exception as restore_exc:
                     rollback_failed = True
                     context.logger.exception(
                         "Automatic failure rollback failed; preserve this backup for manual recovery: %s (%s)",
                         rollback_backup_path, restore_exc,
+                        extra=user_note("user_note_rollback_incomplete", backup=rollback_backup_path),
                     )
             elif mutation_started:
                 rollback_failed = True
@@ -4572,7 +4493,7 @@ class ProfileTransferDialog(ttk.Frame):
                                   + (["Automatic rollback completed."] if rollback_restored else []))
             if rollback_failed and (pre_transfer_backup or rollback_backup_path):
                 context.logger.error("Preserve the pre-transfer backup for manual recovery: %s", pre_transfer_backup or rollback_backup_path)
-            completion_message = ("transfer_error", str(exc))
+            completion_message = ("transfer_error", str(exc), str(context.run_dir))
         finally:
             preserve_recovery_snapshot = bool(status == "failed" and mutation_started and not rollback_restored)
             if rollback_temp_dir is not None and rollback_temp_dir.exists() and not rollback_failed and not preserve_recovery_snapshot:
@@ -4589,46 +4510,6 @@ class ProfileTransferDialog(ttk.Frame):
             if completion_message is not None:
                 self.messages.put(completion_message)
             self.messages.put(("transfer_worker_done",))
-
-    def _launch_target_manager(self, options: dict[str, Any], result: dict[str, Any]) -> None:
-        """Open the destination manager after completion without changing Vortex profile selection."""
-        target_manager = str(options.get("target_manager") or "")
-        if target_manager.strip().casefold() == "vortex":
-            try:
-                running = find_running_mod_managers()
-            except DirectVortexMigrationError as exc:
-                self._append_log(
-                    _tr_source("Vortex was not started because its process state could not be verified: {error}", error=exc),
-                    logging.WARNING,
-                )
-                return
-            if "Vortex" in running:
-                self._append_log(
-                    _tr_source("Vortex is already running. A second launch was skipped to avoid a single-instance/LOCK error. The imported profile was not selected automatically."),
-                    logging.WARNING,
-                )
-                return
-        command, working_directory = _build_target_manager_launch_spec(
-            target_manager,
-            options.get("target_path") or "",
-            str(options.get("target_profile") or ""),
-            vortex_executable=options.get("vortex_executable"),
-            game_id=(
-                str(options.get("source_game") or options.get("vortex_game_id") or options.get("game_domain") or "")
-                if options.get("source_manager") == "Vortex"
-                else str(options.get("vortex_game_id") or options.get("game_domain") or "")
-            ) or None,
-            result=result,
-        )
-        subprocess.Popen(
-            command,
-            cwd=str(working_directory),
-            close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        self._append_log(
-            _tr_source("Started destination manager {manager}: {command}", manager=target_manager, command=" ".join(command))
-        )
 
     def _show_root_mod_choice_dialog(self, info: dict[str, Any]) -> dict[str, Any]:
         """Ask on the Tk main thread how to handle one root mod when Root Builder is absent."""
@@ -4737,176 +4618,52 @@ class ProfileTransferDialog(ttk.Frame):
         detail = str(issue.get("details") or "").strip()
         return f"{description} — {detail}" if detail else description
 
-    def _show_transfer_warning_details(
-        self, result: dict[str, Any], log_dir: str, *, completion_report: str | None = None,
-    ) -> None:
-        """Show transfer issues in a scrollable window with a permanently visible OK button."""
-        dialog = tk.Toplevel(self)
-        dialog.title(self._t("transfer_warning_details_title"))
-        dialog.transient(self.winfo_toplevel())
-        dialog.geometry("860x620")
-        dialog.minsize(680, 440)
+    def _completion_facts(self, result: dict[str, Any], direction: str | None) -> list[str]:
+        """Return the lines about the result for the completion window."""
+        def amount(value: Any) -> int:
+            if isinstance(value, (list, tuple, set, dict)):
+                return len(value)
+            return max(0, value) if isinstance(value, int) else int(bool(value))
 
-        outer = ttk.Frame(dialog)
-        outer.pack(fill="both", expand=True)
-
-        # Keep the action row outside the scrollable content. The previous
-        # implementation packed the footer after potentially very long warning
-        # widgets; on high-DPI Windows the footer could end up below the visible
-        # Toplevel area, making the confirmation button appear to be missing.
-        footer = ttk.Frame(outer, padding=(14, 8, 14, 12))
-        footer.pack(side="bottom", fill="x")
-        ttk.Separator(outer, orient="horizontal").pack(side="bottom", fill="x")
-
-        def close_dialog(_event: Any = None) -> None:
-            try:
-                dialog.grab_release()
-            except tk.TclError:
-                pass
-            dialog.destroy()
-
-        ttk.Label(
-            footer,
-            text=self._t("transfer_warning_log_path").format(path=log_dir),
-            wraplength=620,
-        ).pack(side="left", fill="x", expand=True)
-        ok_button = ttk.Button(
-            footer, text=self._t("transfer_warning_close"), command=close_dialog,
-        )
-        ok_button.pack(side="right", padx=(10, 0))
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
-        dialog.bind("<Escape>", close_dialog)
-        dialog.bind("<Return>", close_dialog)
-
-        content_host = ttk.Frame(outer)
-        content_host.pack(side="top", fill="both", expand=True)
-        content_canvas = tk.Canvas(content_host, highlightthickness=0, borderwidth=0)
-        content_scrollbar = ttk.Scrollbar(
-            content_host, orient="vertical", command=content_canvas.yview,
-        )
-        content_canvas.configure(yscrollcommand=content_scrollbar.set)
-        content_canvas.pack(side="left", fill="both", expand=True)
-        content_scrollbar.pack(side="right", fill="y")
-        body = ttk.Frame(content_canvas, padding=14)
-        body_window = content_canvas.create_window((0, 0), window=body, anchor="nw")
-
-        def update_scroll_region(_event: Any = None) -> None:
-            content_canvas.configure(scrollregion=content_canvas.bbox("all"))
-
-        def resize_body(event: Any) -> None:
-            content_canvas.itemconfigure(body_window, width=max(1, event.width))
-
-        body.bind("<Configure>", update_scroll_region)
-        content_canvas.bind("<Configure>", resize_body)
-
-        def scroll_content(event: Any) -> str:
-            delta = getattr(event, "delta", 0)
-            if delta:
-                units = int(-delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
-                content_canvas.yview_scroll(units, "units")
-            return "break"
-
-        content_canvas.bind("<MouseWheel>", scroll_content)
-        body.bind("<MouseWheel>", scroll_content)
-
-        if completion_report:
-            report_box = ttk.LabelFrame(body, text=self._t("transfer_complete_title"), padding=8)
-            report_box.pack(fill="x", pady=(0, 10))
-            report_text = tk.Text(report_box, height=9, wrap="word", borderwidth=0)
-            report_text.pack(fill="x", expand=True)
-            report_text.insert("1.0", completion_report)
-            report_text.configure(state="disabled")
-
-        status_value = str(result.get("transferStatus") or "completed_with_warnings")
-        ttk.Label(
-            body,
-            text=self._t("transfer_warning_status_line").format(status=status_value),
-            font=("TkDefaultFont", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 10))
-
-        progress = ttk.LabelFrame(body, text=self._t("transfer_warning_progress_group"), padding=10)
-        progress.pack(fill="x", pady=(0, 10))
-        breakdown = result.get("progressBreakdown") if isinstance(result.get("progressBreakdown"), list) else []
-        breakdown_labels = {
-            "mods": "transfer_warning_breakdown_mods",
+        target = str(result.get("targetProfile") or result.get("output") or "").strip()
+        facts = [f"{self._t('transfer_direction')} {direction}"] if direction else []
+        if target:
+            facts.append(f"{self._t('collection_target')} {Path(target).name}")
+        matched = result.get("matchedMods")
+        if matched is None:
+            matched = result.get("modsInProfile", result.get("sourceActiveMods", 0))
+        facts.append(self._t("import_mo2_complete_details").format(
+            matched=amount(matched), unmatched=amount(result.get("unmatchedMods"))))
+        labels = {
             "plugin_order": "transfer_warning_breakdown_plugin_order",
             "save_games": "transfer_warning_breakdown_saves",
             "game_settings": "transfer_warning_breakdown_settings",
         }
-        breakdown_lines: list[str] = []
-        for item in breakdown:
-            if not isinstance(item, dict):
-                continue
-            key = str(item.get("key") or "")
-            label = self._t(breakdown_labels.get(key, key))
-            try:
-                done = max(0, int(item.get("completed", 0)))
-                expected = max(0, int(item.get("total", 0)))
-            except (TypeError, ValueError):
-                continue
-            if key == "mods":
-                state_label = self._t("transfer_warning_breakdown_successful")
-            else:
-                state_label = (self._t("transfer_warning_breakdown_successful") if done >= expected
-                               else self._t("transfer_warning_breakdown_not_transferred"))
-            breakdown_lines.append(f"{label}: {done}/{expected} — {state_label}")
-        if not breakdown_lines:
-            completed = result.get("progressCompletedUnits", 0)
-            total = result.get("progressTotalUnits", 0)
-            breakdown_lines = [f"progressCompletedUnits: {completed}", f"progressTotalUnits: {total}"]
-        progress_text = tk.Text(progress, height=max(2, min(7, len(breakdown_lines))), wrap="word", borderwidth=0)
-        progress_text.pack(fill="x", expand=True)
-        progress_text.insert("1.0", "\n".join(breakdown_lines))
-        progress_text.configure(state="disabled")
+        for item in result.get("progressBreakdown") or []:
+            if isinstance(item, dict) and item.get("key") in labels:
+                done = amount(item.get("completed")) >= amount(item.get("total"))
+                state = self._t("transfer_warning_breakdown_" + ("successful" if done else "not_transferred"))
+                facts.append(f"{self._t(labels[item['key']])}: {state}")
+        return facts
 
-        issues = result.get("transferIssues") if isinstance(result.get("transferIssues"), list) else []
-        mod_frame = ttk.LabelFrame(body, text=self._t("transfer_warning_mods_group"), padding=8)
-        mod_frame.pack(fill="x", pady=(0, 10))
-        mod_text = tk.Text(
-            mod_frame,
-            height=min(14, max(5, len(issues) * 3)) if issues else 3,
-            wrap="word",
-            borderwidth=0,
-        )
-        mod_scrollbar = ttk.Scrollbar(mod_frame, orient="vertical", command=mod_text.yview)
-        mod_text.configure(yscrollcommand=mod_scrollbar.set)
-        mod_text.pack(side="left", fill="both", expand=True)
-        mod_scrollbar.pack(side="right", fill="y")
-        if issues:
-            issue_lines: list[str] = []
-            for issue in issues:
-                if not isinstance(issue, dict):
-                    continue
-                issue_lines.append(f"Mod: {str(issue.get('name') or '(unknown mod)')}\n")
-                issue_lines.append(f"Problem: {self._describe_transfer_issue(issue)}\n")
-            mod_text.insert("1.0", "\n".join(issue_lines).rstrip())
-        else:
-            mod_text.insert("1.0", self._t("transfer_warning_no_mods"))
-        mod_text.configure(state="disabled")
+    def _show_transfer_completion(
+        self, result: dict[str, Any], log_dir: str, headline: str, direction: str | None,
+    ) -> None:
+        """Show the result of a finished transfer with all its messages."""
+        def messages(*keys: str) -> list[str]:
+            values = [result.get(key) for key in keys]
+            return [str(item) for value in values if value
+                    for item in ([value] if isinstance(value, str) else value)]
 
-        other_warnings = result.get("transferWarningMessages")
-        if isinstance(other_warnings, list) and other_warnings:
-            warning_frame = ttk.LabelFrame(body, text=self._t("transfer_warning_other_group"), padding=8)
-            warning_frame.pack(fill="x", pady=(0, 8))
-            warning_content = "\n\n".join(f"• {item}" for item in other_warnings)
-            warning_height = min(14, max(4, warning_content.count("\n") + 1))
-            warning_text = tk.Text(warning_frame, height=warning_height, wrap="word", borderwidth=0)
-            warning_scrollbar = ttk.Scrollbar(warning_frame, orient="vertical", command=warning_text.yview)
-            warning_text.configure(yscrollcommand=warning_scrollbar.set)
-            warning_text.pack(side="left", fill="both", expand=True)
-            warning_scrollbar.pack(side="right", fill="y")
-            warning_text.insert("1.0", warning_content)
-            warning_text.configure(state="disabled")
-
-        dialog.update_idletasks()
-        parent = self.winfo_toplevel()
-        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - dialog.winfo_width()) // 2)
-        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - dialog.winfo_height()) // 2)
-        dialog.geometry(f"+{x}+{y}")
-        dialog.grab_set()
-        dialog.focus_set()
-        ok_button.focus_set()
-        self.wait_window(dialog)
+        show_completion_window(
+            self, self._t, self._t("transfer_error"),  # "Profile transfer"
+            completion_segments(
+                self._t, log_dir, headline, self._completion_facts(result, direction),
+                errors=messages("errors", "errorMessages", "transferErrors"),
+                warnings=messages("transferWarningMessages"),
+                mods=[f"{issue.get('name') or '?'}: {self._describe_transfer_issue(issue)}"
+                      for issue in result.get("transferIssues") or [] if isinstance(issue, dict)],
+            ), log_dir)
 
     def _drain(self) -> None:
         """Process a bounded queue slice so log bursts cannot monopolize Tk."""
@@ -4965,9 +4722,19 @@ class ProfileTransferDialog(ttk.Frame):
                 try:
                     from .archive_preflight_ui import show_archive_preflight_dialog
                     response["accepted"] = bool(show_archive_preflight_dialog(self, plan, self._t))
+                    response["plan"] = plan
                 except Exception as exc:
                     self._append_log(f"Archive file Installer preflight dialog failed: {exc}", logging.ERROR)
                     response["accepted"] = False
+                finally:
+                    event.set()
+            elif kind == "fomod_choice_request":
+                _kind, job, wizard, event, response = msg
+                try:
+                    from .fomod_wizard_ui import show_fomod_wizard
+                    response["answers"] = show_fomod_wizard(self, job, wizard, self._t)
+                except Exception as exc:
+                    self._append_log(f"FOMOD selection dialog failed: {exc}", logging.ERROR)
                 finally:
                     event.set()
             elif kind == "fomod_enrichment_request":
@@ -4978,6 +4745,15 @@ class ProfileTransferDialog(ttk.Frame):
                 except Exception as exc:
                     self._append_log(f"FOMOD selection recovery dialog failed: {exc}", logging.ERROR)
                     response["decision"] = "cancel"
+                finally:
+                    event.set()
+            elif kind == "inactive_plugins_request":
+                _kind, report, event, response = msg
+                try:
+                    from .archive_preflight_ui import show_inactive_plugins_dialog
+                    response["accepted"] = show_inactive_plugins_dialog(self, report, self._t)
+                except Exception as exc:
+                    self._append_log(f"Inactive plugins dialog failed: {exc}", logging.ERROR)
                 finally:
                     event.set()
             elif kind == "mo2_fomod_plus_notice":
@@ -4992,14 +4768,7 @@ class ProfileTransferDialog(ttk.Frame):
             elif kind == "scan_mo2_done":
                 _kind, self.mo2_info = msg
                 self.source_scan = {"manager": "mo2", "info": self.mo2_info}
-                labels = []
-                self.source_profiles = {}
-                for profile in self.mo2_info["profiles"]:
-                    label = f"{profile['name']} — {profile['activeModCount']} active / {profile['totalModCount']} listed"
-                    labels.append(label)
-                    self.source_profiles[label] = profile["name"]
-                self.profile_combo["values"] = labels
-                self.source_profile_var.set(labels[0] if labels else "")
+                labels = self._populate_mo2_profiles()
                 self.mo2_game_identity = None
                 raw_game_name = str(self.mo2_info.get("gameDomain") or "").strip()
                 if raw_game_name:
@@ -5042,13 +4811,10 @@ class ProfileTransferDialog(ttk.Frame):
                     "created_with_warnings": "transfer_status_created_with_warnings",
                 }.get(raw_status)
                 status_display = self._t(status_key) if status_key else raw_status.replace("_", " ").title()
-                logged_warnings, logged_errors = _read_logged_transfer_issues(log_dir)
-                has_logged_problems = bool(logged_warnings or logged_errors)
-                if has_logged_problems:
-                    if raw_status in {"created", "created_with_warnings"}:
-                        status_display = self._t("transfer_status_created_with_warnings")
-                    else:
-                        status_display = self._t("transfer_status_completed_with_issues")
+                if finished_with_issues(log_dir) or result.get("transferStatus") == "completed_with_warnings":
+                    status_display = self._t(
+                        "transfer_status_created_with_warnings" if raw_status in {"created", "created_with_warnings"}
+                        else "transfer_status_completed_with_issues")
                 self.status_var.set(status_display)
                 # The worker already reports scan=0-50% and transfer=50-100%.
                 # Do not replace that unified percentage with its separate
@@ -5067,38 +4833,6 @@ class ProfileTransferDialog(ttk.Frame):
                 self._append_log(_tr_source("TRANSFER COMPLETED"))
                 self._append_log(json_pretty(result))
                 self._append_vortex_cli_mod_download_pages(result)
-                details: list[str] = []
-                if "matchedMods" in result:
-                    details.append(_tr_source("Matched mods: {count}", count=result.get("matchedMods", 0)))
-                    details.append(_tr_source("Unmatched mods: {count}", count=len(result.get("unmatchedMods", []))))
-                if "missingTargetMods" in result:
-                    details.append(_tr_source("Missing target mods: {count}", count=len(result.get("missingTargetMods", []))))
-                if "archiveCountExpected" in result:
-                    details.append(_tr_source(
-                        "Archives copied: {copied}/{expected}",
-                        copied=result.get("archiveCountCopied", 0),
-                        expected=result.get("archiveCountExpected", 0),
-                    ))
-                if result.get("manualVortexStepsRequired"):
-                    if result.get("operation") == "direct_mo2_to_vortex":
-                        details.append(self._t("transfer_direct_vortex_review_steps"))
-                    else:
-                        details.append(self._t("transfer_manual_vortex_steps"))
-                if result.get("operation") in {"direct_mo2_to_vortex", "direct_mo2_to_vortex_leveldb"}:
-                    details.extend([
-                        _tr_source("Mods: {created} created / {reused} reused", created=result.get("modsCreated", 0), reused=result.get("modsReused", 0)),
-                        _tr_source("Files: {copied} independent copies", copied=result.get("filesCopied", 0)),
-                        _tr_source("File conflicts detected: {conflicts}; rules created: {rules}", conflicts=result.get("conflictingFilePaths", 0), rules=result.get("conflictRulesCreated", 0)),
-                        _tr_source("Rollback backup: {path}", path=result.get("backupFolder", "")),
-                    ])
-                warning_status = (
-                    str(result.get("transferStatus") or "").casefold() == "completed_with_warnings"
-                    or raw_status.casefold() in {
-                        "completed_with_warnings", "created_with_warnings",
-                        "created_with_missing_mods", "handoff_prepared_with_missing_archives",
-                    }
-                    or has_logged_problems
-                )
                 launch_options = getattr(self, "_last_transfer_options", {})
                 source_manager = str(launch_options.get("source_manager") or "").strip()
                 target_manager = str(launch_options.get("target_manager") or "").strip()
@@ -5106,64 +4840,23 @@ class ProfileTransferDialog(ttk.Frame):
                     f"{source_manager} → {target_manager}"
                     if source_manager and target_manager else None
                 )
-                completion_report = _format_profile_transfer_report(
-                    result, log_dir, status_display, direction=direction_label,
-                    information="\n\n".join(filter(None, (
-                        no_effect_notice(log_dir, self._t("fomod_no_effect_notice")),
-                        mod_tools_notice(log_dir, self._t("mm_tools_notice"))))),
-                )
-                if warning_status:
-                    # Include warnings and errors that only exist in summary.log
-                    # (e.g. Nexus GraphQL lookup warnings) in the detailed dialog.
-                    details_result = dict(result)
-                    details_result["transferStatus"] = "completed_with_warnings"
-                    existing_detail_messages = details_result.get("transferWarningMessages") or []
-                    if isinstance(existing_detail_messages, str):
-                        detail_messages = [existing_detail_messages]
-                    elif isinstance(existing_detail_messages, (list, tuple, set)):
-                        detail_messages = [str(item) for item in existing_detail_messages]
-                    else:
-                        detail_messages = []
-                    detail_messages.extend(f"WARNING: {item}" for item in logged_warnings)
-                    detail_messages.extend(f"ERROR: {item}" for item in logged_errors)
-                    details_result["transferWarningMessages"] = list(dict.fromkeys(
-                        str(item).strip() for item in detail_messages if str(item).strip()
-                    ))
-                    self._show_transfer_warning_details(
-                        details_result, log_dir, completion_report=completion_report,
-                    )
-                else:
-                    messagebox.showinfo(
-                        self._t("transfer_complete_title"), completion_report, parent=self,
-                    )
-                cross_platform_transfer = (
-                    source_manager in {"MO2", "Vortex"}
-                    and target_manager in {"MO2", "Vortex"}
-                    and source_manager != target_manager
-                )
-                if _should_offer_target_manager_launch(source_manager, target_manager, result):
-                    manager_label = _target_manager_launch_label(target_manager)
-                    if self._show_centered_confirmation(
-                        self._t("launch_manager_title"),
-                        self._t("launch_manager_prompt").format(manager=manager_label),
-                        self._t("launch_manager_yes"),
-                        self._t("launch_manager_no"),
-                    ):
-                        try:
-                            self._launch_target_manager(launch_options, result)
-                        except (OSError, FileNotFoundError, ValueError, DirectVortexMigrationError) as exc:
-                            self._append_log(_tr_source("Could not start target manager: {error}", error=exc), logging.ERROR)
-                            messagebox.showerror(self._t("transfer_launch_error_title"), str(exc), parent=self)
-                elif cross_platform_transfer and target_manager == "Vortex":
+                self._show_transfer_completion(result, log_dir, status_display, direction_label)
+                offer_target_manager_launch(self, "launch_manager_prompt", launch_options, result)
+                if target_manager == "Vortex" and not _should_offer_target_manager_launch(
+                        source_manager, target_manager, result):
                     self._append_log(_tr_source("Vortex launch confirmation was skipped because this was not a completed profile transfer (for example, only a handoff package was prepared)."))
             elif kind == "transfer_cancelled":
-                _, restored, backup_path, rollback_error = msg
+                _, restored, backup_path, rollback_error, *run_dir = msg
                 if rollback_error:
                     status_text = _tr_source("Cancelled, but the previous destination backup could not be restored safely. Keep this backup for recovery: {path} — {error}").format(
                         path=backup_path or "(unknown)", error=rollback_error,
                     )
                     self._set_transfer_progress(0, 100, status_text, counter_text=_tr_source("Rollback failed"))
-                    self._append_log(status_text, logging.ERROR)
+                    self._append_log(status_text, USER_NOTIFICATION)
+                    log_dir = run_dir[0] if run_dir else None
+                    show_completion_window(
+                        self, self._t, self._t("transfer_error"),
+                        completion_segments(self._t, log_dir, _tr_source("Rollback failed"), [status_text]), log_dir)
                 elif restored:
                     status_text = _tr_source("Cancelled — previous destination backup restored successfully.")
                     self._set_transfer_progress(100, 100, status_text, counter_text=_tr_source("Rollback complete"))
@@ -5180,7 +4873,11 @@ class ProfileTransferDialog(ttk.Frame):
                 handled, _closed = close_manager_from_guard_error(
                     self, self._t, msg[1], status_var=self.status_var,
                 )
-                if not handled:
+                if not handled and len(msg) > 2:
+                    show_completion_window(
+                        self, self._t, self._t("transfer_error"),
+                        completion_segments(self._t, msg[2], self._t("transfer_failed"), [], errors=[msg[1]]), msg[2])
+                elif not handled:
                     messagebox.showerror(self._t("transfer_error"), msg[1])
             elif kind == "transfer_worker_done":
                 self.worker_running = False
@@ -5212,9 +4909,9 @@ class ProfileTransferDialog(ttk.Frame):
 
         for line, level in entries:
             if isinstance(level, str):
-                tag = level if level in {"ERROR", "WARNING"} else None
+                tag = level if level in {"ERROR", "WARNING", USER_NOTIFICATION_NAME} else None
             else:
-                tag = "ERROR" if level and level >= logging.ERROR else "WARNING" if level and level >= logging.WARNING else None
+                tag = log_level_tag(level)
             if current_lines and tag != current_tag:
                 flush_group()
             current_tag = tag

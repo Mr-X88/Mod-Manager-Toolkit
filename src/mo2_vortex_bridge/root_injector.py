@@ -6,13 +6,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
+from .app_paths import data_root
 from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file
 
 ROOT_LIST_DIRNAME = "root mods list"
@@ -23,7 +25,7 @@ VORTEX_OVERRIDE_FILENAME = "vortex_override_instructions.json"
 
 
 def project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return data_root()
 
 
 def user_root_mod_list_root() -> Path:
@@ -114,6 +116,40 @@ def root_mod_reasons(record: dict[str, Any], nexus_ids: set[str] | None = None) 
     return list(dict.fromkeys(reasons))
 
 
+def mark_root_mod(record: dict[str, Any], reasons: list[str], *, from_mo2: bool) -> None:
+    """Mark a record as a mod that belongs beside the game's exe."""
+    if not isinstance(record.get("extensions"), dict):
+        record["extensions"] = {}
+    extensions = record["extensions"]
+    previous = _mapping(extensions.get("rootInjector"))
+    extensions["rootInjector"] = {
+        "isRootMod": True,
+        "reasons": reasons,
+        "nexusModId": str(_mapping(record.get("identifiers")).get("nexusModId") or "") or None,
+        # Preserve source type so an explicit opt-out on a later import
+        # can undo the Vortex dinput mapping introduced below.
+        "originalModTypePresent": bool(previous.get("originalModTypePresent", "modType" in record)),
+        "originalModType": previous.get("originalModType", record.get("modType")),
+    }
+    if from_mo2:
+        record["modType"] = VORTEX_ENGINE_INJECTOR_ID
+
+
+def has_mo2_root_folder(record: dict[str, Any]) -> bool:
+    """Whether the mod has a Root folder in MO2, whatever the option Auto Root Injector says."""
+    return _mapping(_mapping(record.get("extensions")).get("mo2")).get("hasRootFolder") is True
+
+
+def contains_root_folder(folder: str | Path) -> bool:
+    """Whether a mod folder keeps files in MO2's Root folder."""
+    try:
+        return any(
+            child.is_dir() and child.name.casefold() == "root" and any(item.is_file() for item in child.rglob("*"))
+            for child in Path(folder).iterdir())
+    except OSError:
+        return False
+
+
 def annotate_manifest_for_root_mods(manifest: dict[str, Any], nexus_ids: set[str],
                                     logger: logging.Logger | None = None) -> int:
     """Annotate manifest records before import so both transfer directions share detection."""
@@ -127,31 +163,15 @@ def annotate_manifest_for_root_mods(manifest: dict[str, Any], nexus_ids: set[str
             extensions = {}
             record["extensions"] = extensions
         if reasons:
-            identifiers = _mapping(record.get("identifiers"))
-            previous_root_extension = _mapping(extensions.get("rootInjector"))
-            original_mod_type_present = bool(previous_root_extension.get(
-                "originalModTypePresent", "modType" in record,
-            ))
-            original_mod_type = previous_root_extension.get("originalModType", record.get("modType"))
-            extensions["rootInjector"] = {
-                "isRootMod": True,
-                "reasons": reasons,
-                "nexusModId": str(identifiers.get("nexusModId") or "") or None,
-                # Preserve source type so an explicit opt-out on a later import
-                # can undo the Vortex dinput mapping introduced below.
-                "originalModTypePresent": original_mod_type_present,
-                "originalModType": original_mod_type,
-            }
             # MO2's Root folder is the authoritative root marker. Mark its Vortex
             # equivalent as dinput so both direct and handoff imports deploy to game root.
             source_manager = str(_mapping(manifest.get("source")).get("manager") or "").casefold()
-            if source_manager == "mo2":
-                record["modType"] = VORTEX_ENGINE_INJECTOR_ID
+            mark_root_mod(record, reasons, from_mo2=source_manager == "mo2")
             count += 1
             if logger:
                 logger.info("Auto Root Injector detected: %s reasons=%s nexus_id=%s",
                             record.get("name") or record.get("id"), ",".join(reasons),
-                            identifiers.get("nexusModId"))
+                            _mapping(record.get("identifiers")).get("nexusModId"))
         else:
             extensions.pop("rootInjector", None)
     return count
@@ -177,7 +197,7 @@ def is_root_builder_installed(mo2_instance: str | Path) -> bool:
     return False
 
 
-def _safe_files(source_root: Path, logger: logging.Logger | None = None):
+def _safe_files(source_root: Path, logger: logging.Logger | None = None, include_hidden: bool = False):
     source_root = source_root.resolve()
     for current, dirs, filenames in os.walk(source_root, topdown=True, followlinks=False):
         current_path = Path(current)
@@ -210,7 +230,7 @@ def _safe_files(source_root: Path, logger: logging.Logger | None = None):
                 if logger:
                     logger.warning("Skipping symbolic-link/reparse-point file in root mod: %s", candidate)
                 continue
-            if is_mo2_metadata_file(filename) or filename.casefold().endswith(".mohidden"):
+            if is_mo2_metadata_file(filename) or (not include_hidden and filename.casefold().endswith(".mohidden")):
                 continue
             if filename.casefold() == VORTEX_OVERRIDE_FILENAME.casefold():
                 continue
@@ -228,6 +248,61 @@ def _mapped_vortex_to_mo2(relative: str) -> str:
     return str(PurePosixPath("Root", *parts))
 
 
+_SCRIPT_EXTENDER_LOADER = re.compile(
+    r"(?:skse|skse64|sksevr|f4se|f4sevr|nvse|fose|obse|obse64|sfse)_loader\.exe", re.IGNORECASE)
+
+
+def _is_below_root(relative: str) -> bool:
+    return relative.casefold().startswith("root/")
+
+
+def _script_extender_folder(relatives: Iterable[str]) -> str:
+    """Return the folder that wrongly holds a script extender, e.g. ``skse64_2_03_01/``.
+
+    The loader only works beside the game's exe. Empty if it is there already.
+    """
+    folders = []
+    for relative in relatives:
+        folder, _slash, name = (relative[5:] if _is_below_root(relative) else relative).rpartition("/")
+        if _SCRIPT_EXTENDER_LOADER.fullmatch(name):
+            folders.append(folder)
+    best = min(folders, key=lambda folder: (folder.count("/") + bool(folder), folder), default="")
+    return f"{best}/" if best and best.casefold() != "data" else ""
+
+
+def mo2_root_layout(relatives: Iterable[str], *, from_mo2: bool) -> dict[str, str]:
+    """Map every file of a root mod to its place in an MO2 mod with a Root folder.
+
+    Vortex deploys a root mod into the game folder, so its tree starts there and
+    has a Data folder. An MO2 tree (``from_mo2``) starts inside Data instead:
+    its known game folders and plugins stay where they are. A script extender
+    that still has the folder of its archive is taken out of it.
+    """
+    from .archive_layout import _MO2_FILES, _MO2_FOLDERS, _SCRIPT_EXTENDERS
+
+    files = list(relatives)
+    wrapper = _script_extender_folder(files)
+    in_data = from_mo2 and not any(name.casefold().startswith("data/") for name in files)
+
+    def is_data(name: str) -> bool:
+        top, slash, _rest = name.partition("/")
+        if slash:
+            return top.casefold() in _MO2_FOLDERS or top.casefold() in _SCRIPT_EXTENDERS.values()
+        return PurePosixPath(name.casefold().removesuffix(".mohidden")).suffix in _MO2_FILES - {".ini"}
+
+    result = {}
+    for relative in files:
+        below_root = _is_below_root(relative)
+        inside = relative[5:] if below_root else relative
+        if wrapper and inside.casefold().startswith(wrapper.casefold()):
+            result[relative] = _mapped_vortex_to_mo2(inside[len(wrapper):])
+        elif is_data(inside) and (wrapper or (in_data and not below_root)):
+            result[relative] = inside
+        else:
+            result[relative] = _mapped_vortex_to_mo2(relative)
+    return result
+
+
 def copy_vortex_mod_to_mo2_root_builder(
     source_folder: str | Path,
     target_folder: str | Path,
@@ -236,6 +311,7 @@ def copy_vortex_mod_to_mo2_root_builder(
     *,
     progress_callback: Any = None,
     cancel_check: Any = None,
+    from_mo2: bool = False,
 ) -> dict[str, int]:
     """Convert a Vortex root-deployed tree into MO2 Root Builder's Root/Data layout.
 
@@ -255,10 +331,12 @@ def copy_vortex_mod_to_mo2_root_builder(
     copied = bytes_total = skipped = 0
     try:
         transferable: list[tuple[Path, str, int]] = []
-        for source_file, relative in _safe_files(source, logger):
+        found = list(_safe_files(source, logger, include_hidden=from_mo2))
+        layout = mo2_root_layout((relative for _file, relative in found), from_mo2=from_mo2)
+        for source_file, relative in found:
             if callable(cancel_check):
                 cancel_check()
-            mapped = _mapped_vortex_to_mo2(relative)
+            mapped = layout[relative]
             if mapped:
                 transferable.append((source_file, mapped, int(source_file.stat().st_size)))
         if not transferable:
@@ -464,18 +542,22 @@ def resolve_vortex_game_root(state: dict[str, Any], game_id: str) -> Path | None
 
 def convert_existing_mo2_folder_to_root_builder(mod_folder: str | Path,
                                                 logger: logging.Logger | None = None) -> bool:
-    """Transactionally wrap an existing Vortex-layout MO2 folder in Root Builder format."""
+    """Transactionally bring an existing MO2 mod folder into Root Builder format.
+
+    A folder with Root stays as it is, unless a script extender in it cannot start.
+    """
     target = Path(mod_folder).expanduser().resolve()
     if not target.is_dir() or target.is_symlink():
         raise FileNotFoundError(f"MO2 mod folder is missing or unsafe: {target}")
-    if any(child.is_dir() and child.name.casefold() == "root" for child in target.iterdir()):
+    if any(child.is_dir() and child.name.casefold() == "root" for child in target.iterdir()) \
+            and not _script_extender_folder(relative for _file, relative in _safe_files(target)):
         return False
     temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.rootbuilder-", dir=target.parent))
     shutil.rmtree(temporary, ignore_errors=True)
     backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.before-rootbuilder-", dir=target.parent))
     shutil.rmtree(backup, ignore_errors=True)
     try:
-        copy_vortex_mod_to_mo2_root_builder(target, temporary, logger, preserve_meta=True)
+        copy_vortex_mod_to_mo2_root_builder(target, temporary, logger, preserve_meta=True, from_mo2=True)
         os.replace(target, backup)
         try:
             os.replace(temporary, target)

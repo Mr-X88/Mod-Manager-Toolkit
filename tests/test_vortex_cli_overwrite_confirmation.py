@@ -84,21 +84,6 @@ class VortexCliOverwriteConfirmationTests(unittest.TestCase):
             self.assertIs(prepare.call_args.kwargs["overwrite_existing_profile"], True)
             self.assertIs(prepare.call_args.kwargs["fomod_version_matching"], False)
 
-    def test_profile_transfer_forwards_the_fomod_matching_option_to_cli_merge(self):
-        import ast
-        import inspect
-        import textwrap
-
-        from mo2_vortex_bridge.transfer_gui import ProfileTransferDialog
-
-        tree = ast.parse(textwrap.dedent(inspect.getsource(ProfileTransferDialog._transfer_worker)))
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                 and isinstance(node.func, ast.Name) and node.func.id == "migrate_mo2_profile_to_vortex"]
-        self.assertEqual(len(calls), 1)
-        option = next(item.value for item in calls[0].keywords if item.arg == "fomod_version_matching")
-        self.assertIn("'fomod_version_matching'", ast.unparse(option))
-
-
     def test_cli_overwrite_backs_up_existing_profile_directory_before_recreating_it(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -757,6 +757,20 @@ class CommonRequirementResolverTests(unittest.TestCase):
         self.assertIn("WARNING:Requirement resolver: source=plugin_master", stream.getvalue())
         self.assertIn("MissingRequiredMaster.esm", stream.getvalue())
 
+    def test_master_of_a_mod_that_is_installed_later_is_no_warning(self):
+        logger = logging.getLogger("test.queued-master")
+        mods = {
+            "owner": _record("Patch", plugin_files=["Patch.esp"], plugin_masters=[
+                {"pluginFile": "Patch.esp", "masters": ["RaceMenu.esp"]}]),
+            "queued": _record("RaceMenu", plugin_files=["RaceMenu.esp"]),
+        }
+        with self.assertLogs(logger, logging.INFO) as logs:
+            edges, report = resolve_profile_requirement_edges(
+                mods, set(mods), {"owner"}, "skyrimse", logger, enabled_plugin_names={"Patch.esp", "RaceMenu.esp"})
+        self.assertEqual(edges, [])
+        self.assertEqual(report["counts"]["skip.target_not_transferred"], 1)
+        self.assertFalse([item for item in logs.records if item.levelno >= logging.WARNING])
+
     def test_skyrim_creation_club_masters_are_implicitly_game_content(self):
         mods = {
             "owner": _record(

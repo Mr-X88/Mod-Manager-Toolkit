@@ -359,6 +359,8 @@ def _decide_group(installer: _Installer, options: list[Option], names: list[str]
             return None
         usable, plugin_type, _uncertain = variants[0]
         forced = True if usable and plugin_type == "required" else False if not usable or plugin_type == "notusable" else None
+        if forced is False and proven.get(option) and fomod._was_selectable(installer.options[option], flags):
+            forced = None  # only the profile of today blocks it, and its files are installed
         if forced is not False:
             usable_options.add(option)
         states[option] = proven.get(option) if forced is None else forced

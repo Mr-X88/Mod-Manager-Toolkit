@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.
-import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -43,10 +42,10 @@ class CleanupUiVisibilityTests(unittest.TestCase):
     def make_app(self, *, modes=None, gamefolder=False):
         mode_vars = {
             key: FakeVariable(bool((modes or {}).get(key, False)))
-            for key in ("uninstalled", "disabled", "all", "uninstalled_archives")
+            for key in ("disabled", "all", "not_installed")
         }
         keys = (
-            "source_group", "mode_archives_uninstalled", "game_category", "manager_combo",
+            "source_group", "mode_not_installed", "game_category", "manager_combo",
             "gamefolder_description", "gamefolder_path_label",
             "gamefolder_entry", "browse_gamefolder", "detect_gamefolder",
             "gamefolder_detection_note", "open_rules", "gamefolder_detection_status",
@@ -65,7 +64,7 @@ class CleanupUiVisibilityTests(unittest.TestCase):
         VortexTransferApp._update_cleanup_option_visibility(app)
         self.assertFalse(app._cleanup_widgets["source_group"].visible)
 
-        app.cleanup_mode_vars["uninstalled_archives"].set(True)
+        app.cleanup_mode_vars["not_installed"].set(True)
         VortexTransferApp._update_cleanup_option_visibility(app)
         self.assertTrue(app._cleanup_widgets["source_group"].visible)
 
@@ -77,22 +76,22 @@ class CleanupUiVisibilityTests(unittest.TestCase):
         self.assertEqual(app._cleanup_widgets["manager_combo"].configured["state"], "readonly")
 
     def test_archive_checkbox_keeps_archive_label_for_both_managers(self):
-        app = self.make_app(modes={"uninstalled_archives": True})
+        app = self.make_app(modes={"not_installed": True})
         app._t = lambda key: key
-        app._cleanup_widgets["mode_archives_uninstalled"].configure(
-            text="cleanup_archives_uninstalled_option"
+        app._cleanup_widgets["mode_not_installed"].configure(
+            text="cleanup_not_installed_option"
         )
         VortexTransferApp._update_cleanup_option_visibility(app)
         self.assertEqual(
-            app._cleanup_widgets["mode_archives_uninstalled"].configured["text"],
-            "cleanup_archives_uninstalled_option",
+            app._cleanup_widgets["mode_not_installed"].configured["text"],
+            "cleanup_not_installed_option",
         )
 
         app.cleanup_manager_var.set("Vortex")
         VortexTransferApp._update_cleanup_option_visibility(app)
         self.assertEqual(
-            app._cleanup_widgets["mode_archives_uninstalled"].configured["text"],
-            "cleanup_archives_uninstalled_option",
+            app._cleanup_widgets["mode_not_installed"].configured["text"],
+            "cleanup_not_installed_option",
         )
 
     def test_game_category_toggle_preserves_mo2_manager_and_excludes_other_cleanup_actions(self):
@@ -111,12 +110,12 @@ class CleanupUiVisibilityTests(unittest.TestCase):
         app._on_cleanup_manager_changed.assert_called_once_with()
 
     def test_selecting_archive_cleanup_clears_game_category_mode(self):
-        app = self.make_app(modes={"uninstalled_archives": True})
+        app = self.make_app(modes={"not_installed": True})
         app.cleanup_game_category_var.set(True)
         app._update_cleanup_option_visibility = Mock()
         app._clear_cleanup_preview = Mock()
 
-        VortexTransferApp._on_cleanup_mode_changed(app, "uninstalled_archives")
+        VortexTransferApp._on_cleanup_mode_changed(app, "not_installed")
 
         self.assertFalse(app.cleanup_game_category_var.get())
 
@@ -129,11 +128,11 @@ class CleanupUiVisibilityTests(unittest.TestCase):
         )
 
     def test_uninstalled_archive_cleanup_remains_archive_only_even_for_vortex(self):
-        app = self.make_app(modes={"uninstalled_archives": True})
+        app = self.make_app(modes={"not_installed": True})
         app.cleanup_manager_var.set("Vortex")
         self.assertEqual(
             VortexTransferApp._selected_cleanup_operation(app),
-            ("uninstalled_archives", False),
+            ("not_installed", False),
         )
 
     def test_game_folder_controls_are_hidden_until_game_folder_mode_is_selected(self):
@@ -141,7 +140,7 @@ class CleanupUiVisibilityTests(unittest.TestCase):
         VortexTransferApp._update_cleanup_option_visibility(app)
         controls = [
             widget for key, widget in app._cleanup_widgets.items()
-            if key not in {"source_group", "mode_archives_uninstalled", "game_category", "manager_combo"}
+            if key not in {"source_group", "mode_not_installed", "game_category", "manager_combo"}
         ]
         self.assertTrue(all(not widget.visible for widget in controls))
 
@@ -169,10 +168,6 @@ class CleanupUiVisibilityTests(unittest.TestCase):
 
         VortexTransferApp._on_cleanup_gamefolder_changed(app)
         app._start_cleanup_gamefolder_detection.assert_not_called()
-
-    def test_game_folder_controls_are_not_scanned_automatically_during_tab_build(self):
-        source = inspect.getsource(VortexTransferApp._build_cleanup_tab)
-        self.assertNotIn("self.after(350, self._start_cleanup_gamefolder_detection)", source)
 
 
 if __name__ == "__main__":

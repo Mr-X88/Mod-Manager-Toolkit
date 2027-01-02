@@ -723,10 +723,10 @@ def vortex_rules_to_mo2_order(
     }
     if logger:
         for cycle in stats["sourceRuleCycles"]:
-            logger.error("Vortex source contains a global mod-rule cycle (preserved, not rewritten); affected mods=%s", ", ".join(cycle))
+            logger.warning("Vortex source contains a global mod-rule cycle (preserved, not rewritten); affected mods=%s", ", ".join(cycle))
         for scope, cycles in stats["sourceFileRuleCycles"].items():
             for cycle in cycles:
-                logger.error(
+                logger.warning(
                     "Vortex source contains a file-scoped mod-rule cycle (file=%s; preserved, not rewritten); affected mods=%s",
                     scope, ", ".join(cycle),
                 )
@@ -1170,7 +1170,7 @@ def vortex_rules_to_mo2_order(
     stats["nonRequiresModsAppended"] = len(non_requirement_group)
     if requirement_cycles and logger:
         for cycle in requirement_cycles:
-            logger.error(
+            logger.warning(
                 "MO2 requirement cycle detected; preserving stable source order inside the cycle: %s",
                 " -> ".join(cycle),
             )
@@ -1731,7 +1731,7 @@ def vortex_rules_to_mo2_order(
     ordered_refs, _combined_cycles = _stable_topological_order(ref_order, combined_adjacency)
     if strong_cycles and logger:
         for cycle in strong_cycles:
-            logger.error(
+            logger.warning(
                 "Conflicting strong Vortex before/after or file-override constraints detected; preserving stable baseline order inside the cycle: %s",
                 " -> ".join(cycle),
             )

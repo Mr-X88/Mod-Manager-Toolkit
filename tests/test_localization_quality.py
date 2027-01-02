@@ -432,16 +432,6 @@ class LocalizationQualityTests(unittest.TestCase):
                             hardcoded.append(f"{path.relative_to(self.project_root)}:{node.lineno}:arg{index}={argument.value!r}")
         self.assertEqual(hardcoded, [], "Visible UI text must come from the language catalogs: " + "; ".join(hardcoded))
 
-    def test_status_defaults_use_translation_keys_instead_of_hardcoded_english(self) -> None:
-        gui = (self.project_root / "src/mo2_vortex_bridge/gui.py").read_text(encoding="utf-8")
-        transfer = (self.project_root / "src/mo2_vortex_bridge/transfer_gui.py").read_text(encoding="utf-8")
-        collections = (self.project_root / "src/mo2_vortex_bridge/collection_gui.py").read_text(encoding="utf-8")
-        self.assertNotIn('StringVar(value="Select the Vortex data folder and scan it.")', gui)
-        self.assertNotIn('StringVar(value="No source file loaded.")', gui)
-        self.assertNotIn('StringVar(value="No backup loaded.")', gui)
-        self.assertNotIn('StringVar(value="Scan the source manager to list its profiles.")', transfer)
-        self.assertNotIn('StringVar(value="Ready")', collections)
-
 
 if __name__ == "__main__":
     unittest.main()

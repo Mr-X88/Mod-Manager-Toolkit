@@ -1,98 +1,16 @@
-"""Vortex-native archive installation queue used by Profile Transfer and Collections.
-
-The Toolkit stages a queue in the selected Vortex --user-data root. A small
-Vortex user extension consumes it through Vortex's public Downloads and
-``start-install-download`` events so all archives use Vortex's own
-InstallManager, profile targeting and native FOMOD workflow.
-"""
+"""Turn saved FOMOD selections into the form Vortex uses, checked against the archive."""
 from __future__ import annotations
 
-import json
 import logging
-import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import subprocess
-import time
+from typing import Any
 import xml.etree.ElementTree as ET
+import zipfile
 
-from .archive_queue_control import (
-    abandon_unfinished_queue,
-    clear_queue_cancellation, queue_cancellation_requested, report_close_progress,
-    request_queue_cancellation,
-)
 from .fomod_xml import parse_fomod_xml_bytes
 from .worker_runtime import OperationCancelled
-import zipfile
-from typing import Any, Callable
-
-EXTENSION_ID = "mvtb-archive-installer"
-EXTENSION_SOURCE = Path(__file__).parent / "data" / "vortex_plugin" / EXTENSION_ID
-QUEUE_FOLDER = "mvtb-archive-installer"
-
-
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def read_vortex_archive_queue(queue_path: str | Path) -> dict[str, Any]:
-    path = Path(queue_path).expanduser().resolve()
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError) as exc:
-        raise RuntimeError(f"Could not read the Vortex native archive queue: {path}: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("schema") != 1 or not isinstance(payload.get("jobs"), list):
-        raise RuntimeError(f"The Vortex native archive queue has an invalid structure: {path}")
-    return payload
-
-
-def install_vortex_archive_extension(
-    user_data_root: str | Path,
-    logger: logging.Logger | None = None,
-) -> Path:
-    """Install/update the Toolkit-owned native Vortex extension into userData/plugins."""
-    root = Path(user_data_root).expanduser().resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Vortex user-data folder does not exist: {root}")
-    if not EXTENSION_SOURCE.is_dir():
-        raise FileNotFoundError(f"Bundled Vortex archive extension is missing: {EXTENSION_SOURCE}")
-    for required in ("info.json", "index.js"):
-        if not (EXTENSION_SOURCE / required).is_file():
-            raise FileNotFoundError(f"Bundled Vortex archive extension file is missing: {required}")
-
-    plugins_root = root / "plugins"
-    plugins_root.mkdir(parents=True, exist_ok=True)
-    destination = plugins_root / EXTENSION_ID
-    staging = plugins_root / f"{EXTENSION_ID}.installing"
-    backup = plugins_root / f"{EXTENSION_ID}.bak-mvtb"
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=False)
-    try:
-        for source in EXTENSION_SOURCE.iterdir():
-            if source.is_file() and source.suffix.casefold() in {".json", ".js"}:
-                shutil.copy2(source, staging / source.name)
-        if destination.exists():
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            os.replace(destination, backup)
-        os.replace(staging, destination)
-        shutil.rmtree(backup, ignore_errors=True)
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        if backup.exists() and not destination.exists():
-            try:
-                os.replace(backup, destination)
-            except OSError:
-                pass
-        raise
-    if logger:
-        logger.info("Installed/updated Toolkit native Vortex extension: %s", destination)
-    return destination
-
 
 _MAX_FOMOD_MODULE_CONFIG_BYTES = 8 * 1024 * 1024
 _ARCHIVE_READER_TIMEOUT_SECONDS = 30
@@ -264,6 +182,32 @@ def _validate_vortex_fomod_choices(value: Any) -> dict[str, Any] | None:
     return {"type": "fomod", "options": normalized_steps}
 
 
+def name_choices_like_vortex(root: ET.Element, choices: dict[str, Any]) -> dict[str, Any]:
+    """Return choices with the names and the group order that Vortex saves.
+
+    ``choices`` has the groups in XML order. Vortex finds a saved choice by its
+    name, which includes blanks at the end, and lists the groups in the order of
+    the installer (by name unless the archive says otherwise).
+    """
+    from .fomod_reconstruction import _child, _children
+
+    options = []
+    for step, saved_step in zip(_children(_child(root, "installSteps"), "installStep"), choices["options"]):
+        node = _child(step, "optionalFileGroups")
+        ordered = list(zip(_children(node, "group"), saved_step["groups"]))
+        order = str("" if node is None else node.attrib.get("order") or "Ascending").casefold()
+        if order in {"ascending", "descending"}:  # upper case comes first, as in Vortex
+            ordered.sort(key=lambda row: row[0].attrib.get("name", ""), reverse=order == "descending")
+        groups = []
+        for group, item in ordered:
+            plugins = _children(_child(group, "plugins"), "plugin")
+            groups.append({"name": group.attrib.get("name", ""), "choices": [
+                {"name": plugins[choice["idx"]].attrib.get("name", ""), "idx": choice["idx"]}
+                for choice in item["choices"]]})
+        options.append({"name": step.attrib.get("name", ""), "groups": groups})
+    return {"type": "fomod", "options": options}
+
+
 def build_vortex_native_fomod_choices(
     fomod_record: Any, archive_path: str | Path, logger: logging.Logger | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -395,226 +339,9 @@ def build_vortex_native_fomod_choices(
         validated = _validate_vortex_fomod_choices({"type": "fomod", "options": result_steps})
         if validated is None:
             return None, "mapped_fomod_choices_failed_validation"
-        return validated, None
+        return name_choices_like_vortex(root, validated), None
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, ET.ParseError, subprocess.SubprocessError) as exc:
         reason = str(exc) or type(exc).__name__
         if logger:
             logger.warning("Could not convert saved FOMOD selections to Vortex native installer choices for %s: %s", archive_path, reason)
         return None, reason
-
-def write_vortex_archive_queue(
-    user_data_root: str | Path,
-    game_id: str,
-    jobs: list[dict[str, Any]],
-    logger: logging.Logger | None = None,
-    *,
-    target_profile_id: str | None = None,
-    target_download_directory: str | Path | None = None,
-) -> Path:
-    """Stage verified local archives and authenticated Nexus-download jobs for Vortex."""
-    root = Path(user_data_root).expanduser().resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Vortex user-data folder does not exist: {root}")
-    if not game_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for ch in str(game_id)):
-        raise ValueError(f"Invalid Vortex target game ID: {game_id!r}")
-    folder = root / QUEUE_FOLDER
-    queue_path = folder / "queue.json"
-    if queue_path.is_file():
-        try:
-            old = read_vortex_archive_queue(queue_path)
-        except RuntimeError as exc:
-            raise FileExistsError(f"An existing Vortex archive queue is unreadable; refusing to overwrite it: {queue_path}") from exc
-        # A cancelled queue whose manager was closed early is abandoned, not pending.
-        if old.get("finished") is not True and not queue_cancellation_requested(queue_path):
-            statuses = [str(job.get("status") or "queued").casefold() for job in old.get("jobs", []) if isinstance(job, dict)]
-            if any(status not in {"completed", "failed", "cancelled"} for status in statuses):
-                abandon_unfinished_queue(queue_path, "Vortex", logger)
-    safe_jobs: list[dict[str, Any]] = []
-    for index, raw in enumerate(jobs):
-        if not isinstance(raw, dict):
-            continue
-        job = dict(raw)
-        archive_value = str(job.get("archivePath") or "").strip()
-        if archive_value:
-            archive_candidate = Path(archive_value).expanduser()
-            if archive_candidate.is_symlink():
-                raise ValueError(f"Queued Vortex archive path is a symbolic link: {archive_candidate}")
-            archive = archive_candidate.resolve(strict=True)
-            if not archive.is_file():
-                raise FileNotFoundError(f"Queued Vortex archive is missing or is not a regular file: {archive}")
-            job["archivePath"] = str(archive)
-            job["downloadRequired"] = False
-        else:
-            try:
-                nexus_mod_id = int(job.get("nexusModId") or 0)
-                nexus_file_id = int(job.get("nexusFileId") or 0)
-            except (TypeError, ValueError):
-                nexus_mod_id = nexus_file_id = 0
-            if nexus_mod_id <= 0 or nexus_file_id <= 0:
-                raise ValueError(
-                    f"Vortex queue job {index + 1} has neither a verified local archive nor a valid Nexus mod/file ID pair"
-                )
-            job["archivePath"] = None
-            job["nexusModId"] = nexus_mod_id
-            job["nexusFileId"] = nexus_file_id
-            job["downloadSource"] = "nexus"
-            job["downloadRequired"] = True
-        job.update({
-            "jobId": str(job.get("jobId") or f"mvtb-{index + 1:04d}"),
-            "status": "queued",
-            "attempts": 0,
-        })
-        safe_jobs.append(job)
-    if not safe_jobs:
-        raise ValueError("The Vortex native archive queue contains no valid jobs.")
-    payload = {
-        "schema": 1,
-        "createdBy": "Mod Manager Toolkit",
-        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "targetGameId": str(game_id),
-        "targetUserDataRoot": str(root),
-        "targetProfileId": str(target_profile_id).strip() if target_profile_id else None,
-        "targetDownloadDirectory": str(Path(target_download_directory).expanduser().resolve()) if target_download_directory else None,
-        "phase": "downloading",
-        "downloadsPrepared": False,
-        "finished": False,
-        "jobs": safe_jobs,
-    }
-    clear_queue_cancellation(queue_path)
-    _atomic_json(queue_path, payload)
-    if logger:
-        logger.info("Staged Vortex native archive queue: jobs=%d game=%s path=%s", len(safe_jobs), game_id, queue_path)
-    return queue_path
-
-
-def launch_vortex_archive_queue(
-    user_data_root: str | Path,
-    vortex_executable: str | Path,
-    logger: logging.Logger | None = None,
-) -> subprocess.Popen[Any]:
-    root = Path(user_data_root).expanduser().resolve()
-    executable = Path(vortex_executable).expanduser().resolve()
-    if not executable.is_file():
-        raise FileNotFoundError(f"Vortex executable does not exist: {executable}")
-    process = subprocess.Popen(
-        [str(executable), "--user-data", str(root)],
-        cwd=str(executable.parent), close_fds=True,
-    )
-    if logger:
-        logger.info("Started Vortex for native Toolkit archive queue: pid=%s user_data=%s", process.pid, root)
-    return process
-
-
-def _vortex_is_running(logger: logging.Logger | None = None) -> bool:
-    try:
-        from .vortex_direct import find_running_mod_managers
-        return "Vortex" in find_running_mod_managers()
-    except Exception:
-        if logger:
-            logger.debug("Could not inspect Vortex process state while waiting for archive queue", exc_info=True)
-        return True  # fail closed: do not infer completion from an unverified process query
-
-
-def wait_for_vortex_archive_queue(
-    queue_path: str | Path,
-    process: subprocess.Popen[Any] | None = None,
-    logger: logging.Logger | None = None,
-    *,
-    cancel_check: Callable[[], None] | None = None,
-    progress_callback: Callable[[int, int, str], None] | None = None,
-    poll_interval: float = 1.0,
-    startup_grace: float = 45.0,
-    extension_load_timeout: float = 180.0,
-    closed_grace: float = 5.0,
-) -> dict[str, Any]:
-    """Wait for all native Vortex installer callbacks; incomplete is never success."""
-    terminal = {"completed", "failed", "cancelled"}
-    path = Path(queue_path).expanduser().resolve()
-    started = time.monotonic()
-    inactive_since: float | None = None
-    last_signature: tuple[Any, ...] | None = None
-    cancellation_requested = False
-    while True:
-        if cancel_check is not None and not cancellation_requested:
-            try:
-                cancel_check()
-            except Exception as exc:
-                if not isinstance(exc, OperationCancelled):
-                    raise
-                request_queue_cancellation(path)
-                cancellation_requested = True
-                if logger:
-                    logger.info("Cancellation requested; the active Vortex native install will finish and queued jobs will be cancelled")
-        payload = read_vortex_archive_queue(path)
-        jobs = [job for job in payload.get("jobs", []) if isinstance(job, dict)]
-        statuses = [str(job.get("status") or "queued").casefold() for job in jobs]
-        finished = payload.get("finished") is True and all(status in terminal for status in statuses)
-        completed = statuses.count("completed")
-        if progress_callback is not None:
-            label = str(payload.get("currentMod") or "")
-            if payload.get("waitingForGame"):
-                label = f"Waiting for Vortex game selection: {payload.get('waitingForGame')}"
-            elif not payload.get("extensionLoadedAt"):
-                label = "Waiting for the Toolkit Vortex extension to load"
-            try:
-                progress_callback(completed, len(jobs), label)
-            except OperationCancelled:
-                # The active native install must still finish before a rollback.
-                if not cancellation_requested:
-                    request_queue_cancellation(path)
-                    cancellation_requested = True
-        signature = (tuple(statuses), finished, payload.get("waitingForGame"))
-        if signature != last_signature and logger:
-            logger.info(
-                "Vortex native archive queue progress: completed=%d/%d failed=%d cancelled=%d finished=%s waiting_game=%s",
-                completed, len(jobs), statuses.count("failed"), statuses.count("cancelled"),
-                finished, payload.get("waitingForGame"),
-            )
-            last_signature = signature
-        if finished:
-            payload["bridgeWaitStatus"] = "completed"
-            return payload
-        if not payload.get("extensionLoadedAt") and time.monotonic() - started >= extension_load_timeout:
-            payload["bridgeWaitStatus"] = "vortex_extension_not_loaded"
-            payload["finished"] = False
-            if logger:
-                logger.error("Vortex did not acknowledge loading the Toolkit native archive extension within %.0f seconds", extension_load_timeout)
-            return payload
-        running = _vortex_is_running(logger)
-        if not running:
-            if inactive_since is None:
-                inactive_since = time.monotonic()
-            elif time.monotonic() - inactive_since >= closed_grace and time.monotonic() - started >= startup_grace:
-                payload["bridgeWaitStatus"] = "vortex_closed_before_queue_finished"
-                payload["finished"] = False
-                return payload
-        else:
-            inactive_since = None
-        time.sleep(max(0.2, float(poll_interval)))
-
-
-def wait_for_vortex_to_close(
-    logger: logging.Logger | None = None,
-    *,
-    cancel_check: Callable[[], None] | None = None,
-    progress_callback: Callable[[str], None] | None = None,
-    poll_interval: float = 1.0,
-) -> None:
-    """Wait until the user closes Vortex so direct LevelDB writes are safe."""
-    last_notice = 0.0
-    cancel_warned = False
-    while True:
-        if cancel_check is not None:
-            cancel_check()
-        if not _vortex_is_running(logger):
-            if logger:
-                logger.info("Vortex is closed; continuing with state.v2 read-back and metadata/profile finalization")
-            return
-        now = time.monotonic()
-        if progress_callback is not None and now - last_notice >= 4.0:
-            cancel_warned = report_close_progress(
-                progress_callback, "Close Vortex to continue with metadata transfer and final verification.",
-                "Vortex", logger, cancel_warned,
-            )
-            last_notice = now
-        time.sleep(max(0.2, float(poll_interval)))

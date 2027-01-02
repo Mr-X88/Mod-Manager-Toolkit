@@ -22,7 +22,7 @@ def test_finalize_mo2_archive_jobs_applies_metadata_only_to_verified_targets(
         )
     profile_dir = tmp_path / "profiles" / "Imported"
     profile_dir.mkdir(parents=True)
-    # The program of a mod installed by MO2 itself is registered afterwards.
+    # The program of a newly installed mod is registered afterwards.
     (tmp_path / "ModOrganizer.ini").write_text("[Settings]\n", encoding="utf-8")
     (profile_dir / "modlist.txt").write_text("+NativeInstalledMod\n+ExistingMod\n", encoding="utf-8")
     (installed / "meta.ini").write_text(
@@ -156,7 +156,7 @@ def test_finalize_mo2_archive_jobs_never_maps_failed_or_missing_installs(
     assert finalized["status"] == "created_with_warnings"
 
 
-def test_finalize_mo2_archive_job_requires_configured_second_pass_match(tmp_path: Path, monkeypatch) -> None:
+def test_finalize_mo2_archive_job_uses_the_folder_the_toolkit_created(tmp_path: Path, monkeypatch) -> None:
     mods_dir = tmp_path / "mods"
     installed = mods_dir / "NativeInstalledMod"
     installed.mkdir(parents=True)
@@ -207,8 +207,8 @@ def test_finalize_mo2_archive_job_requires_configured_second_pass_match(tmp_path
         bundle_data=bundle_data, matching_rows=[["archive_filename"]],
     )
 
-    assert captured["only_mod_refs"] == set()
-    assert captured["precomputed_target_by_mod_ref"] == {}
+    assert captured["only_mod_refs"] == {"new-ref"}
+    assert captured["precomputed_target_by_mod_ref"] == {"new-ref": installed.resolve()}
     assert finalized["postInstallModMatching"]["newlyInstalledRefs"] == ["new-ref"]
-    assert finalized["postInstallModMatching"]["newlyMatchedRefs"] == []
-    assert finalized["metadataFinalization"]["installedJobs"] == 0
+    assert finalized["postInstallModMatching"]["newlyMatchedRefs"] == ["new-ref"]
+    assert finalized["metadataFinalization"]["installedJobs"] == 1

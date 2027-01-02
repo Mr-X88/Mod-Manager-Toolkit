@@ -1376,6 +1376,11 @@ def resolve_profile_requirement_edges(
             ) or (
                 source == "nexus_mod_page"
                 and reason == "external_requirement"
+            ) or (
+                # The mod with this plugin is in the source profile. It is still
+                # installed from its archive, or it is reported as missing itself.
+                source == "plugin_master"
+                and reason == "target_not_transferred"
             )
             level = (
                 logger.info

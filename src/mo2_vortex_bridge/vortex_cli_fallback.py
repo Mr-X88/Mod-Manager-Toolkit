@@ -43,7 +43,7 @@ class DatabaseFallback:
     def _begin(self, action: str, reason: str) -> dict[str, Any]:
         use = {"action": action, "reason": reason, "status": "failed"}
         self.uses.append(use)
-        self.logger.warning("Vortex CLI method falls back to the database: action=%s reason=%s", action, reason)
+        self.logger.info("Vortex CLI method falls back to the database: action=%s reason=%s", action, reason)
         self.guard()
         return use
 

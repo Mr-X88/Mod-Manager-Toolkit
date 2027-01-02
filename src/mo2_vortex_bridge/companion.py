@@ -28,7 +28,9 @@ from .bundle import BundleError, create_bundle, inspect_bundle, read_bundle_cont
 from .profile_data import (capture_mo2_profile_payload,
                            validate_profile_payload_members, MO2_PRIORITY_MEMBER,
                            read_mo2_priority_snapshot)
-from .mo2_categories import Mo2CategoryStore
+from .game_identity import (mo2_game_name, mod_nexus_domain, record_nexus_domain,
+                            vortex_mod_nexus_domain)
+from .mo2_categories import Mo2CategoryStore, nexus_category_id
 from .source_metadata import has_positive_nexus_id, normalize_source_kind
 from .fomod_reconstruction import (
     fomod_plus_meta_record, fomod_plus_database_record, load_fomod_plus_database,
@@ -44,6 +46,7 @@ from .mod_matching import (
     ModMatchingContext, normalize_matching_rows,
     strip_mod_name_version_suffix, strip_mod_name_version_suffix_fields,
 )
+from .user_notifications import user_note
 
 EXPORT_FORMAT = "mvtb-vortex-metadata-export"
 
@@ -106,6 +109,13 @@ def _read_ini(path: Path) -> configparser.ConfigParser:
         # state on every line and can silently lose valid section contents.
         # Preserve the parse error as diagnostic context for the caller.
         setattr(parser, "_mmt_parse_error", str(exc))
+    for section in parser.sections():
+        for key, value in parser.items(section):
+            if value.startswith(('"{', '"[')) and value.endswith('"'):
+                try:
+                    parser[section][key] = json.loads(value)  # quoted by MO2 or _mo2_ini_value
+                except ValueError:
+                    continue
     return parser
 
 
@@ -783,6 +793,7 @@ def vortex_export_to_manifest(export_path: Path | dict[str, Any],
             converted = _convert_dependency(dep)
             if converted:
                 dependencies.append(converted)
+        other_game = vortex_mod_nexus_domain(game_id, nexus_mod_id, raw_vortex_attributes, raw_download)
         mod_record = {
             "id": local_id,
             "name": display_name,
@@ -799,6 +810,7 @@ def vortex_export_to_manifest(export_path: Path | dict[str, Any],
             "identifiers": {
                 "nexusModId": nexus_mod_id,
                 "nexusFileId": nexus_file_id,
+                **({"nexusGameDomain": other_game} if other_game else {}),
                 "other": {"gameId": game_id},
             },
             "version": item.get("version"),
@@ -1143,23 +1155,70 @@ def _mo2_fomod_from_ini(
 
 
 def _normalize_mo2_category_id(value: Any) -> str | None:
-    """Return a positive MO2 category ID, ignoring empty/None sentinels.
+    """Return the main MO2 category ID, ignoring empty/None sentinels.
 
-    Some MO2 meta.ini files contain ``category=-1,`` for an unassigned
+    MO2 writes all categories of a mod in one value, the main one first:
+    ``category="5,12"``, with a comma also for a single one. Some MO2 meta.ini files contain ``category=-1,`` for an unassigned
     category. That is not a broken category reference and must not become a
     warning during an otherwise successful export.
     """
     if value in (None, ""):
         return None
-    raw = str(value).strip()
-    if raw.endswith(","):
-        raw = raw[:-1].strip()
+    raw = str(value).strip().strip('"').split(",")[0]
     try:
         category_id = int(raw)
     except (TypeError, ValueError):
         return None
     return str(category_id) if category_id > 0 else None
 
+
+
+# Entries of a mod that only MO2 knows, in MO2's spelling, and the selection they belong to.
+_MO2_NATIVE_ENTRIES = {
+    "notes": None, "comments": None, "color": None, "converted": None, "validated": None,
+    "endorsed": "identifiers", "tracked": "identifiers", "nexusCategory": "identifiers",
+    "ignoredVersion": "version", "newestVersion": "version",
+}
+_TRANSFER_TAG = re.compile(r"\{transfer:[^{}]*\}")
+
+
+def _mo2_native_entries(general: Any, chosen: dict[str, Any]) -> dict[str, str]:
+    """Read the notes, markers and states that MO2 keeps about a mod."""
+    return {key: value for key, group in _MO2_NATIVE_ENTRIES.items()
+            if (group is None or chosen.get(group, True)) and (value := _get(general, key.casefold()))}
+
+
+def _mo2_native_updates(
+    record: dict[str, Any], chosen: dict[str, Any], current: configparser.ConfigParser,
+    same_mod: bool, overwrite: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return the [General] and [installedFiles] entries an MO2 mod still lacks.
+
+    What the target already says about a mod stays unless the user overwrites it.
+    """
+    extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
+    source = extensions.get("mo2") if isinstance(extensions.get("mo2"), dict) else {}
+    native = source.get("nativeGeneral") if isinstance(source.get("nativeGeneral"), dict) else {}
+    target = current["General"] if current.has_section("General") else {}
+    general: dict[str, str] = {}
+    for key, group in _MO2_NATIVE_ENTRIES.items():
+        value, existing = native.get(key), _get(target, key.casefold())
+        if (not isinstance(value, str) or not value or "\n" in value or "\r" in value
+                or not (group is None or (same_mod and chosen.get(group, True)))):
+            continue
+        if key == "comments" and existing and not _TRANSFER_TAG.sub("", existing).strip():
+            # MMT itself wrote this tag when it created the mod.
+            value, existing = value if existing in value else f"{value} {existing}", None
+        if not existing or overwrite:
+            general[key] = value
+    files = [item for item in source.get("installedFiles") or [] if isinstance(item, dict)]
+    installed: dict[str, str] = {}
+    if same_mod and chosen.get("identifiers", True) and files and not _parse_installed_files_section(current):
+        for index, item in enumerate(files, start=1):
+            installed.update({f"{index}\\{key}": str(item[key]) for key in ("modid", "fileid")
+                              if str(item.get(key) or "").lstrip("-").isdigit()})
+        installed["size"] = str(len(files))
+    return general, installed
 
 
 def _parse_installed_files_section(ini: configparser.ConfigParser) -> list[dict[str, str]]:
@@ -1344,6 +1403,9 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
         except Exception:
             logger.debug("MO2 scan progress callback rejected initial update", exc_info=True)
     category_store = Mo2CategoryStore.open(mods_dir.parent, mods_dir, logger)
+    nexus_category_names = category_store.nexus_names() if chosen_selection["categories"] else {}
+    if nexus_category_names:
+        manifest.setdefault("extensions", {})["nexusCategories"] = nexus_category_names
     name_to_id: dict[str, str] = {}
     profile_mods: list[dict[str, Any]] = []
     exported_disabled_profile_members = 0
@@ -1384,9 +1446,11 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
             modid = None
         fileid = _get(custom, "nexusfileid", "fileid") or _get(general, "fileid")
         installed_files = _parse_installed_files_section(ini)
+        native_general = _mo2_native_entries(general, chosen_selection)
         modid, fileid = _derive_nexus_ids_from_installed_files(
             modid, fileid, installed_files, logger, mod_dir.name,
         )
+        other_game = mod_nexus_domain(game_domain, _get(general, "gamename")) if modid else None
         version = _get(general, "version") or _get(custom, "version")
         raw_category_id = _get(general, "category") or _get(custom, "categoryid")
         category_id = _normalize_mo2_category_id(raw_category_id)
@@ -1482,7 +1546,7 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
                 logger.warning("Invalid vortexProfileFeaturesJson in %s", mod_dir / "meta.ini")
         metadata: dict[str, Any] = {}
         for field, keys in {
-            "author": ("author",), "description": ("description",),
+            "author": ("author",), "uploader": ("uploader",), "description": ("description",),
             "bugMessage": ("bugmessage",), "pictureUrl": ("pictureurl",),
             "fileMD5": ("filemd5",), "fileSize": ("filesize", "filesizebytes"),
             "newestFileId": ("newestfileid",), "uploadedTimestamp": ("uploadedtimestamp",),
@@ -1681,7 +1745,8 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
             "id": mod_ref,
             "name": strip_mod_name_version_suffix(mod_dir.name),
             "archive": archive_info,
-            "identifiers": {"nexusModId": modid, "nexusFileId": fileid, "other": {}},
+            "identifiers": {"nexusModId": modid, "nexusFileId": fileid,
+                            **({"nexusGameDomain": other_game} if other_game else {}), "other": {}},
             "version": version,
             "metadata": metadata,
             "categories": ([{"id": str(category_id), "name": category_name,
@@ -1700,6 +1765,7 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
                     "metaIniPresent": (mod_dir / "meta.ini").is_file(),
                     "hasRootFolder": any(child.is_dir() and child.name.casefold() == "root" for child in mod_dir.iterdir()),
                     "installedFiles": installed_files,
+                    **({"nativeGeneral": native_general} if native_general else {}),
                     "priorityFromProfile": None,
                     "modTypeStoredByCompanion": bool(mod_type),
                     "sourceManager": _get(custom, "sourcemanager"),
@@ -1728,6 +1794,14 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
                       or (_get(custom, "sourcemanager") or "").casefold() == "vortex") else {}),
             },
         }
+        nexus_category = "" if category_name else nexus_category_id(record) or _get(general, "nexuscategory")
+        if nexus_category in nexus_category_names:
+            # The mod has only a Nexus category number. MO2 knows the names of the Nexus categories.
+            name = nexus_category_names[nexus_category]
+            record["categories"] = [{
+                "id": nexus_category, "name": name, "source": "vortex",
+                "path": [{"id": nexus_category, "name": name, "nexusIds": [int(nexus_category)]}],
+            }]
         if isinstance(nexus_mod_page_requirements, dict):
             record["nexusModPageRequirements"] = nexus_mod_page_requirements
         mod_records[mod_ref] = record
@@ -2036,13 +2110,13 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
                             name,
                         )
                     else:
-                        logger.warning(
+                        logger.info(
                             "Profile modlist references missing mod folder: %s", name,
-                            extra=mod_issue_group_extra(
+                            extra={**user_note("user_note_folder_missing", [name]), **mod_issue_group_extra(
                                 "Missing MO2 mod folder", [name],
                                 issue="The source profile references a mod whose installed folder is missing.",
                                 details="The disabled profile entry was not exported as an installed mod.",
-                            ),
+                            )}
                         )
                     continue
                 mod_ref = name_to_id.get(name_key)
@@ -2054,14 +2128,14 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
                     if not enabled_state:
                         exported_disabled_profile_members += 1
                 else:
-                    logger.warning(
+                    logger.info(
                         "Profile modlist references %s mod folder: %s", "active" if marker == "+" else "deactivated", name,
-                        extra=mod_issue_group_extra(
+                        extra={**user_note("user_note_folder_missing", [name]), **mod_issue_group_extra(
                             "Missing MO2 mod folder", [name],
                             issue="The source profile references a mod whose installed folder is missing.",
                             details=("This enabled profile member could not be resolved to installed mod metadata."
                                      if marker == "+" else "This deactivated profile member could not be resolved to installed mod metadata."),
-                        ),
+                        )}
                     )
             enabled_members = sum(1 for entry in profile_mods if entry.get("enabled") is True)
             logger.info(
@@ -2110,7 +2184,7 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
         "preserved": 0, "fileIdentityIndexRefreshed": 0,
     }
     if chosen_selection.get("dependencies", True):
-        page_ids_to_fetch: set[str] = set()
+        page_ids_to_fetch: set[tuple[str, str]] = set()
         for source_record in manifest.get("mods", []):
             if not isinstance(source_record, dict):
                 continue
@@ -2119,7 +2193,13 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
             nexus_mod_id = identifiers.get("nexusModId")
             if source_kind_value != "nexus" or not has_positive_nexus_id(nexus_mod_id):
                 continue
+            page_domain = record_nexus_domain(source_record, game_domain) or game_domain
             existing_page = source_record.get("nexusModPageRequirements")
+            if (page_domain != game_domain and isinstance(existing_page, dict)
+                    and existing_page.get("gameDomain") not in (None, page_domain)):
+                # Older versions queried the page with the same number of the profile's game.
+                existing_page = None
+                source_record.pop("nexusModPageRequirements")
             existing_status = str(existing_page.get("status") or "").casefold() if isinstance(existing_page, dict) else ""
             file_index_present = (isinstance(existing_page, dict)
                                   and str(existing_page.get("primaryFileLookupStatus") or "").casefold() == "fetched"
@@ -2128,21 +2208,25 @@ def export_mo2(mods_dir: Path, profile_dir: Path | None, game_domain: str,
             if existing_status in {"fetched", "partial"} and (file_id_present or file_index_present):
                 nexus_page_lookup_summary["preserved"] += 1
                 continue
-            page_ids_to_fetch.add(str(nexus_mod_id))
+            page_ids_to_fetch.add((page_domain, str(nexus_mod_id)))
             if existing_status in {"fetched", "partial"} and not file_index_present:
                 nexus_page_lookup_summary["fileIdentityIndexRefreshed"] += 1
         nexus_page_lookup_summary["eligibleMods"] = len(page_ids_to_fetch)
         if page_ids_to_fetch:
-            fetched_pages = fetch_nexus_mod_page_requirements(
-                game_domain, sorted(page_ids_to_fetch, key=int), logger,
-                primary_file_lookup_mod_ids=sorted(page_ids_to_fetch, key=int),
-            )
+            fetched_pages: dict[tuple[str, str], Any] = {}
+            for page_domain in sorted({domain for domain, _mod_id in page_ids_to_fetch}):
+                page_ids = sorted((mod_id for domain, mod_id in page_ids_to_fetch if domain == page_domain), key=int)
+                for mod_id, page in fetch_nexus_mod_page_requirements(
+                    page_domain, page_ids, logger, primary_file_lookup_mod_ids=page_ids,
+                ).items():
+                    fetched_pages[(page_domain, mod_id)] = page
             for source_record in manifest.get("mods", []):
                 if not isinstance(source_record, dict):
                     continue
                 identifiers = source_record.get("identifiers") if isinstance(source_record.get("identifiers"), dict) else {}
                 nexus_mod_id = str(identifiers.get("nexusModId") or "").strip()
-                fetched_page = fetched_pages.get(nexus_mod_id)
+                fetched_page = fetched_pages.get(
+                    (record_nexus_domain(source_record, game_domain) or game_domain, nexus_mod_id))
                 if not isinstance(fetched_page, dict):
                     continue
                 status = str(fetched_page.get("status") or "").casefold()
@@ -2493,6 +2577,26 @@ def _read_manifest_and_members(bundle: Path, logger: logging.Logger) -> tuple[di
 
 
 
+FOMOD_PLUS_KEY = "FOMOD%20Plus\\fomod"  # MO2 compares the plugin name with upper and lower case
+
+
+def _mo2_ini_value(value: str) -> str:
+    """Quote JSON the way MO2 does.
+
+    MO2 drops the quotation marks of an unquoted value and splits it at its
+    commas, so neither MO2 nor FOMOD Plus could read the JSON again.
+    """
+    text = str(value).strip()
+    if not text.startswith(("{", "[")):
+        return value
+    try:
+        if not json.loads(text):
+            return value
+    except ValueError:
+        return value
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _patch_ini_sections(
     original: str,
     updates: dict[str, dict[str, str]],
@@ -2543,7 +2647,7 @@ def _patch_ini_sections(
                 continue
             if key in {k.casefold() for k in pending}:
                 actual = next(k for k in pending if k.casefold() == key)
-                lines[i] = f"{actual}={pending.pop(actual)}"
+                lines[i] = f"{actual}={_mo2_ini_value(pending.pop(actual))}"
         if remove_in_section:
             lines = [line for line in lines if line is not None]
             # Deletion shifts the current section's end; additions are safely
@@ -2561,10 +2665,16 @@ def _patch_ini_sections(
                 if re.match(r"^\s*\[[^\]]+\]\s*$", lines[i]):
                     end = i
                     break
-        additions = [f"{key}={value}" for key, value in pending.items()]
+        additions = [f"{key}={_mo2_ini_value(value)}" for key, value in pending.items()]
         if additions:
             lines[end:end] = additions
             # Further sections' indices shift, but we locate each section afresh in next iteration.
+    # Repair JSON which an earlier Toolkit version wrote without quotation marks.
+    for i, line in enumerate(lines):
+        key, separator, value = line.partition("=")
+        quoted = _mo2_ini_value(value) if separator else value
+        if quoted != value:
+            lines[i] = f"{FOMOD_PLUS_KEY if key.strip().casefold() == FOMOD_PLUS_KEY.casefold() else key}={quoted}"
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -2629,7 +2739,7 @@ def _write_native_fomod_plus_meta_ini(
         encoded_payload = json.dumps(native_payload, ensure_ascii=False, separators=(",", ":"))
         patched = _patch_ini_sections(
             existing_text,
-            {"Plugins": {"fomod%20plus\\fomod": encoded_payload}},
+            {"Plugins": {FOMOD_PLUS_KEY: encoded_payload}},
         )
         backup: Path | None = None
         if exists_now:
@@ -2767,13 +2877,14 @@ def apply_to_mo2(bundle: Path, mods_dir: Path, overwrite_existing_metadata: bool
             if selected_refs_for_categories is not None and mod_ref not in selected_refs_for_categories:
                 continue
             category_items = category_record.get("categories") if isinstance(category_record.get("categories"), list) else []
-            if not category_items or not isinstance(category_items[0], dict):
-                continue
-            category_info = category_items[0]
+            category_info = category_items[0] if category_items and isinstance(category_items[0], dict) else {}
             category_path = category_info.get("path")
             if not category_path and category_info.get("name"):
                 category_path = [category_info]
-            mapped_id = category_store.ensure_path(category_path, logger)
+            mapped_id = category_store.ensure_path(category_path, logger) if category_path else None
+            if mapped_id is None:
+                # Vortex may know only the Nexus number; MO2 has its own list of the Nexus categories.
+                mapped_id = category_store.id_for_nexus(nexus_category_id(category_record))
             if mapped_id is not None:
                 category_ids_by_ref[mod_ref] = mapped_id
         if apply_changes and category_store.modified:
@@ -3108,6 +3219,18 @@ def apply_to_mo2(bundle: Path, mods_dir: Path, overwrite_existing_metadata: bool
                         chosen_general["customURL"] = ""
             else:
                 chosen_general = general_values
+            target_mod_id = str(chosen_general.get("modid") or _get(current_general, "modid") or "")
+            same_mod = has_positive_nexus_id(nexus_mod_id) and target_mod_id == str(nexus_mod_id)
+            game_info = manifest.get("game") if isinstance(manifest.get("game"), dict) else {}
+            other_game = mo2_game_name(record_nexus_domain(record, game_info.get("domain"))) if same_mod else None
+            if other_game and (overwrite_existing_metadata or not _get(current_general, "gamename")):
+                chosen_general["gameName"] = other_game
+            if source_manager.casefold() == "mo2":
+                native_values, installed_values = _mo2_native_updates(
+                    record, effective_selection, current, same_mod, overwrite_existing_metadata)
+                chosen_general.update(native_values)
+                if installed_values:
+                    updates["installedFiles"] = installed_values
             chosen_custom = {k: v for k, v in custom_values.items() if v and
                              (not _get(current_custom, k) or overwrite_existing_metadata)}
             if version_metadata_selected and custom_values.get("version"):
@@ -3156,12 +3279,12 @@ def apply_to_mo2(bundle: Path, mods_dir: Path, overwrite_existing_metadata: bool
                 if overwrite_existing_metadata or current_plus_state not in {"known", "complete", "partial"}:
                     # A bare {} is only FOMOD Plus' archive-detected marker,
                     # not a selection. Replace it with the newly known record.
-                    updates.setdefault("Plugins", {})["fomod%20plus\\fomod"] = json.dumps(
+                    updates.setdefault("Plugins", {})[FOMOD_PLUS_KEY] = json.dumps(
                         native_fomod_payload, ensure_ascii=False, separators=(",", ":"),
                     )
                     native_fomod_write = True
                 elif current_plus_state == "partial" and reconstructed_target_fomod:
-                    updates.setdefault("Plugins", {})["fomod%20plus\\fomod"] = json.dumps(
+                    updates.setdefault("Plugins", {})[FOMOD_PLUS_KEY] = json.dumps(
                         native_fomod_payload, ensure_ascii=False, separators=(",", ":"),
                     )
                     native_fomod_write = True

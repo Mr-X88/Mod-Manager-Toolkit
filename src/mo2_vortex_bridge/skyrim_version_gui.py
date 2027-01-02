@@ -3,6 +3,7 @@
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
+from .app_paths import data_root
 from .localization import translate_source_text as _tr_source
 
 import base64
@@ -552,7 +553,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
         self.folder_var = tk.StringVar(master=self)
         self.reference_folder_var = tk.StringVar(master=self, value="")
         self.source_var = tk.StringVar(master=self, value=self._source_label("steam_reliquary"))
-        self.download_folder_var = tk.StringVar(master=self, value=str(Path(__file__).resolve().parents[2] / "patches"))
+        self.download_folder_var = tk.StringVar(master=self, value=str(data_root() / "patches"))
         self.target_var = tk.StringVar(master=self)
         self.current_var = tk.StringVar(master=self, value=self._t("skyrim_vm_not_detected"))
         self.action_var = tk.StringVar(master=self, value=self._t("skyrim_vm_choose_target"))
@@ -802,7 +803,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
             self.current_target_label.configure(text=self._t("skyrim_vm_catalog_hint"))
 
     def _refresh_local_catalog_rows(self, current_store: str | None = None) -> None:
-        base = Path(__file__).resolve().parents[2] / "patches"
+        base = data_root() / "patches"
         base.mkdir(parents=True, exist_ok=True)
         current_store = str(current_store or self.current.get("store") or "unknown").casefold()
         try:
@@ -1521,7 +1522,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
             self.current = {}
             self.current_var.set(self._t("skyrim_vm_not_detected"))
             self.action_var.set(self._t("skyrim_vm_choose_target"))
-            self.download_folder_var.set(str(Path(__file__).resolve().parents[2] / "patches"))
+            self.download_folder_var.set(str(data_root() / "patches"))
             self.completed_download_dir = None
             self.completed_download_target = ""
             self.selected_catalog_item = None
@@ -1542,7 +1543,7 @@ class SkyrimVersionManagerPanel(ttk.Frame):
 
     def _download_base(self) -> Path:
         # All downloaded game builds and patch archives are kept in the portable MVTB folder.
-        folder = Path(__file__).resolve().parents[2] / "patches"
+        folder = data_root() / "patches"
         folder.mkdir(parents=True, exist_ok=True)
         self.download_folder_var.set(str(folder))
         return folder

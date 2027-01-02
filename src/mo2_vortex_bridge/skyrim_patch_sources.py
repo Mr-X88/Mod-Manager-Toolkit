@@ -7,6 +7,7 @@ constructed only from locally cached, validated file-ID mappings.
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
+from .app_paths import data_root
 from .localization import translate_source_text as _tr_source
 from .version import APP_VERSION
 
@@ -522,7 +523,7 @@ def _install_changed_files(source: Path, destination: Path, *, backup_enabled: b
 
 
 def patch_storage_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return data_root()
 
 def _usable_windows_version_string(value: Any) -> str | None:
     """Return a normalized four-part version, ignoring generic resource placeholders."""

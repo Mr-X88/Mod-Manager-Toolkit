@@ -100,7 +100,7 @@ class CollectionGlobalOrderRuleTests(unittest.TestCase):
         self.assertNotIn("id", waiting[0]["reference"])
         self.assertEqual(self._mods()["target-a"]["rules"], [])
         self.assertEqual(first["nativeCollectionModRulesWritten"], 1)
-        self.assertIn("not installed yet", first["profileOrderEnforcementWarning"])
+        self.assertFalse(first["profileOrderEnforcementWarning"])  # the user gets a notification instead
 
         self._mods()["target-b"] = installed
         second = self._import(overwrite_existing_collection=True)
@@ -109,6 +109,40 @@ class CollectionGlobalOrderRuleTests(unittest.TestCase):
         self.assertNotIn("modRules", record)
         self.assertEqual(
             [rule["reference"] for rule in self._mods()["target-a"]["rules"]], [{"id": "target-b"}])
+
+    def test_rule_for_a_mod_outside_the_collection_is_left_out(self):
+        # The source profile still has a rule for a mod (or an old version) that is not a member.
+        self._clear_target_rules()
+        self.manifest["mods"][0]["extensions"]["vortex"]["modRules"] = [{
+            "type": "after", "reference": {"fileMD5": "c" * 32, "logicalFileName": "Old version.7z", "versionMatch": "1.0.0"}}]
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        result = self._import()
+        self.assertEqual(self._collection_json(result)["modRules"], [])
+        self.assertEqual(self._mods()["target-a"]["rules"], [])
+        self.assertEqual(result["loadOrderRulesDeferredUntilInstall"], 0)
+        self.assertEqual(result["nativeModRulesUnresolved"], [])
+        self.assertEqual(result["nativeModRulesExternalEndpointSkipped"], 1)
+
+    def _missing_data_note(self, **options):
+        with self.assertLogs(level="INFO") as logs:
+            self._import(**options)
+        notes = [note for item in logs.records if (note := getattr(item, "mvtb_user_note", None))]
+        self.assertNotIn("order rule(s) refer", "\n".join(logs.output))
+        return next((note[2] for note in notes if note[0] == "user_note_collection_data_missing"), [])
+
+    def test_only_a_member_without_files_archive_and_source_is_reported(self):
+        self._clear_target_rules()
+        self._uninstall("target-b")
+        self.assertEqual(self._missing_data_note(), [])  # the Nexus file is known
+        member = self.manifest["mods"][1]
+        member["identifiers"].update(nexusModId=None, nexusFileId=None)
+        member["source"] = {"kind": "manual", "url": None}
+        self.current_state["persistent"]["downloads"]["files"].pop("arc-b")
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.assertEqual(self._missing_data_note(overwrite_existing_collection=True), [member["name"]])
+        member["source"] = {"kind": "browse", "url": "https://example.test/mod"}
+        create_bundle(self.bundle_path, self.manifest, text_format=True)
+        self.assertEqual(self._missing_data_note(overwrite_existing_collection=True), [])
 
     def test_rule_for_a_single_file_does_not_order_the_whole_mod(self):
         self._clear_target_rules()

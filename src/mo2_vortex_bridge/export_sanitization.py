@@ -448,6 +448,16 @@ def sanitize_portable_collection_export(
     import json
 
     safe_manifest = deepcopy(manifest)
+    for record in safe_manifest.get("mods") or [] if isinstance(safe_manifest.get("mods"), list) else []:
+        extensions = record.get("extensions") if isinstance(record, dict) else None
+        mo2 = extensions.get("mo2") if isinstance(extensions, dict) else None
+        native = mo2.get("nativeGeneral") if isinstance(mo2, dict) else None
+        if isinstance(native, dict):
+            # Notes are private, and the other two belong to the Nexus account.
+            for private in ("notes", "comments", "endorsed", "tracked"):
+                native.pop(private, None)
+            if not native:
+                mo2.pop("nativeGeneral")
     safe_files = dict(extra_files or {})
     stats = {
         "personalFieldsRemoved": 0,
@@ -506,7 +516,14 @@ def sanitize_portable_collection_export(
                 if norm in _FINGERPRINT_PRIVATE_KEYS or norm.endswith("sourceinstallerchoicessha256"):
                     stats["sourceChoiceFingerprintsRemoved"] += 1
                     continue
-                if norm in _PERSONAL_IDENTITY_KEYS or any(
+                # The ID of a mod's uploader is public on Nexus and needed for the profile link.
+                # The same field of a Collection identifies its owner and is removed.
+                public_uploader_id = (
+                    norm == "uploaderid" and "mods" in parent_path and parent_path[-1] in {"metadata", "attributes"}
+                    and re.fullmatch(r"\d{1,12}", str(raw_value)) is not None
+                    and not {"collectionId", "collectionSlug", "editable"} & node.keys()
+                )
+                if (norm in _PERSONAL_IDENTITY_KEYS and not public_uploader_id) or any(
                     fragment in norm for fragment in (
                         "accesstoken", "refreshtoken", "token", "apikey", "password", "passwd",
                         "credential", "credentials", "clientsecret", "sessionsecret", "authorization",

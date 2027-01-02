@@ -8,7 +8,8 @@ import logging
 import pytest
 
 from mo2_vortex_bridge import mod_tools, transfer, transfer_gui, vortex_database
-from mo2_vortex_bridge.logging_setup import finish_run, mod_tools_notice, start_run
+from mo2_vortex_bridge.logging_setup import finish_run, start_run
+from mo2_vortex_bridge.user_notifications import user_notifications_notice
 from test_transfer_options_take_effect import DOMAIN, GAME, SELECTION, _mo2, _Vortex
 
 LOG = logging.getLogger("test-mod-tools")
@@ -289,6 +290,6 @@ def test_summary_and_completion_window_name_the_changed_tools(tmp_path):
     for _ in range(2):  # the second run changes nothing and must not hide the first
         mod_tools.register_mo2_tools(root, root / "profiles/P", context.logger)
     finish_run(context, "success")
-    notice = mod_tools_notice(context.run_dir, "Tools:")
-    assert notice.startswith("Tools:\n- MO2: Skyrim Script Extender (SKSE64) (skse64_loader.exe) => added: ")
-    assert mod_tools_notice(tmp_path, "Tools:") == ""
+    notice = user_notifications_notice(context.run_dir, "For you:")
+    assert notice.startswith("For you:\n- Tools added or corrected:\n    MO2: Skyrim Script Extender (SKSE64) (skse64_loader.exe) => added: ")
+    assert "MO2: Skyrim Script Extender" in (context.run_dir / "summary.log").read_text(encoding="utf-8")

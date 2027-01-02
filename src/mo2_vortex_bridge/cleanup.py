@@ -22,14 +22,19 @@ import stat
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .companion import with_general_header
 from .game_identity import identity_from_mo2, identity_from_vortex
 from .transfer import resolve_mo2_instance
 from .mo2_instance import mo2_instance_paths
+
+# Vortex renames a file of the game to this before it deploys a mod file with the same name.
+_VORTEX_BACKUP_SUFFIX = ".vortex_backup"
+
 
 class CleanupOperationAborted(RuntimeError):
     """The Shell interrupted a cleanup after reporting per-item outcomes."""
@@ -271,16 +276,6 @@ def _windows_delete_operation_flags(version_info: Any = None) -> int:
     return FOF_ALLOWUNDO
 
 
-MOD_CLEANUP_MODES = {
-    "uninstalled": "Uninstalled mods",
-    "disabled": "Mods disabled in every profile",
-    "all": "All mods",
-    "uninstalled_archives": "Archives of mods that are not installed",
-}
-
-MOD_ARCHIVE_SUFFIXES = {".7z", ".zip", ".zipx", ".rar"}
-
-
 def _is_reparse(path: Path) -> bool:
     try:
         info = path.lstat()
@@ -342,6 +337,7 @@ def _mo2_mod_metadata(folder: Path) -> dict[str, str]:
     parser = _read_ini(folder / "meta.ini")
     general = parser["General"] if parser.has_section("General") else {}
     bridge = parser["Bridge Metadata"] if parser.has_section("Bridge Metadata") else {}
+    files = parser["installedFiles"] if parser.has_section("installedFiles") else {}
 
     def first(*keys: str) -> str:
         for section in (general, bridge):
@@ -355,365 +351,11 @@ def _mo2_mod_metadata(folder: Path) -> dict[str, str]:
         "version": first("version", "modversion"),
         "archive": first("installationfile", "archive", "archivefile", "filename", "archivename"),
         "name": folder.name,
+        "mod_id": first("modid"),
+        "file_id": next((files[key] for key in files if re.fullmatch(r"\d+\\fileid", key)), ""),
     }
 
 
-
-
-def _iter_mod_archive_files(download_root: Path) -> tuple[list[Path], list[str]]:
-    """List archive payloads without following junctions, symlinks or reparse points."""
-    files: list[Path] = []
-    warnings: list[str] = []
-    if not download_root.is_dir() or _is_reparse(download_root):
-        return files, [f"Download directory is missing or unsafe: {download_root}"]
-    stack = [download_root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                rows = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
-                for entry in rows:
-                    candidate = Path(entry.path)
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError as exc:
-                        warnings.append(f"Could not inspect download entry {candidate}: {exc}")
-                        continue
-                    is_reparse = stat.S_ISLNK(info.st_mode) or bool(
-                        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-                    )
-                    if is_reparse:
-                        warnings.append(f"Skipped reparse point in downloads: {candidate}")
-                        continue
-                    if stat.S_ISDIR(info.st_mode):
-                        stack.append(candidate)
-                    elif stat.S_ISREG(info.st_mode) and candidate.suffix.casefold() in MOD_ARCHIVE_SUFFIXES:
-                        if _inside(candidate, download_root):
-                            files.append(candidate.resolve())
-        except OSError as exc:
-            warnings.append(f"Could not scan download directory {current}: {exc}")
-    files.sort(key=lambda item: (str(item.relative_to(download_root.resolve())).casefold(), str(item)))
-    return files, warnings
-
-
-def _mo2_uninstalled_archives_plan(root: Path) -> dict[str, Any]:
-    """Plan removal of MO2 mod archives that no installed mod's meta.ini references."""
-    root = resolve_mo2_instance(root)
-    configured_paths = mo2_instance_paths(root)
-    mods_root = Path(configured_paths["mods"])
-    if not mods_root.is_dir() or _is_reparse(mods_root):
-        raise ValueError(f"MO2 mods directory is missing or unsafe: {mods_root}")
-    download_root = _mo2_download_dir(root)
-    if download_root is None:
-        raise ValueError("Could not locate the MO2 downloads directory from ModOrganizer.ini or the instance folder.")
-
-    referenced: dict[str, set[str]] = {}
-    for child in sorted(mods_root.iterdir(), key=lambda item: item.name.casefold()):
-        if not child.is_dir() or _is_reparse(child) or child.name.casefold() == "overwrite" or child.name.casefold().endswith("_separator"):
-            continue
-        archive = _mo2_mod_metadata(child).get("archive", "")
-        if archive:
-            filename = Path(archive.replace("\\", "/")).name.casefold()
-            if filename:
-                referenced.setdefault(filename, set()).add(child.name)
-
-    archive_files, scan_warnings = _iter_mod_archive_files(download_root)
-    keep: list[dict[str, Any]] = []
-    delete: list[dict[str, Any]] = []
-    paths_to_trash: list[str] = []
-    for archive_path in archive_files:
-        relative = str(archive_path.relative_to(download_root.resolve())).replace("\\", "/")
-        filename_key = archive_path.name.casefold()
-        installed_mods = sorted(referenced.get(filename_key, set()), key=str.casefold)
-        item = {
-            "key": relative, "name": archive_path.name, "version": "", "archive": archive_path.name,
-            "profiles": installed_mods, "installed": bool(installed_mods),
-            "status": ("archive referenced by installed mod: " + ", ".join(installed_mods))
-                      if installed_mods else "archive is not referenced by any installed MO2 mod",
-            "path": str(archive_path),
-        }
-        if installed_mods:
-            keep.append(item)
-        else:
-            delete.append(item)
-            paths_to_trash.append(str(archive_path))
-
-    ini_path = configured_paths.get("ini") or (root / "ModOrganizer.ini")
-    ini = _read_ini(Path(ini_path))
-    game_value = next((str(ini[section].get(key, "") or "").strip()
-                       for section in ini.sections() for key in ("gamename", "game", "selectedgame")
-                       if str(ini[section].get(key, "") or "").strip()), "")
-    identity = identity_from_mo2(game_value) if game_value else None
-    if not game_value:
-        raise ValueError("Could not identify the game configured in this MO2 instance's ModOrganizer.ini.")
-    return {
-        "manager": "MO2", "root": str(root), "game_id": identity.vortex_id,
-        "game_name": identity.display_name or game_value, "mode": "uninstalled_archives",
-        "profiles": [], "keep": keep, "delete": delete,
-        "paths_to_trash": sorted(set(paths_to_trash), key=str.casefold),
-        "profile_files": [], "vortex_delete_prefixes": [], "vortex_patch": {},
-        "download_root": str(download_root), "warnings": scan_warnings,
-    }
-
-
-def _vortex_uninstalled_archives_plan(root: Path, game_id: str, *, forget_game: bool = False) -> dict[str, Any]:
-    """Plan removal of Vortex archives that have no installed mod/staging reference."""
-    from .vortex_files import resolve_vortex_user_data_folder
-    from .vortex_leveldb import load_vortex_cleanup_state
-    from .vortex_direct import _resolve_staging_folder
-
-    root = resolve_vortex_user_data_folder(root)
-    if forget_game and (not game_id or game_id in {".", ".."} or any(char in game_id for char in ("/", "\\", "\0"))):
-        raise ValueError(f"Unsafe Vortex game ID for game removal: {game_id!r}")
-    forget_candidate_root = root / str(game_id) if forget_game else None
-    state = load_vortex_cleanup_state(root, logging.getLogger("mvtb.cleanup"))
-    persistent = state.get("persistent") if isinstance(state.get("persistent"), dict) else {}
-    mods_root = persistent.get("mods") if isinstance(persistent.get("mods"), dict) else {}
-    downloads_root_state = persistent.get("downloads") if isinstance(persistent.get("downloads"), dict) else {}
-    downloads = downloads_root_state.get("files") if isinstance(downloads_root_state.get("files"), dict) else {}
-    download_root = _vortex_download_root(state, root, game_id)
-    if download_root is None or not download_root.is_dir() or _is_reparse(download_root):
-        raise ValueError("Could not safely locate the Vortex downloads directory. No archive cleanup plan was created.")
-
-    references_by_archive: dict[str, list[tuple[str, str]]] = {}
-    installed_archive_ids: set[str] = set()
-    uncertain_archive_ids: set[str] = set()
-    warnings: list[str] = []
-    try:
-        selected_staging = _resolve_staging_folder(state, root, game_id)
-    except Exception as exc:
-        raise ValueError(f"Could not resolve Vortex staging folder for {game_id}: {exc}") from exc
-    # Fail closed: if the selected game's staging root is missing or unsafe,
-    # every mod would look uninstalled and its archive could be deleted by mistake.
-    selected_staging_missing = False
-    if os.path.lexists(selected_staging) and _is_reparse(selected_staging):
-        raise ValueError(
-            "The selected Vortex staging folder is a symbolic link or reparse point; "
-            "no archive cleanup plan was created."
-        )
-    if not selected_staging.is_dir():
-        # If the user explicitly chose to forget the game and its configured
-        # staging root is inside the game-specific data folder that is being
-        # removed, an absent staging folder proves there are no installed
-        # payload folders there. External/custom staging roots remain fail-closed.
-        if forget_candidate_root is not None and _path_is_same_or_inside(selected_staging, forget_candidate_root):
-            selected_staging_missing = True
-            warnings.append(
-                f"The selected game's staging folder is already missing; no installed staging payloads can remain under {selected_staging}."
-            )
-        else:
-            raise ValueError(
-                "The selected Vortex staging folder is missing or unsafe; installed mods "
-                "cannot be identified reliably. No archive cleanup plan was created."
-            )
-
-    for other_game, other_records in mods_root.items():
-        if not isinstance(other_records, dict):
-            continue
-        canonical_game = str(other_game)
-        if canonical_game.casefold() == str(game_id).casefold():
-            staging = selected_staging
-        else:
-            try:
-                staging = _resolve_staging_folder(state, root, canonical_game)
-            except Exception as exc:
-                warnings.append(f"Could not resolve staging folder for {canonical_game}; its archives are protected: {exc}")
-                for record in other_records.values():
-                    if isinstance(record, dict) and record.get("archiveId"):
-                        uncertain_archive_ids.add(str(record.get("archiveId")))
-                continue
-        for mod_key, record in other_records.items():
-            if not isinstance(record, dict) or not record.get("archiveId"):
-                continue
-            archive_id = str(record.get("archiveId"))
-            references_by_archive.setdefault(archive_id, []).append((canonical_game, str(mod_key)))
-            folder = staging / str(mod_key)
-            if folder.exists() and _is_reparse(folder):
-                uncertain_archive_ids.add(archive_id)
-                warnings.append(f"Protected archive {archive_id}: staging folder is a reparse point: {folder}")
-                continue
-            if folder.is_dir() and _inside(folder, staging):
-                installed_archive_ids.add(archive_id)
-
-    delete: list[dict[str, Any]] = []
-    keep: list[dict[str, Any]] = []
-    paths_to_trash: list[str] = []
-    delete_prefixes: list[str] = []
-    deleted_download_ids: list[str] = []
-    vortex_archive_cleanup: dict[str, dict[str, str]] = {}
-    game_id_folded = str(game_id).casefold()
-
-    def _physical_archive_path(download: dict[str, Any], filename: str) -> Path | None:
-        raw_path = str(download.get("localPath") or "").strip() or filename.strip()
-        if not raw_path:
-            return None
-        candidate = Path(os.path.expandvars(raw_path)).expanduser()
-        if not candidate.is_absolute():
-            candidate = download_root / candidate
-        return candidate.resolve(strict=False)
-
-    # Protect a physical file if any download record points to it and that
-    # record is installed, belongs to another game, or cannot be classified.
-    # This prevents duplicate archive IDs from causing an installed archive
-    # to be moved just because a second, uninstalled record references it.
-    protected_physical_paths: set[str] = set()
-    for archive_id, download in downloads.items():
-        if not isinstance(download, dict):
-            continue
-        info = download.get("modInfo") if isinstance(download.get("modInfo"), dict) else {}
-        meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
-        filename = str(meta.get("fileName") or download.get("fileName") or Path(str(download.get("localPath") or "")).name)
-        candidate = _physical_archive_path(download, filename)
-        if candidate is None or not candidate.exists() or not _safe_regular_file(candidate) or not _inside(candidate, download_root):
-            continue
-        raw_game_values = download.get("game")
-        if isinstance(raw_game_values, list):
-            game_values = raw_game_values
-        elif isinstance(raw_game_values, str) and raw_game_values.strip():
-            game_values = [raw_game_values]
-        else:
-            game_values = [download.get("gameId")] if download.get("gameId") else []
-        game_values_folded = {str(value).casefold() for value in game_values if str(value).strip()}
-        refs = references_by_archive.get(str(archive_id), [])
-        other_game_refs = any(other_game.casefold() != game_id_folded for other_game, _key in refs)
-        protected = (
-            str(archive_id) in installed_archive_ids
-            or str(archive_id) in uncertain_archive_ids
-            or other_game_refs
-            or (game_values_folded and game_id_folded not in game_values_folded)
-            or (game_id_folded in game_values_folded and len(game_values_folded) > 1)
-            or (game_id_folded not in game_values_folded and not refs)
-        )
-        if protected:
-            protected_physical_paths.add(os.path.normcase(str(candidate)))
-
-    for archive_id, download in sorted(downloads.items(), key=lambda item: str(item[0]).casefold()):
-        if not isinstance(download, dict):
-            continue
-        info = download.get("modInfo") if isinstance(download.get("modInfo"), dict) else {}
-        meta = info.get("meta") if isinstance(info.get("meta"), dict) else {}
-        filename = str(meta.get("fileName") or download.get("fileName") or Path(str(download.get("localPath") or "")).name)
-        version = str(meta.get("fileVersion") or meta.get("version") or "")
-        raw_game_values = download.get("game")
-        if isinstance(raw_game_values, list):
-            game_values = raw_game_values
-        elif isinstance(raw_game_values, str) and raw_game_values.strip():
-            game_values = [raw_game_values]
-        else:
-            game_values = [download.get("gameId")] if download.get("gameId") else []
-        game_values_folded = {str(value).casefold() for value in game_values if str(value).strip()}
-        refs = references_by_archive.get(str(archive_id), [])
-        other_game_refs = [(other_game, key) for other_game, key in refs if other_game.casefold() != game_id_folded]
-        if (str(archive_id) in installed_archive_ids or str(archive_id) in uncertain_archive_ids
-                or other_game_refs
-                or (game_values_folded and game_id_folded not in game_values_folded)
-                or (game_id_folded in game_values_folded and len(game_values_folded) > 1)):
-            reason = (
-                "archive is used by an installed mod" if str(archive_id) in installed_archive_ids else
-                "archive identity is uncertain because staging data could not be checked" if str(archive_id) in uncertain_archive_ids else
-                "archive is referenced by another game" if other_game_refs else
-                "download record is shared by multiple games" if len(game_values_folded) > 1 else
-                "download record belongs to another game"
-            )
-            keep.append({"key": str(archive_id), "name": filename or str(archive_id), "version": version,
-                         "archive": filename, "profiles": [], "installed": True, "status": reason, "path": ""})
-            continue
-        # Only clean records which are actually known to belong to the selected
-        # game. Unlabelled, unreferenced downloads are not safe to classify.
-        if game_id_folded not in game_values_folded and not refs:
-            keep.append({"key": str(archive_id), "name": filename or str(archive_id), "version": version,
-                         "archive": filename, "profiles": [], "installed": False,
-                         "status": "unassigned download record; kept because its game cannot be proven", "path": ""})
-            continue
-        candidate = _physical_archive_path(download, filename)
-        if candidate and candidate.exists() and (not _safe_regular_file(candidate) or not _inside(candidate, download_root)):
-            keep.append({"key": str(archive_id), "name": filename or candidate.name, "version": version,
-                         "archive": filename, "profiles": [], "installed": False,
-                         "status": "kept because the archive path is outside the safe Vortex download directory", "path": str(candidate)})
-            warnings.append(f"Kept Vortex download outside the configured download folder: {candidate}")
-            continue
-        if candidate and os.path.normcase(str(candidate)) in protected_physical_paths:
-            keep.append({"key": str(archive_id), "name": filename or candidate.name, "version": version,
-                         "archive": filename, "profiles": [], "installed": False,
-                         "status": "kept because the same physical archive is referenced by a protected download record", "path": str(candidate)})
-            continue
-        item = {"key": str(archive_id), "name": filename or str(archive_id), "version": version,
-                "archive": filename, "profiles": [], "installed": False,
-                "status": "archive belongs to a mod that is not installed", "path": str(candidate) if candidate and candidate.is_file() else ""}
-        delete.append(item)
-        archive_prefix = f"persistent###downloads###files###{archive_id}"
-        delete_prefixes.append(archive_prefix)
-        deleted_download_ids.append(str(archive_id))
-        archive_path = str(candidate) if candidate and candidate.is_file() else ""
-        vortex_archive_cleanup[str(archive_id)] = {
-            "prefix": archive_prefix,
-            "path": archive_path,
-        }
-        if archive_path:
-            paths_to_trash.append(archive_path)
-
-    forget_game_path = ""
-    forget_game_prefixes: list[str] = []
-    forget_game_patch: dict[str, Any] = {}
-    forget_game_profile_ids: list[str] = []
-    forget_game_data_root = ""
-    if forget_game:
-        if not game_id or game_id in {".", ".."} or any(char in game_id for char in ("/", "\\", "\0")):
-            raise ValueError(f"Unsafe Vortex game ID for game removal: {game_id!r}")
-        game_data_root = root / game_id
-        forget_game_data_root = str(game_data_root.resolve(strict=False))
-        # Only the immediate game-id folder directly below this instance's
-        # user-data root is eligible. Never follow a junction/symlink.
-        if game_data_root.parent.resolve(strict=True) != root.resolve(strict=True):
-            raise ValueError(f"Vortex game data folder is outside the selected instance: {game_data_root}")
-        if os.path.lexists(game_data_root):
-            if _is_reparse(game_data_root):
-                raise ValueError(f"Refusing to remove a Vortex game data folder that is a reparse point: {game_data_root}")
-            if not game_data_root.is_dir():
-                raise ValueError(f"The Vortex game data path is not a directory: {game_data_root}")
-        # Global downloads and the actual game installation are never removed
-        # as a side effect of forgetting a game. If either lives inside this
-        # folder, fail closed instead of deleting shared/user data.
-        game_location = _vortex_game_location(state, game_id)
-        for label, protected in (("downloads", download_root), ("game installation", game_location)):
-            if protected is not None and _path_is_same_or_inside(protected.resolve(strict=False), game_data_root.resolve(strict=False)):
-                raise ValueError(
-                    f"Cannot forget {game_id}: the configured {label} folder is inside its Vortex data folder ({game_data_root}). "
-                    "Move that protected location first; nothing was deleted."
-                )
-        forget_game_prefixes, forget_game_patch, forget_game_profile_ids = _vortex_forget_game_database_ops(state, game_id)
-        if game_data_root.exists():
-            forget_game_path = str(game_data_root.resolve(strict=True))
-            paths_to_trash.append(forget_game_path)
-        if not _inside(selected_staging, game_data_root):
-            warnings.append(
-                f"The configured mod staging folder is outside {game_data_root}; it will be preserved. "
-                "Only the selected game's Vortex user-data folder and database references are removed."
-            )
-
-    try:
-        game_name = identity_from_vortex(game_id).display_name or game_id
-    except Exception:
-        game_name = game_id
-    return {
-        "manager": "Vortex", "root": str(root), "game_id": str(game_id),
-        "game_name": game_name, "mode": "uninstalled_archives", "profiles": [],
-        "keep": keep, "delete": delete,
-        "paths_to_trash": sorted(set(paths_to_trash), key=str.casefold),
-        "profile_files": [], "vortex_delete_prefixes": sorted(set(delete_prefixes)),
-        "vortex_patch": {}, "staging_root": str(selected_staging),
-        "download_root": str(download_root),
-        "vortex_deleted_download_ids": sorted(set(deleted_download_ids)),
-        "vortex_archive_cleanup": vortex_archive_cleanup,
-        "vortex_forget_game": bool(forget_game),
-        "vortex_forget_game_staging_missing": bool(selected_staging_missing),
-        "vortex_forget_game_path": forget_game_path,
-        "vortex_forget_game_delete_prefixes": forget_game_prefixes,
-        "vortex_forget_game_patch": forget_game_patch,
-        "vortex_forget_game_profile_ids": forget_game_profile_ids,
-        "vortex_game_data_roots": [forget_game_data_root] if forget_game_data_root else [],
-        "warnings": warnings,
-    }
 
 
 
@@ -857,6 +499,20 @@ def _vortex_path_reparse_component(path: Path, root: Path, *, allow_final_file_s
     return None
 
 
+def _file_batches(items: list[Any]) -> list[list[Any]]:
+    return [items[start:start + 128] for start in range(0, len(items), 128)]
+
+
+def _run_file_batches(work: Callable[[Any], Any], batches: list[Any]) -> Iterator[Any]:
+    """Run ``work`` for each batch in a few threads and yield the results in order.
+
+    Nearly all the time of such work is waiting for the drive. After an error
+    no further batch starts, and the error is raised here.
+    """
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        yield from pool.map(work, batches)
+
+
 def _index_vortex_manifest_tree(
     root: Path,
     wanted_files: set[tuple[str, ...]],
@@ -888,6 +544,7 @@ def _index_vortex_manifest_tree(
     wanted_file_keys = {key(parts) for parts in wanted_files}
     wanted_dir_keys = {key(parts) for parts in wanted_directories}
     indexed: dict[str, os.stat_result] = {}
+    without_id: list[tuple[str, str]] = []
     blocked_dirs: dict[str, str] = {}
     directories_scanned = 0
     entries_seen = 0
@@ -917,17 +574,10 @@ def _index_vortex_manifest_tree(
                         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
                     )
                     if is_wanted_file:
-                        if not info.st_ino:
-                            # Windows directory listings contain no file ID. Without it
-                            # every pair needs a slower samefile() call, and a changed
-                            # timestamp alone would invalidate a reviewed preview.
-                            try:
-                                info = os.lstat(entry.path)
-                            except OSError as exc:
-                                raise OSError(
-                                    f"Could not inspect Vortex {label} path {entry.path}: {exc}"
-                                ) from exc
-                        indexed[relative_key] = info
+                        if info.st_ino:
+                            indexed[relative_key] = info
+                        else:
+                            without_id.append((relative_key, entry.path))
                     if is_wanted_dir:
                         if is_reparse or not stat.S_ISDIR(info.st_mode):
                             blocked_dirs[relative_key] = entry.path
@@ -935,6 +585,21 @@ def _index_vortex_manifest_tree(
                             stack.append((Path(entry.path), parts))
         except OSError as exc:
             raise OSError(f"Could not enumerate Vortex {label} directory {current}: {exc}") from exc
+
+    def read_ids(batch: list[tuple[str, str]]) -> list[tuple[str, os.stat_result]]:
+        rows = []
+        for relative_key, path in batch:
+            try:
+                rows.append((relative_key, os.lstat(path)))
+            except OSError as exc:
+                raise OSError(f"Could not inspect Vortex {label} path {path}: {exc}") from exc
+        return rows
+
+    # Windows directory listings contain no file ID. Without it every pair needs
+    # a slower samefile() call, and a changed timestamp alone would invalidate a
+    # reviewed preview.
+    for rows in _run_file_batches(read_ids, _file_batches(without_id)):
+        indexed.update(rows)
 
     return {
         "files": indexed,
@@ -1260,7 +925,7 @@ def _build_vortex_deployment_purge_plan(
     })
 
     targets = [
-        {"deployed": str(deployed), "source": str(source)}
+        (str(deployed), str(source))
         for deployed, source, action in target_actions.values() if action == "unlink"
     ]
     return {
@@ -1283,8 +948,8 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
     and manager records, but preserve all files in the actual game folder
     because their ownership can no longer be proved. In both paths, remove only the
     selected game's Vortex data and manager references, preserve its discovery
-    entry (so Vortex lists it as Unmanaged), and leave downloads and their
-    complete records untouched.
+    entry, and leave downloads and their complete records untouched. Afterwards
+    the game gets an empty profile, so that it stays managed.
     """
     from .vortex_files import resolve_vortex_user_data_folder
     from .vortex_leveldb import load_vortex_cleanup_state
@@ -1396,7 +1061,7 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
                 else:
                     deployment_purge["status"] = "not_required_no_game_path"
             else:
-                deployment_purge = _build_vortex_deployment_purge_plan(game_location, staging)
+                deployment_purge = _build_vortex_deployment_purge_plan(game_location, staging, include_targets=True)
                 if deployment_purge.get("status") == "not_found":
                     deployment = persistent_state.get("deployment") if isinstance(persistent_state.get("deployment"), dict) else {}
                     purged_branch = deployment.get("purged") if isinstance(deployment.get("purged"), dict) else {}
@@ -1456,6 +1121,9 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
         )
 
     delete_prefixes, patch, profile_ids = _vortex_forget_game_database_ops(state, game_id)
+    if not (game_data_root.exists() or delete_prefixes or patch or deployment_purge.get("manifest_path")):
+        # Already removed: a missing staging folder is then no finding.
+        warnings.clear()
     try:
         game_name = identity_from_vortex(game_id).display_name or game_id
     except Exception:
@@ -1554,7 +1222,8 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
         int(deployment_purge.get("file_count") or 0), int(deployment_purge.get("unlink_count") or 0),
         int(deployment_purge.get("external_count") or 0), int(deployment_purge.get("missing_count") or 0),
     )
-    return {
+    from .cleanup_vortex_profile import hide_untouched_profile
+    return hide_untouched_profile({
         "manager": "Vortex", "root": str(root), "game_id": game_id,
         "game_name": game_name, "mode": "game_category", "profiles": profiles_for_preview,
         "keep": save_keep_rows, "delete": [], "game_data_delete": category_preview_rows,
@@ -1567,6 +1236,9 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
         "vortex_forget_game": True, "vortex_game_category": True,
         "vortex_game_category_inventory": category_inventory,
         "vortex_game_category_payload_inventory": payload_inventory,
+        # The check right before the removal hands its links over, so that they
+        # are not all looked up a second time.
+        "_vortex_unlink_targets": deployment_purge.get("unlink_targets"),
         "vortex_game_category_required_paths": sorted(set(required_paths), key=str.casefold),
         "vortex_game_category_registered_mods": registered_mods,
         "vortex_game_category_profile_count": profile_count,
@@ -1619,7 +1291,7 @@ def _vortex_game_category_plan(root: Path, game_id: str) -> dict[str, Any]:
         "vortex_forget_game_profile_ids": profile_ids,
         "vortex_game_data_roots": [str(game_data_root.resolve(strict=False))],
         "warnings": warnings,
-    }
+    }, state)
 
 
 def _vortex_forget_game_database_ops(state: dict[str, Any], game_id: str) -> tuple[list[str], dict[str, Any], list[str]]:
@@ -1753,30 +1425,6 @@ def _read_mo2_profiles(root: Path, profiles_dir: Path | None = None) -> tuple[li
     return profiles, active_by_name, members_by_name, display_names
 
 
-def _mo2_download_dir(root: Path) -> Path | None:
-    try:
-        configured = Path(mo2_instance_paths(resolve_mo2_instance(root))["downloads"])
-    except (OSError, ValueError, RuntimeError):
-        return None
-    try:
-        if configured.is_dir() and not _is_reparse(configured):
-            return configured.resolve()
-    except OSError:
-        return None
-    return None
-
-
-def _archive_reference_counts(mod_folders: list[Path]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for folder in mod_folders:
-        archive = _mo2_mod_metadata(folder).get("archive", "")
-        if archive:
-            counts[Path(archive.replace("\\", "/")).name.casefold()] = counts.get(
-                Path(archive.replace("\\", "/")).name.casefold(), 0
-            ) + 1
-    return counts
-
-
 def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
     root = resolve_mo2_instance(root)
     configured_paths = mo2_instance_paths(root)
@@ -1800,20 +1448,19 @@ def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
     if not mods_root.is_dir() or _is_reparse(mods_root):
         raise ValueError(f"MO2 mods directory is missing or unsafe: {mods_root}")
     folders: list[Path] = []
+    separators: list[Path] = []
     for child in sorted(mods_root.iterdir(), key=lambda p: p.name.casefold()):
         if not child.is_dir():
             continue
         if _is_reparse(child):
             raise ValueError(f"MO2 mod directory is a symbolic link or reparse point: {child}")
-        if child.name.casefold() == "overwrite" or child.name.casefold().endswith("_separator"):
+        if child.name.casefold() == "overwrite":
             continue
-        folders.append(child)
+        (separators if child.name.casefold().endswith("_separator") else folders).append(child)
     installed_by_name = {folder.name.casefold(): folder for folder in folders}
     installed_items: dict[str, dict[str, Any]] = {}
-    metadata_by_folder: dict[str, dict[str, str]] = {}
     for folder in folders:
         metadata = _mo2_mod_metadata(folder)
-        metadata_by_folder[folder.name.casefold()] = metadata
         folded = folder.name.casefold()
         installed_items[folded] = {
             "key": folder.name, "name": folder.name, "version": metadata["version"],
@@ -1837,9 +1484,12 @@ def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
         }
 
     targets: set[str]
-    if mode == "uninstalled":
+    if mode == "not_installed":
         targets = set(stale_items)
     elif mode == "disabled":
+        if folders and not any(_safe_regular_file(Path(profile["path"]) / "modlist.txt") for profile in profiles):
+            # Without a mod list every mod would look disabled.
+            raise ValueError(f"No MO2 profile with a mod list was found: {profiles_root}. Nothing was deleted.")
         targets = {key for key, item in installed_items.items() if not item["active_profiles"]}
     elif mode == "all":
         targets = set(installed_items) | set(stale_items)
@@ -1850,32 +1500,6 @@ def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
     delete_items = [all_items[key] for key in sorted(targets) if key in all_items]
     keep_items = [item for key, item in sorted(all_items.items()) if key not in targets]
 
-    # Only remove downloads explicitly linked by selected MO2 meta.ini records,
-    # and only when no retained installed mod still references that archive.
-    download_paths: list[str] = []
-    downloads_root = _mo2_download_dir(root)
-    if downloads_root is not None:
-        refs: dict[str, int] = {}
-        for metadata in metadata_by_folder.values():
-            archive_value = metadata.get("archive", "")
-            if archive_value:
-                archive_key = Path(archive_value.replace("\\", "/")).name.casefold()
-                refs[archive_key] = refs.get(archive_key, 0) + 1
-        for item in delete_items:
-            if not item.get("installed") or not item.get("archive"):
-                continue
-            archive_name = Path(str(item["archive"]).replace("\\", "/")).name
-            folded = archive_name.casefold()
-            if not archive_name or refs.get(folded, 0) > sum(
-                1 for value in delete_items if Path(str(value.get("archive") or "").replace("\\", "/")).name.casefold() == folded
-            ):
-                continue
-            candidate = downloads_root / archive_name
-            if _safe_regular_file(candidate) and _inside(candidate, downloads_root):
-                download_paths.append(str(candidate.resolve()))
-        # Avoid duplicate physical paths.
-        download_paths = sorted(set(download_paths), key=str.casefold)
-
     profile_files = []
     for profile in profiles:
         modlist = Path(profile["path"]) / "modlist.txt"
@@ -1883,15 +1507,39 @@ def _mo2_plan(root: Path, mode: str) -> dict[str, Any]:
             profile_files.append({"profile": profile["name"], "path": str(modlist)})
 
     delete_paths = [item["path"] for item in delete_items if item.get("path")]
-    delete_paths.extend(download_paths)
+    game_data_delete: list[dict[str, Any]] = []
+    profile_paths: list[str] = []
+    if mode == "all":
+        if not _mo2_category_root_is_empty(profiles_root.resolve(), {"profiles": profiles_root}, Path(ini_path)):
+            profile_paths = [profile["path"] for profile in profiles]
+        game_data_delete = [{
+            "key": path, "name": Path(path).name, "version": "", "archive": "", "profiles": [], "status": status,
+        } for status, paths in (
+            ("MO2 profile with its settings and saves", profile_paths),
+            ("MO2 separator", [str(folder) for folder in separators]),
+        ) for path in paths]
+        delete_paths.extend(item["key"] for item in game_data_delete)
+    # Archives and their .meta files always stay.
+    downloads_root = Path(configured_paths["downloads"]).resolve(strict=False)
+    for path in delete_paths:
+        if _path_is_same_or_inside(downloads_root, Path(path).resolve(strict=False)):
+            raise ValueError(f"The MO2 download folder ({downloads_root}) is inside a folder to be deleted ({path}). Nothing was deleted.")
     return {
         "manager": "MO2", "root": str(root), "game_id": identity.vortex_id,
         "game_name": identity.display_name or game_value, "mode": mode,
         "profiles": profiles, "keep": keep_items, "delete": delete_items,
+        "game_data_delete": game_data_delete, "mo2_profile_paths": profile_paths,
         "paths_to_trash": sorted(set(delete_paths), key=str.casefold),
         "profile_files": profile_files, "vortex_delete_prefixes": [],
         "vortex_patch": {}, "warnings": [],
     }
+
+
+_MO2_DEFAULT_PROFILE_LINE = b"selected_profile=@ByteArray(Default)"
+_EMPTY_MO2_PROFILE_FILES = {
+    "modlist.txt": b"# This file was automatically generated by Mod Organizer.\r\n",
+    "archives.txt": b"",
+}
 
 
 def _mo2_configured_category_roots(root: Path, *, allow_empty: bool = False) -> tuple[dict[str, Path], Path | None]:
@@ -2012,6 +1660,29 @@ def _mo2_configured_category_roots(root: Path, *, allow_empty: bool = False) -> 
     return roots, downloads_root
 
 
+def _mo2_category_root_is_empty(target: Path, roots: dict[str, Path], ini_path: Path) -> bool:
+    """Tell whether nothing of the user is left in one MO2 data folder.
+
+    The removal leaves empty folders and an empty profile Default behind, which
+    MO2 needs to start. A later scan must not offer these for deletion again.
+    """
+    entries = list(target.iterdir())
+    if not entries:
+        return True
+    if target != Path(roots["profiles"]).resolve(strict=False) or [item.name for item in entries] != ["Default"]:
+        return False
+    profile = entries[0]
+    if _is_reparse(profile) or not profile.is_dir():
+        return False
+    for item in profile.iterdir():
+        if item.name not in _EMPTY_MO2_PROFILE_FILES or not _safe_regular_file(item):
+            return False
+        if item.read_bytes() != _EMPTY_MO2_PROFILE_FILES[item.name]:
+            return False
+    # An interrupted run can leave the setting on a deleted profile. Another run repairs it.
+    return _MO2_DEFAULT_PROFILE_LINE in ini_path.read_bytes().splitlines()
+
+
 def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str, Any]:
     """Build a permanent, preview-first removal plan for one MO2 instance/game.
 
@@ -2044,6 +1715,8 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
         {Path(value).resolve(strict=True) for value in target_roots if value.exists()},
         key=lambda value: str(value).casefold(),
     )
+    ini_path = Path(mo2_instance_paths(root)["ini"])
+    target_roots = [value for value in target_roots if not _mo2_category_root_is_empty(value, roots, ini_path)]
 
     payload_inventory: dict[str, dict[str, Any]] = {}
     for target in target_roots:
@@ -2057,7 +1730,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
 
     profile_rows: list[dict[str, Any]] = []
     profiles_root = roots["profiles"]
-    with os.scandir(profiles_root) if profiles_root.exists() else nullcontext(()) as entries:
+    with os.scandir(profiles_root) if profiles_root in target_roots else nullcontext(()) as entries:
         for entry in sorted(entries, key=lambda item: (item.name.casefold(), item.name)):
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode) or bool(
@@ -2091,7 +1764,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
         "profiles": [],
         "status": "permanently deleted; downloaded archives are preserved",
     } for kind, target in (("mods", roots["mods"]), ("profiles", roots["profiles"])) if target in target_roots]
-    if overwrite is not None and overwrite.exists() and not _path_is_same_or_inside(overwrite, roots["mods"]):
+    if overwrite is not None and overwrite in target_roots and overwrite != roots["mods"]:
         category_rows.append({
             "key": str(overwrite), "name": f"{game_name} — MO2 Overwrite directory",
             "version": f"{payload_inventory[str(overwrite)]['files']} files · {payload_inventory[str(overwrite)]['folders']} folders",
@@ -2104,7 +1777,7 @@ def _mo2_game_category_plan(root: Path, game_id: str | None = None) -> dict[str,
         "The MO2 application, ModOrganizer.ini, actual game installation, and configured Downloads directory are preserved.",
         "Afterwards MMT creates empty folders and an empty profile named Default, and selects it in ModOrganizer.ini.",
         "External/shared MO2 mod or profile directories are not supported by this operation; the preview refuses to delete them.",
-    ]
+    ] if target_roots else []
     log = logging.getLogger("mvtb.cleanup")
     log.info(
         "MO2 game-category preview: game=%s mods=%d profiles=%d roots=%d files=%d folders=%d bytes=%d downloads=preserved",
@@ -2137,7 +1810,11 @@ def _prepare_empty_mo2_instance(plan: dict[str, Any], log: logging.Logger) -> bo
     """
     try:
         root = resolve_mo2_instance(str(plan.get("root") or ""))
-        roots, _downloads = _mo2_configured_category_roots(root, allow_empty=True)
+        if plan.get("mo2_game_category"):
+            roots, _downloads = _mo2_configured_category_roots(root, allow_empty=True)
+        else:
+            configured = mo2_instance_paths(root)
+            roots = {kind: Path(configured[kind]) for kind in ("mods", "profiles", "overwrite")}
         for path in roots.values():
             if path is not None:
                 path.mkdir(parents=True, exist_ok=True)
@@ -2145,12 +1822,12 @@ def _prepare_empty_mo2_instance(plan: dict[str, Any], log: logging.Logger) -> bo
         profile.mkdir(exist_ok=True)
         modlist = profile / "modlist.txt"
         if not modlist.exists():
-            modlist.write_bytes(b"# This file was automatically generated by Mod Organizer.\r\n")
+            modlist.write_bytes(_EMPTY_MO2_PROFILE_FILES["modlist.txt"])
         (profile / "archives.txt").touch()
 
         ini = mo2_instance_paths(root)["ini"]
         original = ini.read_bytes()
-        line = b"selected_profile=@ByteArray(Default)"
+        line = _MO2_DEFAULT_PROFILE_LINE
         updated, count = re.subn(rb"(?mi)^[ \t]*selected_profile[ \t]*=[^\r\n]*", lambda _match: line, original)
         if not count:
             newline = b"\r\n" if b"\r\n" in original else b"\n"
@@ -2832,7 +2509,7 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
     downloads = downloads_root_state.get("files") if isinstance(downloads_root_state.get("files"), dict) else {}
     profile_entries = _vortex_game_profile_entries(state, game_id)
     profiles = {entry["prefix"]: entry["profile"] for entry in profile_entries}
-    if not profiles and mode != "all":
+    if not profiles and game_mods and mode == "disabled":
         raise ValueError(f"No Vortex profiles were found for game '{game_id}'.")
     try:
         staging_root = _resolve_staging_folder(state, root, game_id)
@@ -2875,7 +2552,7 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
         }
 
     targets: set[str]
-    if mode == "uninstalled":
+    if mode == "not_installed":
         targets = {key for key, item in all_items.items() if not item["installed"]}
     elif mode == "disabled":
         targets = {key for key, item in all_items.items() if item["installed"] and not item["active_profiles"]}
@@ -2951,23 +2628,10 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
                 "status": "protected path; never moved to Recycle Bin",
             })
 
-    # Archive files and download state are removed only if the archive is not
-    # referenced by another game's mod record and the download row is game-only.
-    # The full-game reset (mode=all) deliberately preserves the complete
-    # downloads folder and its LevelDB records.
-    all_mods_by_game = mods_root if isinstance(mods_root, dict) else {}
-    references_by_archive: dict[str, list[str]] = {}
-    for other_game, other_records in all_mods_by_game.items():
-        if not isinstance(other_records, dict):
-            continue
-        for other_key, record in other_records.items():
-            if isinstance(record, dict) and record.get("archiveId"):
-                references_by_archive.setdefault(str(record["archiveId"]), []).append(f"{other_game}/{other_key}")
+    # Archive files and the entries of the Vortex download list always stay.
     delete_prefixes: list[str] = []
     vortex_partial_cleanup: dict[str, dict[str, Any]] = {}
-    target_mod_references = {f"{game_id}/{item['key']}".casefold() for item in delete_items}
     for key, item in ((str(item["key"]), item) for item in delete_items):
-        archive_id = str(item.get("archive_id") or "")
         mod_prefix = f"persistent###mods###{game_id}###{key}"
         profile_prefixes = [f"{profile_entry['prefix']}###modState###{key}" for profile_entry in profile_entries]
         delete_prefixes.append(mod_prefix)
@@ -2976,45 +2640,7 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
             "path": str(item.get("path") or ""),
             "mod_prefix": mod_prefix,
             "profile_prefixes": profile_prefixes,
-            "archive_id": archive_id,
-            "archive_prefix": "",
-            "archive_path": "",
         }
-        if mode == "all" or not archive_id:
-            # Keep original archives, download metadata and the entire configured
-            # downloads directory when performing the selected-game reset.
-            continue
-        references = references_by_archive.get(archive_id, [])
-        non_target_references = [reference for reference in references
-                                 if reference.casefold() not in target_mod_references]
-        if non_target_references:
-            continue
-        download = downloads.get(archive_id) if isinstance(downloads.get(archive_id), dict) else {}
-        game_values = download.get("game") if isinstance(download.get("game"), list) else []
-        other_games = [str(value) for value in game_values if str(value).casefold() != str(game_id).casefold()]
-        if other_games:
-            # Keep multi-game download metadata and archive untouched.
-            continue
-        archive_prefix = f"persistent###downloads###files###{archive_id}"
-        delete_prefixes.append(archive_prefix)
-        archive_path = ""
-        if download_root is not None:
-            local = str(download.get("localPath") or "").strip()
-            if local:
-                candidate = Path(os.path.expandvars(local)).expanduser()
-                if not candidate.is_absolute():
-                    candidate = download_root / candidate
-                # Another remaining mod can use the same file through its own row.
-                used_by_other_mod = any(
-                    reference.casefold() not in target_mod_references
-                    for other_id, row in downloads.items()
-                    if isinstance(row, dict) and str(row.get("localPath") or "").casefold() == local.casefold()
-                    for reference in references_by_archive.get(str(other_id), []))
-                if not used_by_other_mod and _safe_regular_file(candidate) and _inside(candidate, download_root):
-                    archive_path = str(candidate.resolve())
-                    paths_to_trash.append(archive_path)
-        vortex_partial_cleanup[key]["archive_prefix"] = archive_prefix
-        vortex_partial_cleanup[key]["archive_path"] = archive_path
 
     profile_rules_patch: dict[str, Any] = {}
     profile_rules_source: dict[str, list[Any]] = {}
@@ -3146,7 +2772,7 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
     plan_total_elapsed = time.perf_counter() - plan_started
     phase_timings.append({"phase": "plan_total", "elapsed_seconds": round(plan_total_elapsed, 3), "counts": {}})
     logger.info("Vortex cleanup phase timing: phase=plan_total elapsed=%.3fs", plan_total_elapsed)
-    return {
+    plan = {
         "manager": "Vortex", "root": str(root), "game_id": game_id,
         "game_name": game_name, "mode": mode, "scan_phase_timings": phase_timings, "profiles": [
             {"id": entry["id"], "name": str(entry["profile"].get("name") or entry["id"])}
@@ -3177,11 +2803,11 @@ def _vortex_plan(root: Path, game_id: str, mode: str) -> dict[str, Any]:
         "vortex_full_game_reset": mode == "all",
         "vortex_profiles_reset": mode == "all",
         "vortex_mods_reset_complete": mode == "all",
-        "vortex_deleted_download_ids": sorted({
-            str(details.get("archive_id")) for details in vortex_partial_cleanup.values()
-            if details.get("archive_prefix") and details.get("archive_id")
-        }, key=str.casefold),
     }
+    if mode == "all":
+        from .cleanup_vortex_profile import hide_untouched_profile
+        plan = hide_untouched_profile(plan, state)
+    return plan
 
 
 _DEFAULT_GAMEFOLDER_RULE_TEXT = r"""# MVTB Game-folder cleanup protection list — reviewed vanilla inventory
@@ -4491,7 +4117,9 @@ def _gamefolder_plan(
     delete_relatives: set[str] = set()
     for _candidate, relative in file_entries:
         folded = relative.casefold()
-        if any(_pattern_matches(relative, pattern) for pattern in all_keep_patterns):
+        # A protected file that Vortex moved aside is the original of the game.
+        names = (relative, relative[:-len(_VORTEX_BACKUP_SUFFIX)]) if folded.endswith(_VORTEX_BACKUP_SUFFIX) else (relative,)
+        if any(_pattern_matches(name, pattern) for name in names for pattern in all_keep_patterns):
             keep_relatives.add(folded)
         else:
             delete_relatives.add(folded)
@@ -4655,6 +4283,7 @@ def _plan_fingerprint(plan: dict[str, Any], stats: dict[str, int] | None = None)
             "vortex_snapshot_rewrites", "vortex_staging_payload_paths", "vortex_deployment_manifest",
             "vortex_full_reset_patch", "vortex_delete_prefixes", "vortex_patch", "vortex_partial_cleanup",
             "vortex_rules_source", "vortex_archive_cleanup", "vortex_deleted_download_ids", "warnings", "gamefolder",
+            "checked_instances", "other_instances", "mo2_profile_paths",
             "staging_root", "download_root", "game_location",
             "vortex_full_reset_prefixes", "vortex_full_reset_profile_ids",
             "vortex_full_reset_profile_prefixes", "vortex_full_reset_settings_prefixes",
@@ -4807,9 +4436,13 @@ def _plan_fingerprint(plan: dict[str, Any], stats: dict[str, int] | None = None)
                                     safety_issues.append(f"{path / relative}:reparse")
                                     add(f"{relative}:reparse:{child_info.st_mode}:{child_info.st_size}:{child_info.st_mtime_ns}")
                                     continue
-                                add(f"{relative}:{child_info.st_mode}:{child_info.st_size}:{child_info.st_mtime_ns}")
                                 if stat.S_ISDIR(child_info.st_mode):
+                                    # Windows updates the date of a folder in this listing with a delay.
+                                    # Every change inside is found by its entries, which are listed below.
+                                    add(f"{relative}:{child_info.st_mode}:directory")
                                     stack.append((Path(entry_path), relative))
+                                    continue
+                                add(f"{relative}:{child_info.st_mode}:{child_info.st_size}:{child_info.st_mtime_ns}")
                     except OSError:
                         safety_issues.append(f"{path / relative_parent}:directory-unreadable")
                         add(f"{relative_parent}:directory-unreadable")
@@ -4875,17 +4508,19 @@ def build_cleanup_plan(
             if manager_key == "mo2":
                 if mode == "game_category":
                     mod_plan = _mo2_game_category_plan(Path(root), game_id)
-                elif mode == "uninstalled_archives":
-                    mod_plan = _mo2_uninstalled_archives_plan(Path(root))
+                elif mode == "not_installed":
+                    from .cleanup_not_installed import build_not_installed_plan
+                    mod_plan = build_not_installed_plan("MO2", Path(root), game_id)
                 else:
                     mod_plan = _mo2_plan(Path(root), mode)
             elif manager_key == "vortex":
                 if not game_id:
                     raise ValueError("Select a Vortex game before creating a cleanup preview.")
-                if mode == "game_category" or (mode == "uninstalled_archives" and forget_game):
+                if mode == "game_category":
                     mod_plan = _vortex_game_category_plan(Path(root), str(game_id))
-                elif mode == "uninstalled_archives":
-                    mod_plan = _vortex_uninstalled_archives_plan(Path(root), str(game_id), forget_game=False)
+                elif mode == "not_installed":
+                    from .cleanup_not_installed import build_not_installed_plan
+                    mod_plan = build_not_installed_plan("Vortex", Path(root), str(game_id))
                 else:
                     mod_plan = _vortex_plan(Path(root), str(game_id), mode)
             else:
@@ -5177,7 +4812,7 @@ def _send_to_recycle_bin(
         all_confirmed = len(succeeded) == len(unique) and not failed and not unknown
         if all_confirmed:
             if was_aborted:
-                logging.getLogger("mvtb.cleanup").warning(
+                logging.getLogger("mvtb.cleanup").info(
                     "Windows Shell reported an abort after all %d selected items had successful PostDeleteItem results and verified missing source paths; treating the cleanup payload phase as complete.",
                     len(unique),
                 )
@@ -5616,15 +5251,75 @@ def _merge_cleanup_patches(left: dict[str, Any], right: dict[str, Any]) -> dict[
     return result
 
 
+def _unlink_verified_vortex_link(deployed: str, source: str) -> bool:
+    """Remove one deployed link that still is its staged file; ``False`` if it is already gone.
+
+    Both sides are checked right before the removal. A manifest entry does not
+    authorize removal of a replacement file that no longer shares the staged
+    source's filesystem identity.
+    """
+    try:
+        deployed_info = os.lstat(deployed)
+    except FileNotFoundError:
+        return False
+    try:
+        source_info = os.lstat(source)
+    except FileNotFoundError:
+        raise RuntimeError(f"A Vortex deployment source disappeared during purge: {source}") from None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if stat.S_ISLNK(source_info.st_mode) or getattr(source_info, "st_file_attributes", 0) & reparse_flag:
+        raise RuntimeError(f"A Vortex staging source became a reparse point during purge: {source}")
+    is_link = stat.S_ISLNK(deployed_info.st_mode)
+    if getattr(deployed_info, "st_file_attributes", 0) & reparse_flag and not is_link:
+        raise RuntimeError(f"A Vortex deployed target became an unsupported reparse point: {deployed}")
+    if not stat.S_ISREG(source_info.st_mode):
+        raise RuntimeError(f"A Vortex staging source is no longer a regular file: {source}")
+    identity: os.stat_result | None = deployed_info
+    if is_link:
+        try:
+            identity = os.stat(deployed)
+        except OSError:
+            identity = None
+    same_file = (
+        identity is not None and stat.S_ISREG(identity.st_mode)
+        and _vortex_same_file_identity(source_info, identity)
+    )
+    if not same_file and identity is not None and not (source_info.st_ino and identity.st_ino):
+        try:
+            same_file = os.path.samefile(deployed, source)
+        except OSError:
+            same_file = False
+    if not same_file:
+        raise RuntimeError(
+            f"A Vortex deployed file changed after the preview and was preserved: {deployed}. "
+            "Create a new cleanup preview to classify the external change."
+        )
+    try:
+        # unlink() on a file symlink removes the link, never its target.
+        _remove_even_if_read_only(deployed, os.unlink)
+    except OSError as exc:
+        raise OSError(f"Could not remove Vortex deployment link {deployed}: {exc}") from exc
+    original = deployed + _VORTEX_BACKUP_SUFFIX
+    if _safe_regular_file(Path(original)):
+        # Like the purge of Vortex: bring back the file that the mod had replaced.
+        try:
+            os.rename(original, deployed)
+        except OSError as exc:
+            logging.getLogger("mvtb.cleanup").warning("Could not restore the original game file %s: %s", deployed, exc)
+    return True
+
+
 def _purge_vortex_deployment_links_from_manifest(
     plan: dict[str, Any],
     progress_callback: Callable[[str, int, int], Any] | None = None,
+    *, targets: list[tuple[str, str]] | None = None,
 ) -> dict[str, int]:
     """Remove only Vortex-deployed links that still resolve to staged files.
 
-    The manifest and file identities are rebuilt immediately before unlinking.
-    Any difference from the preview aborts before the first unlink. Each link
-    is checked again just before deletion to avoid removing a file replaced by
+    ``targets`` are the links that the check right before this step has found.
+    Without them the manifest and file identities are compared with the preview
+    here, and any difference aborts before the first unlink. Each link is
+    checked again just before deletion to avoid removing a file replaced by
     another process after the full validation pass.
     """
     purge_info = plan.get("vortex_game_category_deployment_purge")
@@ -5635,95 +5330,32 @@ def _purge_vortex_deployment_links_from_manifest(
     staging_root = str(plan.get("staging_root") or "").strip()
     if not game_location or not staging_root:
         raise ValueError("The Vortex deployment purge plan is missing its game or staging directory.")
-    current = _build_vortex_deployment_purge_plan(Path(game_location), Path(staging_root), include_targets=True)
-    for key in ("status", "manifest_path", "manifest_sha256", "file_count", "unique_targets",
-                "unlink_count", "external_count", "missing_count", "fingerprint"):
-        if current.get(key) != purge_info.get(key):
-            raise RuntimeError(
-                "The Vortex deployment manifest or deployed-file identities changed after the preview. "
-                "No game files were purged; create a new cleanup preview."
-            )
+    if targets is None:
+        current = _build_vortex_deployment_purge_plan(Path(game_location), Path(staging_root), include_targets=True)
+        for key in ("status", "manifest_path", "manifest_sha256", "file_count", "unique_targets",
+                    "unlink_count", "external_count", "missing_count", "fingerprint"):
+            if current.get(key) != purge_info.get(key):
+                raise RuntimeError(
+                    "The Vortex deployment manifest or deployed-file identities changed after the preview. "
+                    "No game files were purged; create a new cleanup preview."
+                )
 
-    targets = current.get("unlink_targets")
-    if not isinstance(targets, list):
-        raise ValueError("The Vortex deployment purge did not produce a verified target list.")
+        targets = current.get("unlink_targets")
+        if not isinstance(targets, list):
+            raise ValueError("The Vortex deployment purge did not produce a verified target list.")
     total = len(targets)
     completed = 0
     files_unlinked = 0
-    already_missing = 0
     _emit_cleanup_progress(progress_callback, "vortex_deployment_purge_started", 0, total)
-    for row in targets:
-        if not isinstance(row, dict):
-            raise ValueError("The Vortex deployment purge target list is malformed.")
-        deployed = Path(str(row.get("deployed") or ""))
-        source = Path(str(row.get("source") or ""))
-        if not str(deployed) or not str(source):
-            raise ValueError("The Vortex deployment purge contains an empty source or destination path.")
-        if not os.path.lexists(deployed):
-            already_missing += 1
-            completed += 1
-            _emit_cleanup_progress(progress_callback, "vortex_deployment_purge", completed, total)
-            continue
 
-        # Revalidate both sides immediately before deletion. A manifest entry
-        # does not authorize removal of a replacement file that no longer
-        # shares the staged source's filesystem identity.
-        source_info = None
-        deployed_info = None
-        try:
-            source_info = source.lstat()
-            deployed_info = deployed.lstat()
-        except FileNotFoundError:
-            if not os.path.lexists(deployed):
-                already_missing += 1
-                completed += 1
-                _emit_cleanup_progress(progress_callback, "vortex_deployment_purge", completed, total)
-                continue
-            raise RuntimeError(f"A Vortex deployment source disappeared during purge: {source}")
-        if stat.S_ISLNK(source_info.st_mode) or bool(
-            getattr(source_info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        ):
-            raise RuntimeError(f"A Vortex staging source became a reparse point during purge: {source}")
-        deployed_reparse = stat.S_ISLNK(deployed_info.st_mode) or bool(
-            getattr(deployed_info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        )
-        if deployed_reparse and not stat.S_ISLNK(deployed_info.st_mode):
-            raise RuntimeError(f"A Vortex deployed target became an unsupported reparse point: {deployed}")
-        if not stat.S_ISREG(source_info.st_mode):
-            raise RuntimeError(f"A Vortex staging source is no longer a regular file: {source}")
-        deployed_identity_info = deployed_info
-        if stat.S_ISLNK(deployed_info.st_mode):
-            try:
-                deployed_identity_info = os.stat(deployed, follow_symlinks=True)
-            except OSError:
-                deployed_identity_info = None
-        same_file = (
-            deployed_identity_info is not None
-            and stat.S_ISREG(deployed_identity_info.st_mode)
-            and _vortex_same_file_identity(source_info, deployed_identity_info)
-        )
-        if (not same_file and deployed_identity_info is not None
-                and (not int(getattr(source_info, "st_ino", 0) or 0)
-                     or not int(getattr(deployed_identity_info, "st_ino", 0) or 0))):
-            try:
-                same_file = os.path.samefile(deployed, source)
-            except OSError:
-                same_file = False
-        if not same_file:
-            raise RuntimeError(
-                f"A Vortex deployed file changed after the preview and was preserved: {deployed}. "
-                "Create a new cleanup preview to classify the external change."
-            )
-        try:
-            # unlink() on a file symlink removes the link, never its target.
-            _remove_even_if_read_only(deployed, Path.unlink)
-        except OSError as exc:
-            raise OSError(f"Could not remove Vortex deployment link {deployed}: {exc}") from exc
-        if os.path.lexists(deployed):
-            raise RuntimeError(f"Vortex deployment link still exists after unlink: {deployed}")
-        files_unlinked += 1
-        completed += 1
+    def remove(batch: list[tuple[str, str]]) -> tuple[int, int]:
+        return len(batch), sum(_unlink_verified_vortex_link(deployed, source) for deployed, source in batch)
+
+    for handled, unlinked in _run_file_batches(remove, _file_batches(targets)):
+        completed += handled
+        files_unlinked += unlinked
         _emit_cleanup_progress(progress_callback, "vortex_deployment_purge", completed, total)
+    already_missing = total - files_unlinked
 
     log = logging.getLogger("mvtb.cleanup")
     log.info(
@@ -5772,19 +5404,19 @@ def _remove_vortex_deployment_manifest_after_category_delete(plan: dict[str, Any
         raise RuntimeError(f"Vortex deployment manifest still exists after removal: {manifest_path}")
     return True
 
-def _remove_even_if_read_only(path: Path, remove: Callable[[Path], None]) -> None:
+def _remove_even_if_read_only(path: Any, remove: Callable[[Any], None]) -> None:
     """Run ``remove``; on Windows clear a read-only flag once if it was refused.
 
     Hard links share this flag, so a second link to the same file loses it too.
-    Its contents stay untouched.
+    Its contents stay untouched. The second try also covers a flag that the
+    removal of another link to the same file has just cleared.
     """
     try:
         remove(path)
     except PermissionError:
-        mode = path.lstat().st_mode
-        if mode & stat.S_IWRITE:
-            raise
-        os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE)
+        mode = os.lstat(path).st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE)
         remove(path)
 
 
@@ -5797,8 +5429,8 @@ def _permanently_delete_vortex_category_paths(
 
     This is the irreversible counterpart of Vortex' Stop Managing Anyway
     recovery path. It deliberately avoids IFileOperation/Recycle Bin, which
-    failed for the user's very large game category. Every file and directory is
-    lstat'ed immediately before removal; reparse points and special files stop
+    failed for the user's very large game category. Each folder is checked again
+    right before its files are removed; reparse points and special files stop
     the operation. Database metadata is not touched by this helper.
     """
     unique_paths: dict[str, str] = {}
@@ -5825,11 +5457,7 @@ def _permanently_delete_vortex_category_paths(
             _emit_cleanup_progress(progress_callback, "deleting_game_category", completed, total)
             last_emit = now
 
-    def inspect(path: Path) -> os.stat_result | None:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            return None
+    def check(path: str, info: os.stat_result) -> None:
         is_reparse = stat.S_ISLNK(info.st_mode) or bool(
             getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
         )
@@ -5837,48 +5465,74 @@ def _permanently_delete_vortex_category_paths(
             raise ValueError(f"Refusing permanent {manager_name} category deletion through a symbolic link or reparse point: {path}")
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise ValueError(f"Unsupported special file in {manager_name} category deletion target: {path}")
+
+    def inspect(path: str) -> os.stat_result | None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        check(path, info)
         return info
 
+    def remove(job: tuple[str, list[str]]) -> int:
+        directory, names = job
+        if inspect(directory) is None:
+            return 0
+        removed = 0
+        for name in names:
+            path = os.path.join(directory, name)
+            try:
+                _remove_even_if_read_only(path, os.unlink)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise OSError(f"Could not remove {manager_name} category file: {path}: {exc}") from exc
+            removed += 1
+        return removed
+
     for raw_root in ordered:
-        root = Path(raw_root)
+        root = os.path.abspath(raw_root)
         info = inspect(root)
         if info is None:
             continue
-        stack: list[tuple[Path, bool]] = [(root, False)]
-        while stack:
-            current, expanded = stack.pop()
-            current_info = inspect(current)
-            if current_info is None:
-                continue
-            if stat.S_ISDIR(current_info.st_mode):
-                if not expanded:
-                    stack.append((current, True))
-                    try:
-                        with os.scandir(current) as iterator:
-                            children = [Path(entry.path) for entry in iterator]
-                    except OSError as exc:
-                        raise OSError(f"Could not enumerate {manager_name} category directory during removal: {current}: {exc}") from exc
-                    # Deterministic order helps reproduce a partial-cleanup log.
-                    for child in reversed(sorted(children, key=lambda value: (value.name.casefold(), value.name))):
-                        child_info = inspect(child)
-                        if child_info is not None:
-                            stack.append((child, False))
-                else:
-                    try:
-                        _remove_even_if_read_only(current, Path.rmdir)
-                    except OSError as exc:
-                        raise OSError(f"Could not remove {manager_name} category directory: {current}: {exc}") from exc
-                    directories_removed += 1
-                    completed += 1
-                    emit()
-            else:
+        # List everything first: a link or special file stops the removal before
+        # the first file of this root is gone. A parent always precedes its children.
+        directories: list[str] = []
+        jobs: list[tuple[str, list[str]]] = []
+        if stat.S_ISDIR(info.st_mode):
+            stack = [root]
+            while stack:
+                current = stack.pop()
+                directories.append(current)
+                files: list[str] = []
                 try:
-                    _remove_even_if_read_only(current, Path.unlink)
+                    with os.scandir(current) as iterator:
+                        for entry in iterator:
+                            entry_info = entry.stat(follow_symlinks=False)
+                            check(entry.path, entry_info)
+                            if stat.S_ISDIR(entry_info.st_mode):
+                                stack.append(entry.path)
+                            else:
+                                files.append(entry.name)
                 except OSError as exc:
-                    raise OSError(f"Could not remove {manager_name} category file: {current}: {exc}") from exc
-                files_removed += 1
-                completed += 1
-                emit()
+                    raise OSError(f"Could not enumerate {manager_name} category directory during removal: {current}: {exc}") from exc
+                jobs.extend((current, batch) for batch in _file_batches(files))
+        else:
+            jobs.append((os.path.dirname(root), [os.path.basename(root)]))
+        for removed in _run_file_batches(remove, jobs):
+            files_removed += removed
+            completed += removed
+            emit()
+        for directory in reversed(directories):
+            if inspect(directory) is None:
+                continue
+            try:
+                _remove_even_if_read_only(directory, os.rmdir)
+            except OSError as exc:
+                raise OSError(f"Could not remove {manager_name} category directory: {directory}: {exc}") from exc
+            directories_removed += 1
+            completed += 1
+            emit()
         if os.path.lexists(root):
             raise RuntimeError(f"{manager_name} category path still exists after permanent deletion: {root}")
 
@@ -5903,11 +5557,10 @@ def _cleanup_plan_for_confirmed_paths(
         return not raw_path or _cleanup_path_key(raw_path) in confirmed
 
     if manager == "mo2":
-        if mode != "uninstalled_archives":
-            partial["delete"] = [
-                item for item in plan.get("delete", [])
-                if no_payload_or_confirmed(str(item.get("path") or ""))
-            ]
+        partial["delete"] = [
+            item for item in plan.get("delete", [])
+            if no_payload_or_confirmed(str(item.get("path") or ""))
+        ]
         return partial
 
     if manager != "vortex":
@@ -5940,24 +5593,6 @@ def _cleanup_plan_for_confirmed_paths(
         partial["vortex_deleted_download_ids"] = []
         return partial
 
-    if mode == "uninstalled_archives":
-        archive_map = plan.get("vortex_archive_cleanup")
-        if not isinstance(archive_map, dict):
-            archive_map = {}
-        eligible_ids = {
-            str(archive_id) for archive_id, details in archive_map.items()
-            if isinstance(details, dict) and no_payload_or_confirmed(str(details.get("path") or ""))
-        }
-        partial["delete"] = [item for item in plan.get("delete", []) if str(item.get("key") or "") in eligible_ids]
-        prefixes = [
-            str(archive_map[archive_id].get("prefix")) for archive_id in eligible_ids
-            if archive_map[archive_id].get("prefix")
-        ]
-        partial["vortex_delete_prefixes"] = sorted(set(prefixes), key=str.casefold)
-        partial["vortex_deleted_download_ids"] = sorted(eligible_ids, key=str.casefold)
-        partial["vortex_patch"] = {}
-        return partial
-
     per_mod = plan.get("vortex_partial_cleanup")
     if not isinstance(per_mod, dict):
         # Old/incomplete preview data cannot safely support partial metadata edits.
@@ -5968,29 +5603,27 @@ def _cleanup_plan_for_confirmed_paths(
 
     selected_mods: set[str] = set()
     prefixes: list[str] = []
-    deleted_download_ids: set[str] = set()
     eligible_items: list[dict[str, Any]] = []
     for key, details in per_mod.items():
         if not isinstance(details, dict):
             continue
         mod_done = no_payload_or_confirmed(str(details.get("path") or ""))
-        archive_prefix = str(details.get("archive_prefix") or "")
-        archive_path = str(details.get("archive_path") or "")
-        archive_done = bool(archive_prefix) and mod_done and no_payload_or_confirmed(archive_path)
         if mod_done:
             selected_mods.add(str(key))
             if details.get("mod_prefix"):
                 prefixes.append(str(details["mod_prefix"]))
             prefixes.extend(str(value) for value in details.get("profile_prefixes", []) if value)
-        if archive_done:
-            prefixes.append(archive_prefix)
-            if details.get("archive_id"):
-                deleted_download_ids.add(str(details["archive_id"]))
         if mod_done:
             eligible_items.append(next(
                 (item for item in plan.get("delete", []) if str(item.get("key") or "").casefold() == str(key).casefold()),
                 {"key": str(key)},
             ))
+
+    deleted_download_ids: list[str] = []
+    if mode == "not_installed":
+        from .cleanup_not_installed import confirmed_records
+        deleted_download_ids = confirmed_records(plan, confirmed)
+        prefixes.extend(plan["vortex_archive_cleanup"][key]["prefix"] for key in deleted_download_ids)
 
     # Rebuild rule cleanup from the captured pre-cleanup rules, but remove
     # references only to mods whose own staging folders were confirmed moved.
@@ -6021,13 +5654,16 @@ def _cleanup_plan_for_confirmed_paths(
         no_payload_or_confirmed(str(item.get("path") or ""))
         for item in plan.get("delete", [])
     )
-    if profile_data_complete:
+    # Only the removal of all mods resets the profiles and the whole mod branch.
+    # The other modes carry the same prefixes, but must never apply them.
+    full_reset = mode == "all"
+    if full_reset and profile_data_complete:
         partial["vortex_profiles_reset"] = True
         prefixes.extend(str(value) for value in plan.get("vortex_full_reset_profile_prefixes", []) if value)
         prefixes.extend(str(value) for value in plan.get("vortex_full_reset_settings_prefixes", []) if value)
     else:
         partial["vortex_profiles_reset"] = False
-    if all_mod_payloads_complete:
+    if full_reset and all_mod_payloads_complete:
         partial["vortex_mods_reset_complete"] = True
         full_mod_prefix = str(plan.get("vortex_full_reset_mod_prefix") or "")
         if full_mod_prefix:
@@ -6061,7 +5697,9 @@ def _apply_cleanup_metadata(
     game_id = str(plan.get("game_id") or "")
     profile_entries_removed = 0
     db_rows_deleted = 0
-    if manager == "mo2" and mode and mode != "uninstalled_archives":
+    if plan.get("vortex_only_empty_profile"):
+        return 0, 0
+    if manager == "mo2" and mode:
         profile_entries_removed = _write_mo2_profile_modlists(plan)
     elif manager == "vortex" and mode:
         prefixes = list(plan.get("vortex_delete_prefixes", []))
@@ -6224,25 +5862,24 @@ def _apply_cleanup_metadata(
             if isinstance(history_mods, list) and any(isinstance(item, dict) and str(item.get("gameId") or "").casefold() == game_id.casefold() for item in history_mods):
                 raise RuntimeError(f"Vortex forget-game verification failed: mod history still references {game_id}.")
             profile_entries_removed = len(plan.get("vortex_forget_game_profile_ids", []))
-        if mode != "uninstalled_archives":
-            deleted_keys = {str(item.get("key") or "").casefold() for item in plan.get("delete", [])}
-            if deleted_keys or plan.get("vortex_mods_reset_complete"):
-                verified = load_vortex_leveldb_prefix(
-                    root, f"persistent###mods###{game_id}###", logger, db_factory=db_factory,
+        deleted_keys = {str(item.get("key") or "").casefold() for item in plan.get("delete", [])}
+        if deleted_keys or plan.get("vortex_mods_reset_complete"):
+            verified = load_vortex_leveldb_prefix(
+                root, f"persistent###mods###{game_id}###", logger, db_factory=db_factory,
+            )
+            persistent_after = verified.get("persistent", {}) if isinstance(verified.get("persistent"), dict) else {}
+            mods_after = persistent_after.get("mods", {}) if isinstance(persistent_after.get("mods"), dict) else {}
+            remaining_mods = next((value for key, value in mods_after.items()
+                                   if str(key).casefold() == game_id.casefold() and isinstance(value, dict)), {})
+            if plan.get("vortex_mods_reset_complete"):
+                leftovers = sorted(str(key) for key in remaining_mods)
+            else:
+                leftovers = sorted(deleted_keys.intersection(str(key).casefold() for key in remaining_mods))
+            if leftovers:
+                raise RuntimeError(
+                    "Vortex cleanup write-back could not be verified; remaining mod records: "
+                    + ", ".join(leftovers[:20])
                 )
-                persistent_after = verified.get("persistent", {}) if isinstance(verified.get("persistent"), dict) else {}
-                mods_after = persistent_after.get("mods", {}) if isinstance(persistent_after.get("mods"), dict) else {}
-                remaining_mods = next((value for key, value in mods_after.items()
-                                       if str(key).casefold() == game_id.casefold() and isinstance(value, dict)), {})
-                if plan.get("vortex_mods_reset_complete"):
-                    leftovers = sorted(str(key) for key in remaining_mods)
-                else:
-                    leftovers = sorted(deleted_keys.intersection(str(key).casefold() for key in remaining_mods))
-                if leftovers:
-                    raise RuntimeError(
-                        "Vortex cleanup write-back could not be verified; remaining mod records: "
-                        + ", ".join(leftovers[:20])
-                    )
         # Only scrub recovery snapshots after the live LevelDB reset has been
         # written and read back successfully. If the DB write fails, the old
         # snapshots remain available as recovery points.
@@ -6452,6 +6089,11 @@ def _gamefolder_only_planned_delete_roots_disappeared(
     return vanished_paths
 
 
+def cleanup_manager_names(manager: str, mode: str | None) -> tuple[str, ...]:
+    """Return the managers that must be closed. Archives can be shared, so this mode reads both."""
+    return ("MO2", "Vortex") if mode == "not_installed" else (manager,)
+
+
 def execute_cleanup_plan(
     plan: dict[str, Any],
     *,
@@ -6462,6 +6104,7 @@ def execute_cleanup_plan(
     progress_callback: Callable[[str, int, int], Any] | None = None,
 ) -> dict[str, Any]:
     """Apply a preview after revalidation and the platform's delete confirmation."""
+    from .cleanup_vortex_profile import prepare_empty_vortex_profile
     log = logger or logging.getLogger("mvtb.cleanup")
     total_started = time.perf_counter()
     manager = str(plan.get("manager") or "")
@@ -6470,7 +6113,7 @@ def execute_cleanup_plan(
     manager_close_started = time.perf_counter()
     if manager_key != "gamefolder":
         from .vortex_direct import ensure_mod_managers_closed
-        ensure_mod_managers_closed(platform_name=platform_name, manager_names=(manager,))
+        ensure_mod_managers_closed(platform_name=platform_name, manager_names=cleanup_manager_names(manager, plan.get("mode")))
     manager_close_seconds = time.perf_counter() - manager_close_started
     # Rebuild from the exact selected options so the approved preview cannot
     # silently drift while the user is reviewing it.
@@ -6480,10 +6123,11 @@ def execute_cleanup_plan(
     gamefolder = plan.get("gamefolder") if isinstance(plan.get("gamefolder"), dict) else None
     # Written first, so that a stopped run also shows which instance it changed.
     log.info(
-        "Cleanup started: manager=%s instance=%s game=%s mode=%s",
-        manager, root or (gamefolder or {}).get("root"), game_id, mode or "gamefolder",
+        "Cleanup started: manager=%s game=%s mode=%s instance=%s",
+        manager, game_id, mode or "gamefolder", root or (gamefolder or {}).get("root"),
     )
     revalidation_started = time.perf_counter()
+    plan.pop("_vortex_unlink_targets", None)  # the preview's links are looked up again now
     if manager_key == "gamefolder":
         if not gamefolder:
             raise ValueError("Standalone game-folder cleanup plan is missing its selected folder details.")
@@ -6534,6 +6178,7 @@ def execute_cleanup_plan(
     # Resolve each approved root once, rather than resolving every root for
     # every download/archive path during validation.
     approved_roots: list[Path] = []
+    approved_profile_paths: set[str] = set()
     if manager_key == "mo2":
         approved_roots.append(Path(mo2_instance_paths(resolve_mo2_instance(root))["mods"]).resolve())
         if plan.get("mo2_game_category"):
@@ -6541,9 +6186,11 @@ def execute_cleanup_plan(
                 Path(value).resolve(strict=False)
                 for value in plan.get("mo2_game_category_roots", []) if value
             )
-        downloads_root = _mo2_download_dir(Path(root))
-        if downloads_root is not None:
-            approved_roots.append(downloads_root.resolve())
+        if mode == "not_installed":
+            approved_roots.append(Path(plan["download_root"]))
+        approved_profile_paths = {_cleanup_path_key(value) for value in plan.get("mo2_profile_paths", [])}
+        if approved_profile_paths:
+            approved_roots.append(Path(mo2_instance_paths(resolve_mo2_instance(root))["profiles"]).resolve())
         if gamefolder:
             approved_roots.append(Path(gamefolder["root"]).resolve())
     elif manager_key == "vortex":
@@ -6711,8 +6358,10 @@ def execute_cleanup_plan(
         # explicit Stop-Managing-Anyway fallback: preserve actual game-folder
         # files and remove only the selected Vortex user/profile roots.
         deployment_purge_stats = _purge_vortex_deployment_links_from_manifest(
-            plan, progress_callback,
+            plan, progress_callback, targets=fresh.get("_vortex_unlink_targets"),
         )
+        log.info("Deployed links removed: links=%d elapsed=%.3fs",
+                 deployment_purge_stats.get("files_unlinked", 0), time.perf_counter() - recycle_started)
         initially_present = [str(path) for path in paths if os.path.lexists(path)]
         already_missing_paths = [str(path) for path in paths if not os.path.lexists(path)]
         inventory = plan.get("vortex_game_category_payload_inventory")
@@ -6774,6 +6423,8 @@ def execute_cleanup_plan(
             newly_recycled_paths = [
                 value for value in trashed if _cleanup_path_key(value) not in already_missing_keys
             ]
+            if any(_cleanup_path_key(value) in approved_profile_paths for value in trashed):
+                mo2_prepared = _prepare_empty_mo2_instance(plan, log)  # MO2 may still select a deleted profile
             partial_plan = _cleanup_plan_for_confirmed_paths(plan, trashed)
             metadata_updated = 0
             metadata_started = time.perf_counter()
@@ -6786,6 +6437,8 @@ def execute_cleanup_plan(
                         partial_plan, logger=log, db_factory=db_factory,
                     )
                     metadata_updated = partial_profiles + partial_db_rows
+                    if manager_key == "vortex" and mode == "all":
+                        prepare_empty_vortex_profile(root, game_id, log, db_factory=db_factory)
             except Exception as metadata_exc:
                 raise RuntimeError(
                     _tr_source('Windows/Papierkorb-Vorgang wurde nach {__mvtb_0}/{__mvtb_1} bestätigten Pfaden unterbrochen. Die Metadaten-Bereinigung für den bestätigten Teil ist fehlgeschlagen: {__mvtb_2}. Bitte keine erneute Bereinigung starten, bevor der Managerzustand geprüft wurde.', __mvtb_0=len(trashed), __mvtb_1=len(paths), __mvtb_2=metadata_exc)
@@ -6840,12 +6493,16 @@ def execute_cleanup_plan(
     profile_entries_removed, db_rows_deleted = _apply_cleanup_metadata(
         metadata_plan, logger=log, db_factory=db_factory,
     )
+    if manager_key == "mo2" and mode == "all":
+        mo2_prepared = _prepare_empty_mo2_instance(plan, log)
+        profile_entries_removed = len(approved_profile_paths)
+    elif manager_key == "vortex" and mode in {"all", "game_category"}:
+        prepare_empty_vortex_profile(root, game_id, log, db_factory=db_factory)
     metadata_seconds = time.perf_counter() - metadata_started
     gamefolder_stats = plan.get("gamefolder") if isinstance(plan.get("gamefolder"), dict) else {}
     marker_count = len(gamefolder_stats.get("vortex_marker_paths", []))
     empty_directory_count = len(gamefolder_stats.get("empty_directory_paths", []))
     opaque_directory_count = int((gamefolder_stats.get("scan_stats") or {}).get("subtrees_pruned", 0))
-    archive_mode = mode == "uninstalled_archives"
     completed_cleanup_paths = list(dict.fromkeys([
         *trashed, *permanently_deleted_paths, *already_missing_paths, *already_missing_before_execution,
     ]))
@@ -6856,8 +6513,8 @@ def execute_cleanup_plan(
         "permanently_deleted_directories": int(permanent_delete_stats.get("directories_removed", 0)),
         "already_missing_paths": already_missing_paths,
         "completed_cleanup_paths": completed_cleanup_paths,
-        "mod_records": 0 if archive_mode else len(plan.get("delete", [])),
-        "archives_removed": len(plan.get("delete", [])) if archive_mode else 0,
+        "mod_records": len(plan.get("delete", [])),
+        "archives_removed": int(plan.get("not_installed_archives", 0)),
         "profile_entries_removed": profile_entries_removed,
         "vortex_rows_deleted": db_rows_deleted,
         "vortex_marker_files_removed": marker_count,
@@ -6879,10 +6536,10 @@ def execute_cleanup_plan(
         "mo2_profiles_removed": int(plan.get("mo2_game_category_profile_count", 0)) if is_mo2_game_category else 0,
         "verified": True,
     }
-    log.info("Cleanup finished: manager=%s instance=%s game=%s mode=%s mod_records=%d archives_removed=%d paths_recycled=%d paths_permanently_deleted=%d files_permanently_deleted=%d paths_already_missing=%d profile_entries_removed=%d vortex_rows_deleted=%d vortex_markers_seen=%d empty_directories_seen=%d opaque_directory_trees_recycled=%d",
-             manager, root, game_id, mode or "gamefolder", result["mod_records"], result["archives_removed"],
+    log.info("Cleanup finished: manager=%s game=%s mode=%s mod_records=%d archives_removed=%d paths_recycled=%d paths_permanently_deleted=%d files_permanently_deleted=%d paths_already_missing=%d profile_entries_removed=%d vortex_rows_deleted=%d vortex_markers_seen=%d empty_directories_seen=%d opaque_directory_trees_recycled=%d instance=%s",
+             manager, game_id, mode or "gamefolder", result["mod_records"], result["archives_removed"],
              len(newly_recycled_paths), len(permanently_deleted_paths), result["permanently_deleted_files"], len(already_missing_paths),
-             profile_entries_removed, db_rows_deleted, marker_count, empty_directory_count, opaque_directory_count)
+             profile_entries_removed, db_rows_deleted, marker_count, empty_directory_count, opaque_directory_count, root)
     log.info(
         "Cleanup timings: manager_close=%.3fs revalidation_and_fingerprint=%.3fs path_validation=%.3fs "
         "manager_metadata=%.3fs filesystem_delete=%.3fs total=%.3fs",

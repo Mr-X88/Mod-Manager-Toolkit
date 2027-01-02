@@ -27,7 +27,10 @@ from .profile_data import profile_data_metadata, write_profile_payload_to_vortex
 from .selection import apply_manifest_selection
 from .transfer import _safe_profile_name, resolve_mo2_instance
 from .vortex_direct import DirectVortexMigrationError
+from .vortex_plugin_lists import PLUGIN_LISTS, replace_plugin_lists, replaceable_plugin_folder, restore_plugin_lists
+from .vortex_staging_marker import mark_staging_folder, remove_new_empty_staging_folder
 from .worker_runtime import OperationCancelled
+from .user_notifications import user_note
 
 COMMON_NOTES = (
     "The Bridge preserves the previously active Vortex profile/game and never selects the imported profile automatically. Select the imported profile manually in Vortex so that Vortex synchronizes plugins.txt and loadorder.txt itself, then run Deploy Mods and review unresolved conflicts.",
@@ -107,10 +110,12 @@ class VortexTransfer:
             str(name).strip().casefold() for name in (required_managers or ("MO2", "Vortex")) if str(name).strip()
         }
         self.temporary_folders: list[Path] = []
+        self.staging_existed: bool | None = None  # unknown until the transfer is planned
         self.backup_root: Path | None = None
         self.profile_dir: Path | None = None
         self.replaced_profile_backup: Path | None = None
         self.profile_dir_touched = False
+        self.replaced_plugin_lists: dict[Path, tuple[bytes, int] | None] = {}
         self.created_folders: list[Path] = []
         self.replaced_staging_folders: list[tuple[Path, Path]] = []
         self.profile_data_restore: dict[str, Any] = {"saveFilesWritten": 0, "gameSettingsWritten": 0}
@@ -210,6 +215,7 @@ class VortexTransfer:
     def prepare(self, *, use_hardlinks: bool, now_ms: int | None, **options: Any) -> None:
         """Plan the transfer. This fills ``patch`` and ``report`` and stages files temporarily."""
         self.progress_callback = options.get("progress_callback")
+        self.staging_existed = self.staging_root.exists()
         self.patch, self.report, self.temporary_folders, _new_mods = shared._prepare_mod_entries(
             self.manifest, self.source_root, self.state, self.game_id, self.staging_root, self.safe_name,
             use_hardlinks, self.logger,
@@ -272,6 +278,8 @@ class VortexTransfer:
         if (metadata.get("saveFiles") or metadata.get("gameSettingsFiles") or metadata.get("pluginOrderFiles")
                 or source_profile.get("pluginOrder") or (isinstance(plugins_txt, str) and plugins_txt.strip())):
             self.profile_dir.parent.mkdir(parents=True, exist_ok=True)
+            in_use = self.previous_selection["active_profile"] == self.profile_id
+            list_folder = replaceable_plugin_folder(self.target_root, self.profile_dir, logger) if in_use else None
             self.replaced_profile_backup = shared._backup_existing_vortex_profile_directory(
                 self.profile_dir, self.backup_root, overwrite_existing_profile, logger,
             )
@@ -284,6 +292,8 @@ class VortexTransfer:
                 self.profile_dir, source_profile, self.bundle_members,
                 _branch(self.manifest, "extensions", "transferSelection"), logger,
             )
+            if in_use and any((self.profile_dir / name).is_file() for name in PLUGIN_LISTS):
+                self._update_plugin_lists_in_use(list_folder)
             self.expected_loadorder = shared._apply_vortex_profile_loadorder_restore(
                 self.patch, self.profile_id, self.profile_data_restore, logger,
             )
@@ -300,6 +310,21 @@ class VortexTransfer:
             int(self.profile_data_restore.get("pluginOrderWritten", 0) or 0),
             int(self.profile_data_restore.get("pluginOrderFilesWritten", 0) or 0),
         )
+
+    def _update_plugin_lists_in_use(self, folder: Path | None) -> None:
+        """Vortex starts the profile in use with the lists in the game's folder, not with those in the profile."""
+        assert self.backup_root is not None and self.profile_dir is not None
+        reason: object = "they belong to another Vortex instance or program, or their folder is unknown"
+        if folder is not None:
+            try:
+                self.replaced_plugin_lists = replace_plugin_lists(
+                    folder, self.profile_dir, self.backup_root / "plugin_lists_in_use")
+                self.logger.info("Vortex has this profile in use, so its plugin lists were also written to %s", folder)
+                return
+            except OSError as exc:
+                reason = exc
+        self.logger.info("The plugin lists in the game's folder were not updated: %s", reason,
+                         extra=user_note("user_note_check_plugins", profile=self.safe_name))
 
     def _add_tools(self) -> None:
         """Add the programs of the MMTools list which are enabled in this profile."""
@@ -475,6 +500,7 @@ class VortexTransfer:
         """Build the result, write the report beside the backup and optionally open Vortex."""
         logger, report = self.logger, self.report
         assert self.backup_root is not None
+        mark_staging_folder(self.state, verification.mods, self.staging_root, self.game_id, logger)
         sample = report.get("transferTraceSample")
         sample_key = str(sample.get("targetKey") or "") if isinstance(sample, dict) else ""
         shared._log_transfer_sample_trace(
@@ -568,10 +594,8 @@ class VortexTransfer:
                 result["vortexLaunched"] = True
                 logger.info("Opened Vortex without changing the active profile; select the imported profile manually")
             except OSError as exc:
-                result.setdefault("warnings", []).append(
-                    f"The profile was saved, but Vortex could not be launched automatically: {exc}"
-                )
-                logger.warning("Profile saved, but Vortex could not be launched: %s", exc)
+                logger.info("Profile saved, but Vortex could not be launched: %s", exc,
+                            extra=user_note("user_note_start_vortex"))
         report_path = self.backup_root / f"mo2_to_vortex_{self.stamp}_report.json"
         report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         logger.info(
@@ -596,6 +620,11 @@ class VortexTransfer:
                 logger.info("Restored Vortex state.v2 from the rollback backup: %s", self.backup_root)
             except Exception:
                 logger.exception("CRITICAL: automatic Vortex database rollback failed. Backup remains at %s", self.backup_root)
+        try:
+            restore_plugin_lists(self.replaced_plugin_lists)
+        except OSError as exc:
+            logger.error("Could not restore the previous plugin lists of the game: %s; backup: %s", exc,
+                         self.backup_root)
         if self.profile_dir_touched and self.profile_dir is not None:
             shutil.rmtree(self.profile_dir, ignore_errors=True)
             if self.replaced_profile_backup is not None:
@@ -610,3 +639,5 @@ class VortexTransfer:
     def discard_temporary_files(self) -> None:
         for folder in self.temporary_folders:
             shutil.rmtree(folder, ignore_errors=True)
+        if self.staging_existed is not None:
+            remove_new_empty_staging_folder(self.staging_root, self.staging_existed, self.logger)

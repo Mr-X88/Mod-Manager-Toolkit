@@ -28,10 +28,11 @@ from typing import Any
 
 from .selection import DEFAULT_SELECTION, SELECTION_UI_GROUPS
 from .logging_setup import (
-    mod_tools_notice, no_effect_notice,
     create_deferred_scan_logger, finish_deferred_scan_logger, finish_run, start_run,
     gui_log_preview,
 )
+from .completion_window import completion_segments, finished_with_issues, show_completion_window
+from .user_notifications import USER_NOTIFICATION, USER_NOTIFICATION_NAME, log_level_tag, user_note
 from .privacy import redact_sensitive_text
 from .export_sanitization import strip_local_vortex_mod_keys
 from .collection_transfer import (
@@ -58,7 +59,8 @@ from .transfer import (import_bundle_to_mo2_profile, resolve_mo2_instance, inspe
                        plan_collection_mo2_mod_file_refs)
 from .mo2_instance import discover_mo2_instances, mo2_instance_paths, remember_mo2_instance
 from .vortex_direct import (
-    _find_game_profiles, _resolve_staging_folder, _resolve_vortex_game_id,
+    find_vortex_profile_by_name,
+    _find_game_profiles, _resolve_staging_folder, _resolve_vortex_download_root, _resolve_vortex_game_id,
     clear_stale_vortex_leveldb_lock, discover_vortex_executable,
     close_running_mod_managers,
     enable_vortex_profile_management, vortex_profile_management_enabled,
@@ -66,7 +68,7 @@ from .vortex_direct import (
 from .vortex_files import (
     resolve_vortex_user_data_folder, is_vortex_user_data_folder, summarize_vortex_state,
 )
-from .profile_summary import format_source_profile_counts
+from .profile_summary import format_source_profile_counts, mo2_profile_labels
 from .vortex_leveldb import load_vortex_leveldb_state
 from .root_injector import ensure_root_mod_list, is_root_builder_installed, load_root_mod_ids, user_root_mod_list_root
 from .progress_steps import FINISH_STEPS, StepNumbers
@@ -609,6 +611,48 @@ def _wabbajack_export_selection(import_arguments: list[Any]) -> dict[str, bool]:
     return result
 
 
+def _short_result(value: Any, depth: int = 0) -> Any:
+    """Return a result for the log; of long lists only their length. Mod Mapping.json has all mods."""
+    if isinstance(value, dict):
+        if len(value) > 100 or depth > 3:
+            return f"<{len(value)} entries>"
+        return {key: _short_result(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        if len(value) > 20 or depth > 3:
+            return f"<{len(value)} entries>"
+        return [_short_result(item, depth + 1) for item in value]
+    if isinstance(value, str) and len(value) > 500:
+        return value[:500] + "\u2026"
+    return value
+
+
+def _vortex_work_folders(
+    user_data: str | Path, game_id: str, downloads_directory: str | Path | None, logger: logging.Logger,
+) -> tuple[Path, list[Path]]:
+    """Return the folder for temporary mod files and the download folders with archives of the game.
+
+    Temporary files are best beside the staging folder: on the same drive they
+    are moved instead of copied.
+    """
+    root = Path(user_data).expanduser().resolve()
+    temporary_parent = root
+    downloads = [Path(downloads_directory).expanduser()] if downloads_directory else []
+    try:
+        with _VORTEX_STATE_ACCESS_LOCK:
+            state, _state_root, _state_kind = load_collection_state(user_data, "direct_db", logger)
+        staging = _resolve_staging_folder(state, root, str(game_id))
+        if staging.parent.is_dir():
+            temporary_parent = staging.parent
+        own_downloads = _resolve_vortex_download_root(state, root, logger)
+        if own_downloads is not None:
+            downloads.append(own_downloads)
+        logger.info("Collections -> Vortex: staging=%s temp_parent=%s", staging, temporary_parent)
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve Vortex staging path before extraction; using user-data volume fallback: %s", exc)
+    return temporary_parent, [path for folder in downloads for path in (folder / str(game_id), folder)]
+
+
 class CollectionTransferPanel(ttk.Frame):
     """Two-step Collection workflow: export a package, or import one."""
 
@@ -654,6 +698,7 @@ class CollectionTransferPanel(ttk.Frame):
         self.profile_options: dict[str, str] = {}
         self.collection_options: dict[str, dict[str, Any]] = {}
         self.mo2_profile_options: dict[str, str] = {}
+        self._mo2_source_profiles: list[dict[str, Any]] = []
         self._widgets: dict[str, Any] = {}
         self._translated: list[tuple[Any, str]] = []
         # Collections owns an independent Mod Matching configuration.
@@ -994,6 +1039,7 @@ class CollectionTransferPanel(ttk.Frame):
         self.log_scrollbar.pack(side="right", fill="y")
         self.log_text.tag_configure("ERROR", foreground="#b00020")
         self.log_text.tag_configure("WARNING", foreground="#9a6500")
+        self.log_text.tag_configure(USER_NOTIFICATION_NAME, foreground="#0b5cad")
         # A local binding consumes the wheel event before bind_all can scroll
         # the outer Collection page. Keep the same behaviour over the log bar.
         for widget in (self.log_text, self.log_scrollbar, logs):
@@ -1051,6 +1097,7 @@ class CollectionTransferPanel(ttk.Frame):
 
     def _build_export_page(self) -> None:
         source = ttk.LabelFrame(self.export_page, text=self._t("collection_export_source_group"), padding=8)
+        self._translated.append((source, "collection_export_source_group"))
         source.pack(fill="x", pady=(0, 8))
         row = ttk.Frame(source)
         row.pack(fill="x", pady=3)
@@ -1147,31 +1194,36 @@ class CollectionTransferPanel(ttk.Frame):
         # Optional non-destructive enrichment base. The selected live profile /
         # Collection above supplies the additional rules; the output path below
         # must be a new file and the original base is never rewritten.
-        base_group = ttk.LabelFrame(
-            self.export_page, text=_tr_source("Dataset enrichment (optional)"), padding=8,
-        )
+        base_group = ttk.LabelFrame(self.export_page, padding=8)
         base_group.pack(fill="x", pady=(0, 8))
         base_row = ttk.Frame(base_group)
         base_row.pack(fill="x", pady=2)
-        ttk.Label(base_row, text=_tr_source("Base Profile Data JSON"), width=25).pack(side="left", anchor="w")
+        base_label = ttk.Label(base_row, width=25)
+        base_label.pack(side="left", anchor="w")
         self.export_base_dataset_entry = ttk.Entry(
             base_row, textvariable=self.export_base_dataset_path_var, width=48,
         )
         self.export_base_dataset_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(base_row, text=_tr_source("Browse"), command=self._browse_export_base_dataset).pack(side="left")
-        ttk.Label(
-            base_group,
-            text=_tr_source(
+        base_browse = ttk.Button(base_row, command=self._browse_export_base_dataset)
+        base_browse.pack(side="left")
+        base_note = ttk.Label(base_group, wraplength=1050, justify="left")
+        base_note.pack(fill="x", anchor="w", pady=(4, 0))
+        self._source_texts = (
+            (base_group, lambda: _tr_source("Dataset enrichment (optional)")),
+            (base_label, lambda: _tr_source("Base Profile Data JSON")),
+            (base_browse, lambda: _tr_source("Browse")),
+            (base_note, lambda: _tr_source(
                 "Optional: choose an existing exported dataset as the base. The selected source profile or Collection adds missing rules. The result is saved as a separate new dataset; the base file is left unchanged."
-            ),
-            wraplength=1050, justify="left",
-        ).pack(fill="x", anchor="w", pady=(4, 0))
+            )),
+        )
+        self._apply_source_texts()
 
         self._build_selection_group(self.export_page)
         self._build_collection_matching_editor(self.export_page, "export")
 
     def _build_import_page(self) -> None:
         bundle_group = ttk.LabelFrame(self.import_page, text=self._t("collection_import_file_group"), padding=8)
+        self._translated.append((bundle_group, "collection_import_file_group"))
         bundle_group.pack(fill="x", pady=(0, 8))
         bundle_row = ttk.Frame(bundle_group)
         bundle_row.pack(fill="x", pady=3)
@@ -1294,6 +1346,7 @@ class CollectionTransferPanel(ttk.Frame):
     def _build_selection_group(self, parent: Any) -> None:
         """Build Export Data Selection like Profile Transfer: two vertical groups."""
         group = ttk.LabelFrame(parent, text=self._t("collection_select_data_group"), padding=8)
+        self._translated.append((group, "collection_select_data_group"))
         group.pack(fill="x", pady=(0, 8))
         for col, (group_key, keys) in enumerate(SELECTION_UI_GROUPS):
             child = ttk.LabelFrame(
@@ -1345,6 +1398,7 @@ class CollectionTransferPanel(ttk.Frame):
                 row_index += 1
 
         mod_files_group = ttk.LabelFrame(group, text=self._t("mod_files_group"), padding=8)
+        self._translated.append((mod_files_group, "mod_files_group"))
         mod_files_group.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.export_mod_files_check = self._checkbutton(
             mod_files_group, "collection_export_include_mod_files", self.export_include_mod_files_var,
@@ -1420,6 +1474,7 @@ class CollectionTransferPanel(ttk.Frame):
     def _build_import_selection_group(self, parent: Any) -> None:
         """Build Import Data Selection with the same grouping as Profile Transfer."""
         group = ttk.LabelFrame(parent, text=self._t("collection_import_selection_group"), padding=8)
+        self._translated.append((group, "collection_import_selection_group"))
         group.pack(fill="x", pady=(0, 8))
         for col, (group_key, keys) in enumerate(SELECTION_UI_GROUPS):
             child = ttk.LabelFrame(
@@ -1451,6 +1506,7 @@ class CollectionTransferPanel(ttk.Frame):
                     self.import_selection_checkboxes["requires_recommends"] = dependency_check
 
         mod_files_group = ttk.LabelFrame(group, text=self._t("mod_files_group"), padding=8)
+        self._translated.append((mod_files_group, "mod_files_group"))
         mod_files_group.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.import_mod_files_check = self._checkbutton(
             mod_files_group, "check_mod_files", self.include_mod_files_var,
@@ -2100,7 +2156,7 @@ class CollectionTransferPanel(ttk.Frame):
                     original_path, verified.get("sizeBytes", 0), verified.get("sha256", ""),
                 )
             except Exception as exc:
-                context.logger.warning("Cached original Wabbajack list failed verification; downloading a fresh metadata source: %s", exc)
+                context.logger.info("Cached original Wabbajack list failed verification; downloading a fresh metadata source: %s", exc)
                 original_path.unlink(missing_ok=True)
         if not cached_ok:
             download_original_list(
@@ -2325,6 +2381,8 @@ class CollectionTransferPanel(ttk.Frame):
         downloads_root = Path(downloads_folder or (project_root / "Wabbajack" / "Downloads")).expanduser().resolve()
         if not record.get("canInstall", False):
             raise RuntimeError("The selected Wabbajack catalogue entry is marked unavailable and cannot be installed.")
+        # The answer is kept when the import continues after manual downloads.
+        target_data["args"] = self._confirm_profile_overwrite(context, target, tuple(target_data["args"]))
         original_file = originals_root / original_list_filename(record)
         cached_is_valid = False
         if original_file.is_file():
@@ -2333,7 +2391,7 @@ class CollectionTransferPanel(ttk.Frame):
                 cached_is_valid = True
                 context.logger.info("Cached original Wabbajack file passed hash/size verification: %s", original_file)
             except (OSError, ValueError) as exc:
-                context.logger.warning("Cached Wabbajack file is invalid and will be downloaded again: %s", exc)
+                context.logger.info("Cached Wabbajack file is invalid and will be downloaded again: %s", exc)
                 original_file.unlink(missing_ok=True)
         if not cached_is_valid:
             context.logger.info("Original Wabbajack file is not cached or failed verification; downloading it before install.")
@@ -2571,9 +2629,10 @@ class CollectionTransferPanel(ttk.Frame):
         fomod_dialog_shown = int(fomod_summary.get("candidateCount") or 0) > 0
         gaps = fomod_availability.get("localInputGaps") or []
         if gaps and not fomod_dialog_shown:
-            context.logger.warning(
+            context.logger.info(
                 "The original FOMOD choices are not known for %d mod(s), and local files to work them out are missing: %s",
-                len(gaps), ", ".join(str(item["modName"]) for item in gaps))
+                len(gaps), ", ".join(str(item["modName"]) for item in gaps),
+                extra=user_note("user_note_fomod_unknown", [item["modName"] for item in gaps]))
         sidecar_result = save_wabbajack_fomod_sidecar(
             original_file, bundle_path, fomod_availability, context.logger,
         ) if str(fomod_summary.get("decision") or "").casefold() == "yes" else {
@@ -2612,7 +2671,7 @@ class CollectionTransferPanel(ttk.Frame):
             "operation": "collection-import", "phase_index": 0, "last_percent": 0,
             "phase_total": 6, "last_emit_time": 0.0,
         }
-        result = self._import_bundle_worker(context, str(bundle_path), target, *arguments)
+        result = self._import_worker(context, str(bundle_path), target, *arguments)
         context.check_cancelled()
         # Only remove the isolated install and bridge package after target
         # read-back has completed successfully. Failed transfers remain recoverable.
@@ -2774,7 +2833,7 @@ class CollectionTransferPanel(ttk.Frame):
     def _archive_installer_available(self) -> bool:
         target = self.import_target_var.get()
         return target == "mo2" or (
-            target == "vortex_profile"
+            target in {"vortex_profile", "vortex_collection"}
             and (self.target_vortex_read_method_var.get().strip() or "direct_db") == "direct_db"
         )
 
@@ -2825,10 +2884,18 @@ class CollectionTransferPanel(ttk.Frame):
             if checkbox is not None:
                 checkbox.configure(state="normal" if profile_target else "disabled")
 
+    def _apply_source_texts(self) -> None:
+        for widget, text in self._source_texts:
+            widget.configure(text=text())
+
     def _apply_language(self) -> None:
         self._ready_status_text = refresh_status_if_default(
             self.status_var, getattr(self, "_ready_status_text", ""), self._t("status_ready"),
         )
+        self._source_hint_text = refresh_status_if_default(
+            self.source_status_var, getattr(self, "_source_hint_text", ""), self._t("collection_source_status_hint"),
+        )
+        self._apply_source_texts()
         log_frame = getattr(self, "log_frame", None)
         if log_frame is not None:
             try:
@@ -2881,6 +2948,14 @@ class CollectionTransferPanel(ttk.Frame):
                 widget.configure(text=self._t(title_key))
         for matching_frame in self.matching_frames.values():
             matching_frame.configure(text=self._t("collection_matching_group"))
+        if self._mo2_source_profiles:
+            self._show_mo2_source_profiles()
+        if self.source_state is not None:
+            selected = self.profile_options.get(self.source_profile_var.get())
+            self._refresh_vortex_source_choices()
+            label = next((label for label, value in self.profile_options.items() if value == selected), None)
+            if label is not None:
+                self.source_profile_var.set(label)
         self._render_collection_matching_rows()
         self._on_workflow_tab_changed()
 
@@ -3412,9 +3487,10 @@ class CollectionTransferPanel(ttk.Frame):
                             selected_root, "json_snapshot", logger, scan_only=True,
                         )
                         snapshot_fallback = True
-                        logger.warning(
+                        logger.info(
                             "Live Vortex database could not be read; using the latest saved JSON snapshot: %s",
                             live_error,
+                            extra=user_note("user_note_old_state"),
                         )
                     except Exception as snapshot_error:
                         raise RuntimeError(
@@ -3783,6 +3859,48 @@ class CollectionTransferPanel(ttk.Frame):
         if selected:
             self.target_vortex_downloads_var.set(str(Path(selected).expanduser()))
 
+    def _show_mo2_source_profiles(self) -> None:
+        """List the MO2 profiles with their mod counts and keep the selected one."""
+        selected = self.mo2_profile_options.get(self.mo2_source_profile_var.get())
+        self.mo2_profile_options = mo2_profile_labels(self._mo2_source_profiles, self._t)
+        labels = list(self.mo2_profile_options)
+        self.mo2_source_profile_combo.configure(values=labels)
+        self.mo2_source_profile_var.set(next(
+            (label for label, name in self.mo2_profile_options.items() if name == selected), labels[0] if labels else ""))
+
+    def _source_profile_counts(self, source_type: str) -> dict[str, Any] | None:
+        """Return the mod counts of the profile that is selected for the export."""
+        if source_type == "mo2_profile":
+            name = self.mo2_profile_options.get(self.mo2_source_profile_var.get())
+            return next((item for item in self._mo2_source_profiles if item.get("name") == name), None)
+        if source_type == "vortex_profile":
+            game = self.game_options.get(self.source_game_var.get(), self.source_game_var.get())
+            return self._scanned_profile_counts_by_game.get(str(game), {}).get(
+                self.profile_options.get(self.source_profile_var.get(), ""))
+        return None
+
+    def _has_mods_to_export(self, source_type: str, include_disabled: bool) -> bool:
+        """Tell the user before the export when its mod files would be empty."""
+        def nothing(counts: dict[str, Any] | None) -> bool:
+            if counts is None:
+                return False  # unknown; the export itself checks it
+            return not (counts.get("enabledModCount") or counts.get("collectionModCount")
+                        or (include_disabled and counts.get("disabledModCount")))
+
+        if not nothing(self._source_profile_counts(source_type)):
+            return True
+        if source_type == "mo2_profile":
+            self._refresh_mo2_source(quiet=True)  # the user may have enabled mods in MO2 since the list was read
+        counts = self._source_profile_counts(source_type)
+        if not nothing(counts):
+            return True
+        messagebox.showinfo(self._t("collection_error_title"), self._t("collection_export_no_enabled_mods").format(
+            profile=counts.get("name") or "", disabled=counts.get("disabledModCount", 0),
+            manager="MO2" if source_type == "mo2_profile" else "Vortex",
+            option=self._t("check_transfer_deactivated_mods"),
+        ), parent=self)
+        return False
+
     def _refresh_mo2_source(self, quiet: bool = False) -> None:
         raw = self.mo2_source_instance_var.get().strip().strip('"')
         if not raw:
@@ -3797,12 +3915,8 @@ class CollectionTransferPanel(ttk.Frame):
             return
         self.mo2_source_instance_var.set(str(root))
         self.target_mo2_var.set(self.target_mo2_var.get().strip() or str(root))
-        self.mo2_profile_options = {str(item["name"]): str(item["name"])
-                                   for item in info.get("profiles", []) if item.get("name")}
-        current = self.mo2_source_profile_var.get()
-        self.mo2_source_profile_combo.configure(values=list(self.mo2_profile_options))
-        if current not in self.mo2_profile_options:
-            self.mo2_source_profile_var.set(next(iter(self.mo2_profile_options), ""))
+        self._mo2_source_profiles = list(info.get("profiles", []))
+        self._show_mo2_source_profiles()
         game_domain = str(info.get("gameDomain") or "").strip()
         if game_domain:
             self.mo2_source_game_var.set(game_domain)
@@ -4096,12 +4210,16 @@ class CollectionTransferPanel(ttk.Frame):
             if not self.mo2_source_profile_var.get().strip():
                 messagebox.showwarning(self._t("collection_error_title"), self._t("collection_mo2_source_required"))
                 return
+        if include_mod_files and not self._has_mods_to_export(
+                source_type, bool(selection.get("transfer_deactivated_mods"))):
+            return
 
         source_manager = "MO2" if source_type == "mo2_profile" else "Vortex" if source_type in {"vortex_profile", "vortex_collection"} else None
         worker_args = (
             source_type, output, selection, source_state, source_root, source_game,
             source_profile, str(selected_collection.get("id") or ""),
-            self.mo2_source_instance_var.get(), self.mo2_source_profile_var.get(),
+            self.mo2_source_instance_var.get(),
+            self.mo2_profile_options.get(self.mo2_source_profile_var.get(), self.mo2_source_profile_var.get()),
             self.mo2_source_game_var.get(), self.mo2_downloads_var.get(),
             include_mod_files, archive_output, base_dataset,
         )
@@ -4177,86 +4295,6 @@ class CollectionTransferPanel(ttk.Frame):
         yes_button.focus_set()
         dialog.wait_window()
         return decision["yes"]
-
-    def _show_profile_destination_dialog(
-        self, current_profile_name: str, existing_profile_names: list[str] | tuple[str, ...],
-    ) -> dict[str, str]:
-        """Choose whether final Collection metadata updates the selected or a new profile."""
-        dialog = tk.Toplevel(self)
-        dialog.withdraw()
-        dialog.title(_tr_source("Choose the final Vortex profile"))
-        dialog.transient(self.winfo_toplevel())
-        dialog.resizable(False, False)
-        ttk.Label(
-            dialog,
-            text=_tr_source(
-                "Archive installation and verification are complete. Choose whether to update the selected profile or create a new profile for the imported data."
-            ),
-            justify="left", wraplength=500,
-        ).pack(fill="both", padx=20, pady=(18, 12))
-        ttk.Label(dialog, text=_tr_source("Selected profile: {name}", name=current_profile_name)).pack(
-            anchor="w", padx=20, pady=(0, 10),
-        )
-        ttk.Label(dialog, text=_tr_source("New profile name")).pack(
-            anchor="w", padx=20, pady=(0, 4),
-        )
-        entry = ttk.Entry(dialog, width=54)
-        entry.insert(0, f"{current_profile_name} - Imported")
-        entry.pack(fill="x", padx=20, pady=(0, 14))
-        existing_names = {str(value).strip().casefold() for value in existing_profile_names if str(value).strip()}
-        decision = {"choice": "existing", "profile_name": current_profile_name}
-
-        def update_selected() -> None:
-            decision.update({"choice": "existing", "profile_name": current_profile_name})
-            dialog.destroy()
-
-        def create_new() -> None:
-            new_name = entry.get().strip()
-            if not new_name:
-                messagebox.showwarning(
-                    _tr_source("New profile name required"),
-                    _tr_source("Enter a name for the new Vortex profile."),
-                    parent=dialog,
-                )
-                entry.focus_set()
-                return
-            if new_name.casefold() in existing_names:
-                messagebox.showwarning(
-                    _tr_source("Profile name already exists"),
-                    _tr_source("A Vortex profile with this name already exists. Enter a unique name."),
-                    parent=dialog,
-                )
-                entry.focus_set()
-                entry.selection_range(0, "end")
-                return
-            decision.update({"choice": "new", "profile_name": new_name})
-            dialog.destroy()
-
-        button_row = ttk.Frame(dialog)
-        button_row.pack(fill="x", padx=20, pady=(0, 16))
-        ttk.Button(
-            button_row, text=_tr_source("Update selected profile"), command=update_selected,
-        ).pack(side="left")
-        ttk.Button(
-            button_row, text=_tr_source("Create new profile"), command=create_new,
-        ).pack(side="left", padx=(8, 0))
-        dialog.protocol("WM_DELETE_WINDOW", update_selected)
-        dialog.bind("<Escape>", lambda _event: update_selected())
-        dialog.update_idletasks()
-        width = max(540, dialog.winfo_reqwidth())
-        height = dialog.winfo_reqheight()
-        x = max(0, (dialog.winfo_screenwidth() - width) // 2)
-        y = max(0, (dialog.winfo_screenheight() - height) // 2)
-        dialog.geometry(f"{width}x{height}+{x}+{y}")
-        dialog.deiconify()
-        dialog.wait_visibility()
-        dialog.grab_set()
-        dialog.lift()
-        dialog.focus_force()
-        entry.focus_set()
-        entry.selection_range(0, "end")
-        dialog.wait_window()
-        return decision
 
     def _request_manager_preflight(
         self, manager_names: tuple[str, ...], on_complete: Any,
@@ -4484,6 +4522,10 @@ class CollectionTransferPanel(ttk.Frame):
                     _tr_source("The selected MO2 profile does not exist: {path}", path=mo2_profiles_root / mo2_profile)
                 )
             mo2_instance = str(mo2_root)
+            if selection.get("plugin_order", True):
+                from .plugin_activation import inactive_mo2_plugins
+                self._confirm_worker_inactive_plugins(inactive_mo2_plugins(
+                    mo2_profiles_root / mo2_profile, mo2_instance_paths(mo2_root)["mods"], mo2_game, context.logger))
             phase_started = time.perf_counter()
             result = export_mo2_profile_as_collection_bundle(
                 mo2_instance, mo2_profile, mo2_game, bundle, context.logger,
@@ -4498,6 +4540,10 @@ class CollectionTransferPanel(ttk.Frame):
                 time.perf_counter() - phase_started,
             )
         elif source_type == "vortex_profile":
+            if selection.get("plugin_order", True):
+                from .plugin_activation import inactive_vortex_plugins
+                self._confirm_worker_inactive_plugins(inactive_vortex_plugins(
+                    source_state or {}, source_root, source_game, source_profile, context.logger))
             result = export_vortex_profile_as_collection_bundle(
                 source_state or {}, source_game, source_profile, bundle, context.logger, selection,
                 source_root=source_root,
@@ -4632,7 +4678,7 @@ class CollectionTransferPanel(ttk.Frame):
             # The worker closes the approved manager first, then performs the
             # live-state overwrite preflight and asks the user before any backup.
             self._run_worker(
-                "collection-import", self._import_bundle_worker, bundle, target, *args,
+                "collection-import", self._import_worker, bundle, target, *args,
                 manager_names_to_close=approved_managers,
             )
 
@@ -4669,6 +4715,19 @@ class CollectionTransferPanel(ttk.Frame):
                 messagebox.showwarning(self._t("collection_error_title"), self._t("collection_mo2_target_required"))
                 return None
             self.target_mo2_var.set(str(root))
+            try:
+                existing = self._existing_mo2_profile(root, profile_name)
+            except (OSError, ValueError) as exc:
+                messagebox.showwarning(self._t("collection_error_title"), str(exc))
+                return None
+            if existing is not None:
+                if not self._show_centered_confirmation(
+                    self._t("transfer_confirm_title"),
+                    self._t("profile_exists_overwrite_prompt").format(name=existing.name),
+                    self._t("profile_overwrite_yes"), self._t("profile_overwrite_cancel"),
+                ):
+                    return None
+                selection["mvtb_overwrite_profile"] = True
             matching_rows = [list(row) for row in self.matching_rows]
             args = (str(root), profile_name, sidecar_path,
                     include_mod_files, matching_rows, bool(self.backup_before_import_var.get()), selection)
@@ -4731,7 +4790,62 @@ class CollectionTransferPanel(ttk.Frame):
                     bool(self.backup_before_import_var.get()), selection, False)
         return target, args
 
+    def _import_worker(self, context: Any, bundle: str, target: str, *args: Any) -> dict[str, Any]:
+        """Import and remember which manager can be started afterwards."""
+        result = self._import_bundle_worker(context, bundle, target, *args)
+        mo2_result = result.get("mo2Result") or {}
+        return {**result, "launchTarget": {
+            "target_manager": "MO2" if target == "mo2" else "Vortex", "target_path": str(args[0]),
+            # The name can have been changed during the import.
+            "target_profile": Path(str(mo2_result.get("targetProfile") or args[1])).name if target == "mo2" else "",
+        }}
+
+    def _offer_manager_launch(self, result: dict[str, Any]) -> None:
+        """Ask after an import whether the destination manager is started."""
+        imported = result.get("transfer") if isinstance(result.get("transfer"), dict) else result
+        options = imported.get("launchTarget")
+        if not options:
+            return  # an export or a scan
+        from .transfer_gui import offer_target_manager_launch
+        if options["target_manager"] == "Vortex":
+            options = {**options, "vortex_executable": self._collection_vortex_executable() or None}
+        offer_target_manager_launch(
+            self, "launch_manager_import_prompt", options, imported.get("mo2Result") or imported)
+
+    @staticmethod
+    def _existing_mo2_profile(root: str | Path, name: str) -> Path | None:
+        """Return the folder that an import under this profile name would replace."""
+        from .transfer import _safe_profile_name
+        folder = Path(mo2_instance_paths(Path(root))["profiles"]) / _safe_profile_name(name)
+        return folder if folder.exists() else None
+
+    def _confirm_profile_overwrite(self, context: Any, target: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        """Ask before the import, its backup and its downloads whether an existing profile is replaced."""
+        selection = args[-1] if args and isinstance(args[-1], dict) else {}
+        if target not in {"mo2", "vortex_profile"} or selection.get("mvtb_overwrite_profile"):
+            return args
+        if target == "mo2":
+            folder = self._existing_mo2_profile(args[0], args[1])
+            name = folder.name if folder is not None else None
+        else:
+            user_data, game_id, name = args[:3]
+            clear_stale_vortex_leveldb_lock(user_data, context.logger)
+            with _VORTEX_STATE_ACCESS_LOCK:
+                state = load_vortex_leveldb_state(user_data, context.logger)
+            if find_vortex_profile_by_name(state, _resolve_vortex_game_id(state, game_id, ""), name) is None:
+                name = None
+        if name is None:
+            return args
+        confirm = getattr(context, "confirm", None)
+        if not callable(confirm):
+            raise CollectionTransferError("An existing profile requires explicit overwrite confirmation before import.")
+        if not confirm(self._t("transfer_confirm_title"), self._t("profile_exists_overwrite_prompt").format(name=name)):
+            raise OperationCancelled("Profile overwrite was cancelled by the user.")
+        context.logger.info("User confirmed replacement of the existing profile: %s", name)
+        return (*args[:-1], {**selection, "mvtb_overwrite_profile": True})
+
     def _import_bundle_worker(self, context: Any, bundle: str, target: str, *args: Any) -> dict[str, Any]:
+        args = self._confirm_profile_overwrite(context, target, args)
         if target == "vortex_collection":
             # The outer Collection worker has already closed Vortex here. Check
             # its live database before bundle conversion, backup or extraction.
@@ -4801,6 +4915,7 @@ class CollectionTransferPanel(ttk.Frame):
                          args[-1] if args else {})
         selection = dict(selection_arg) if isinstance(selection_arg, dict) else {}
         auto_root_injector = bool(selection.pop("auto_root_injector", False))
+        overwrite_existing_profile = bool(selection.pop("mvtb_overwrite_profile", False))
         import_bundle = Path(bundle).expanduser().resolve()
 
         # Select the destination snapshot policy once. Every import route gets a
@@ -4863,6 +4978,27 @@ class CollectionTransferPanel(ttk.Frame):
         # Profile Management is required only when this route creates a new
         # Vortex profile. If the setting has to be enabled, take the snapshot
         # first so cancellation can also undo this preparatory state.v2 change.
+        def report_archive_progress(current: int, total: int, current_mod: str) -> None:
+            label = _tr_source("Installing mods from their archives")
+            progress(4, 6, f"{label}: {current}/{total} {current_mod}".strip(), "phase")
+
+        def install_into_vortex(
+            pending: dict[str, Any], archive_bundle: Any, vortex_data: Any, vortex_game: Any, mod_selection: dict[str, Any],
+        ) -> dict[str, Any]:
+            """Install the planned archives of a closed Vortex and register the new mods."""
+            from .archive_installer import VortexTarget, install_archives
+            from .download_watch import with_downloaded_archives
+            from .bundle import read_bundle_contents
+
+            manifest, package_files = read_bundle_contents(archive_bundle)
+            return install_archives(
+                with_downloaded_archives(pending, context.logger),
+                VortexTarget(vortex_data, vortex_game, context.logger, mod_selection, lock=_VORTEX_STATE_ACCESS_LOCK),
+                manifest, context.logger, package_files=package_files,
+                ask_fomod=self._request_worker_fomod_choice, created_folders=context.created_mod_folders,
+                cancel_check=context.check_cancelled, progress_callback=report_archive_progress,
+            )
+
         if target == "vortex_profile":
             user_data = str(args[0])
             from .vortex_direct import load_vortex_leveldb_state
@@ -4915,6 +5051,7 @@ class CollectionTransferPanel(ttk.Frame):
                 "Collections -> MO2 matching logic: AND within each row; ordered OR fallback rows."
             )
             selection = dict(selection)
+            selection.pop("mvtb_overwrite_profile", None)
             fomod_version_matching = bool(selection.pop("mvtb_fomod_version_matching", True))
             selection.pop("mvtb_order_rule_storage", None)  # MO2 has no Vortex rules
             archive_file_installer = bool(selection.pop("mvtb_archive_file_installer", False))
@@ -4972,6 +5109,7 @@ class CollectionTransferPanel(ttk.Frame):
                         bundle, sidecar_path, temporary_root / "mod-file-payload", context.logger,
                         progress_callback=import_progress, cancel_check=context.check_cancelled,
                         include_mod_refs=needed_mod_refs,
+                        download_folders=[mo2_instance_paths(mo2_root)["downloads"]],
                     )
                     source_mods_root = extracted["modsRoot"]
                     bundle_data = bundle_with_mod_folders(import_bundle, extracted)
@@ -4983,6 +5121,7 @@ class CollectionTransferPanel(ttk.Frame):
                 context.mutation_started = True
                 result = import_bundle_to_mo2_profile(
                     import_bundle, instance, profile_name, context.logger,
+                    overwrite_existing_profile=overwrite_existing_profile,
                     matching_rows=matching_rows,
                     include_mod_files=include_mod_files,
                     source_mods_root=source_mods_root,
@@ -5004,46 +5143,21 @@ class CollectionTransferPanel(ttk.Frame):
                 archive_plan = result.get("archivePreflightPlan")
                 if isinstance(archive_plan, dict) and archive_plan.get("enabled"):
                     if not self._request_worker_archive_preflight(archive_plan):
-                        queue_path = result.get("archiveInstallQueuePath")
-                        if queue_path:
-                            try:
-                                Path(queue_path).unlink(missing_ok=True)
-                            except OSError:
-                                context.logger.warning("Could not remove the unstarted Collection MO2 archive queue after preflight cancellation: %s", queue_path)
                         raise OperationCancelled("Archive file Installer preflight was cancelled by the user.")
                 if int(result.get("archiveInstallQueue", 0) or 0) > 0:
-                    from .mo2_archive_installer import (
-                        launch_mo2_archive_queue,
-                        wait_for_mo2_archive_queue,
-                        wait_for_mo2_to_close,
-                    )
+                    from .archive_installer import Mo2Target, install_archives
+                    from .download_watch import with_downloaded_archives
+                    from .bundle import read_bundle_contents
                     from .transfer import finalize_mo2_archive_install_metadata
 
-                    def report_collection_archive_progress(current: int, total: int, current_mod: str) -> None:
-                        message = _tr_source("Importing profile data into MO2")
-                        if total:
-                            message = f"{message}: {current}/{total} {current_mod}".strip()
-                        progress(4, 6, message, "phase")
-
-                    queue_path = result.get("archiveInstallQueuePath")
-                    if not queue_path:
-                        raise RuntimeError("MO2 reported queued archive jobs without a queue file path.")
-                    mo2_process = launch_mo2_archive_queue(instance, profile_name, context.logger)
-                    queue_result = wait_for_mo2_archive_queue(
-                        queue_path,
-                        mo2_process,
-                        context.logger,
-                        cancel_check=context.check_cancelled,
-                        progress_callback=report_collection_archive_progress,
+                    manifest, package_files = bundle_data or read_bundle_contents(import_bundle)
+                    queue_result = install_archives(
+                        with_downloaded_archives(result, context.logger), Mo2Target(instance, manifest, context.logger),
+                        manifest, context.logger, package_files=package_files,
+                        ask_fomod=self._request_worker_fomod_choice,
+                        created_folders=context.created_mod_folders, cancel_check=context.check_cancelled,
+                        progress_callback=report_archive_progress,
                     )
-                    wait_for_mo2_to_close(
-                        mo2_process,
-                        context.logger,
-                        progress_callback=lambda _message: progress(
-                            4, 6, _tr_source("Importing profile data into MO2"), "phase",
-                        ),
-                    )
-                    context.check_cancelled()
                     result = finalize_mo2_archive_install_metadata(
                         result,
                         queue_result,
@@ -5061,6 +5175,7 @@ class CollectionTransferPanel(ttk.Frame):
             (user_data, game_id, profile_name, sidecar_path, include_mod_files,
              downloads_directory, matching_rows, backup_enabled, selection) = args
             selection = dict(selection)
+            selection.pop("mvtb_overwrite_profile", None)
             fomod_version_matching = bool(selection.pop("mvtb_fomod_version_matching", True))
             order_rule_storage = selection.pop("mvtb_order_rule_storage", None)
             archive_file_installer = bool(selection.pop("mvtb_archive_file_installer", False))
@@ -5074,29 +5189,10 @@ class CollectionTransferPanel(ttk.Frame):
             backup_path = str(context.rollback_backup_path) if getattr(context, "rollback_backup_path", None) else create_destination_backup(
                 "Vortex", user_data,
             )
-            vortex_temp_parent = Path(user_data).expanduser().resolve()
-            # Keep the temporary extraction root beside the actual Vortex
-            # staging tree whenever possible. The later transfer creates independent copies;
-            # staying on the same volume avoids unnecessary cross-volume I/O.
-            try:
-                with _VORTEX_STATE_ACCESS_LOCK:
-                    staging_state, _state_root, _state_kind = load_collection_state(
-                        user_data, "direct_db", context.logger,
-                    )
-                resolved_staging = _resolve_staging_folder(
-                    staging_state, Path(user_data).expanduser().resolve(), str(game_id),
-                )
-                if resolved_staging.parent.is_dir():
-                    vortex_temp_parent = resolved_staging.parent
-                context.logger.info(
-                    "Collections -> Vortex profile extraction volume resolved from actual staging path: staging=%s temp_parent=%s",
-                    resolved_staging, vortex_temp_parent,
-                )
-            except Exception as exc:
-                context.logger.warning(
-                    "Could not resolve custom Vortex staging folder before profile extraction; using user-data volume fallback: %s",
-                    exc,
-                )
+            # Keep the temporary extraction root beside the actual Vortex staging
+            # tree whenever possible: on the same drive the files are only moved.
+            vortex_temp_parent, download_folders = _vortex_work_folders(
+                user_data, game_id, downloads_directory, context.logger)
             with tempfile.TemporaryDirectory(
                 prefix=".mvtb-collection-vortex-import-", dir=vortex_temp_parent,
             ) as temporary:
@@ -5109,6 +5205,7 @@ class CollectionTransferPanel(ttk.Frame):
                 with _VORTEX_STATE_ACCESS_LOCK:
                     result = import_bundle_to_vortex_profile(
                         import_bundle, user_data, game_id, profile_name, context.logger,
+                        overwrite_existing_profile=overwrite_existing_profile,
                         include_mod_files=include_mod_files,
                         sidecar_path=sidecar_path or None,
                         selection=selection,
@@ -5122,48 +5219,15 @@ class CollectionTransferPanel(ttk.Frame):
                         progress_callback=import_progress,
                         cancel_check=context.check_cancelled,
                         temporary_parent=vortex_temp_parent,
+                        download_folders=download_folders,
                     )
                 if result.get("operation") == "vortex_archive_installation_pending":
                     archive_plan = result.get("archivePreflightPlan")
                     if isinstance(archive_plan, dict) and archive_plan.get("enabled"):
                         if not self._request_worker_archive_preflight(archive_plan):
-                            queue_path = result.get("archiveInstallQueuePath")
-                            if queue_path:
-                                try:
-                                    Path(queue_path).unlink(missing_ok=True)
-                                except OSError:
-                                    context.logger.warning("Could not remove the unstarted Collection Vortex archive queue after preflight cancellation: %s", queue_path)
                             raise OperationCancelled("Archive file Installer preflight was cancelled by the user.")
-                    from .vortex_archive_installer import (
-                        launch_vortex_archive_queue, wait_for_vortex_archive_queue,
-                        wait_for_vortex_to_close,
-                    )
-                    vortex_executable = discover_vortex_executable()
-                    queue_process = launch_vortex_archive_queue(
-                        user_data, vortex_executable, context.logger,
-                    )
-
-                    def report_collection_vortex_archive_progress(
-                        current: int, total: int, current_mod: str,
-                    ) -> None:
-                        message = _tr_source("Transferring profile")
-                        if total:
-                            message = f"{message}: {current}/{total} {current_mod}".strip()
-                        progress(4, 6, message, "phase")
-
-                    queue_result = wait_for_vortex_archive_queue(
-                        result["archiveInstallQueuePath"], queue_process, context.logger,
-                        cancel_check=context.check_cancelled,
-                        progress_callback=report_collection_vortex_archive_progress,
-                    )
-                    wait_for_vortex_to_close(
-                        context.logger, cancel_check=context.check_cancelled,
-                        progress_callback=lambda _message: progress(
-                            4, 6, _tr_source("Transferring profile"), "phase",
-                        ),
-                    )
-                    context.check_cancelled()
-                    # Installation has now run in Vortex. Re-read state.v2 and
+                    queue_result = install_into_vortex(result, import_bundle, user_data, game_id, selection)
+                    # The archives are installed now. Re-read state.v2 and
                     # redo Mod Matching/FOMOD Matching before the metadata pass.
                     # Only completed native installs preserve their FOMOD choices.
                     preserve_native_fomod_refs = [
@@ -5185,6 +5249,7 @@ class CollectionTransferPanel(ttk.Frame):
                     with _VORTEX_STATE_ACCESS_LOCK:
                         result = import_bundle_to_vortex_profile(
                             import_bundle, user_data, game_id, profile_name, context.logger,
+                            overwrite_existing_profile=overwrite_existing_profile,
                             include_mod_files=False,
                             sidecar_path=None,
                             selection=selection,
@@ -5254,10 +5319,11 @@ class CollectionTransferPanel(ttk.Frame):
                     }
                     if (not queue_result.get("finished")
                             or any(job.get("status") != "completed" for job in queue_jobs)):
-                        result.setdefault("warnings", []).append(
-                            "One or more native Vortex archive installs did not complete successfully. "
-                            "Only mods found installed during the post-install Mod Matching pass received profile metadata."
-                        )
+                        if any(job.get("status") not in {"completed", "failed", "download_required"} for job in queue_jobs):
+                            result.setdefault("warnings", []).append(
+                                "One or more mods could not be installed from their archives. "
+                                "Only installed mods were added to the profile."
+                            )
                         result["status"] = "created_with_warnings"
                     context.logger.info(
                         "Collections -> Vortex Phase 4 post-installation pass completed: confirmed=%d failed=%d cancelled=%d final profile mods=%d",
@@ -5291,18 +5357,13 @@ class CollectionTransferPanel(ttk.Frame):
             # Native Collection + Archive Installer workflow:
             #   1) Plan the shared queue and let the user review the preflight.
             #   2) Create the native Collection before any download/install starts.
-            #   3) Run the Vortex-native download/install queue against the selected profile.
+            #   3) Install the archives into the selected Vortex instance.
             #   4) Re-match installed mods and refresh Collection member IDs.
             # Before/After rules are stored globally (see vortex_order_rules);
             # all other MMT relationships stay in the selected profile's features.
             # Do not import module-level names again here: a local import makes the
             # name local to the whole function and breaks every other branch.
             from .vortex_direct import build_post_install_mod_matching_scope
-            from .vortex_archive_installer import (
-                launch_vortex_archive_queue,
-                wait_for_vortex_archive_queue,
-                wait_for_vortex_to_close,
-            )
 
             with _VORTEX_STATE_ACCESS_LOCK:
                 profile_state, _profile_root, _profile_kind = load_collection_state(
@@ -5322,9 +5383,10 @@ class CollectionTransferPanel(ttk.Frame):
             # The planning helper can directly complete a no-download profile
             # import, so the rollback snapshot must exist before calling it.
             context.mutation_started = True
+            vortex_temp_parent, download_folders = _vortex_work_folders(
+                user_data, game_id, downloads_directory, context.logger)
             with tempfile.TemporaryDirectory(
-                prefix="mvtb-native-vortex-collection-archive-",
-                dir=str(Path(user_data).expanduser().resolve()),
+                prefix="mvtb-native-vortex-collection-archive-", dir=vortex_temp_parent,
             ) as temporary:
                 prepared_bundle, root_injector_details = _prepare_root_injector_copy(Path(temporary))
                 context.check_cancelled()
@@ -5354,74 +5416,31 @@ class CollectionTransferPanel(ttk.Frame):
                 )
                 planned_profile_id = str(profile_plan_report.get("profileId") or "").strip()
                 if planned_profile_id != str(profile_id):
-                    unstarted_queue = profile_plan.get("archiveInstallQueuePath")
-                    if unstarted_queue:
-                        try:
-                            Path(str(unstarted_queue)).unlink(missing_ok=True)
-                        except OSError:
-                            context.logger.warning(
-                                "Could not remove a queue whose target profile did not match the selected profile: %s",
-                                unstarted_queue,
-                            )
                     raise CollectionTransferError(
                         "The native Collection archive plan did not resolve to the selected Vortex profile. "
                         "No Collection or installation was started."
                     )
-                if profile_plan.get("operation") == "vortex_archive_installation_pending":
-                    from .vortex_archive_installer import read_vortex_archive_queue
-                    queue_path = profile_plan.get("archiveInstallQueuePath")
-                    if not queue_path:
-                        raise CollectionTransferError(
-                            "The native Vortex archive plan is missing its queue file."
-                        )
-                    queue_payload = read_vortex_archive_queue(queue_path)
-                    if (str(queue_payload.get("targetProfileId") or "") != str(profile_id)
-                            or str(queue_payload.get("targetGameId") or "") != str(game_id)):
-                        try:
-                            Path(str(queue_path)).unlink(missing_ok=True)
-                        except OSError:
-                            context.logger.warning(
-                                "Could not remove a native Collection queue with mismatched target IDs: %s",
-                                queue_path,
-                            )
-                        raise CollectionTransferError(
-                            "The native Vortex archive queue targets a different game or profile. "
-                            "No installation was started."
-                        )
-
-                # The Collection must exist before Vortex starts processing the
-                # queue. Order rules of missing members wait in its modRules.
+                # The Collection must exist before the archives are installed.
+                # Order rules of missing members wait in its modRules.
                 context.check_cancelled()
                 context.mutation_started = True
-                try:
-                    with _VORTEX_STATE_ACCESS_LOCK:
-                        collection_result = create_vortex_collection_from_bundle(
-                            prepared_bundle, user_data, game_id, profile_id,
-                            collection_name, context.logger,
-                            require_local_archives=False,
-                            downloads_directory=downloads_directory or None,
-                            selection=selection,
-                            matching_rows=matching_rows,
-                            fomod_version_matching=fomod_version_matching,
-                            create_backup=False,
-                            progress_callback=import_progress,
-                            rollback_backup_path=backup_path,
-                            cancel_check=context.check_cancelled,
-                            overwrite_existing_collection=overwrite_existing_collection,
-                            profile_scoped_rule_storage=True,
-                            order_rule_storage=order_rule_storage,
-                        )
-                except Exception:
-                    unstarted_queue = profile_plan.get("archiveInstallQueuePath")
-                    if unstarted_queue:
-                        try:
-                            Path(str(unstarted_queue)).unlink(missing_ok=True)
-                        except OSError:
-                            context.logger.warning(
-                                "Could not remove the unstarted native Collection archive queue after Collection creation failed: %s",
-                                unstarted_queue,
-                            )
-                    raise
+                with _VORTEX_STATE_ACCESS_LOCK:
+                    collection_result = create_vortex_collection_from_bundle(
+                        prepared_bundle, user_data, game_id, profile_id,
+                        collection_name, context.logger,
+                        require_local_archives=False,
+                        downloads_directory=downloads_directory or None,
+                        selection=selection,
+                        matching_rows=matching_rows,
+                        fomod_version_matching=fomod_version_matching,
+                        create_backup=False,
+                        progress_callback=import_progress,
+                        rollback_backup_path=backup_path,
+                        cancel_check=context.check_cancelled,
+                        overwrite_existing_collection=overwrite_existing_collection,
+                        profile_scoped_rule_storage=True,
+                        order_rule_storage=order_rule_storage,
+                    )
 
                 native_collection_mod_transfer_result: dict[str, Any] | None = None
                 native_collection_mod_archive_stats: dict[str, Any] | None = None
@@ -5433,8 +5452,10 @@ class CollectionTransferPanel(ttk.Frame):
                     # and rebuild the archive plan afterwards so sidecar-covered mods
                     # are not unnecessarily downloaded a second time.
                     from .bundle import read_bundle_contents
-                    from .collection_transfer import _extract_profile_members, plan_collection_vortex_mod_file_refs
-                    from .vortex_direct import import_collection_mod_files_to_vortex
+                    from .collection_transfer import _extract_profile_members
+                    from .vortex_direct import (
+                        import_collection_mod_files_to_vortex, plan_collection_vortex_mod_file_refs,
+                    )
 
                     collection_manifest, _bundle_extras = read_bundle_contents(prepared_bundle)
                     collection_members, _collection_records = _extract_profile_members(collection_manifest, selection)
@@ -5446,6 +5467,7 @@ class CollectionTransferPanel(ttk.Frame):
                         bundle, sidecar_path, Path(temporary) / "mod-file-payload",
                         context.logger, progress_callback=import_progress,
                         cancel_check=context.check_cancelled, include_mod_refs=needed_mod_refs,
+                        download_folders=download_folders,
                     )
                     context.check_cancelled()
                     context.mutation_started = True
@@ -5457,7 +5479,7 @@ class CollectionTransferPanel(ttk.Frame):
                             selection=native_collection_profile_selection,
                             rollback_backup_path=backup_path,
                             progress_callback=import_progress,
-                            cancel_check=context.check_cancelled,
+                            cancel_check=context.check_cancelled, move_source_files=True,
                         )
                         context.vortex_collection_mod_transfer_result = native_collection_mod_transfer_result
                         sidecar_mod_ids = native_collection_mod_transfer_result.get("modIdBySourceRef", {})
@@ -5486,18 +5508,7 @@ class CollectionTransferPanel(ttk.Frame):
                         "integrity": extracted_sidecar.get("integrity"),
                     }
 
-                    # Rebuild the planning-only pass after the sidecar mods exist
-                    # in Vortex. Discard its old unstarted queue first; the fresh
-                    # queue is bound to the exact selected profile ID again.
-                    old_queue_path = profile_plan.get("archiveInstallQueuePath")
-                    if old_queue_path:
-                        try:
-                            Path(str(old_queue_path)).unlink(missing_ok=True)
-                        except OSError:
-                            context.logger.warning(
-                                "Could not remove the superseded native Collection archive queue: %s",
-                                old_queue_path,
-                            )
+                    # Rebuild the planning-only pass after the sidecar mods exist in Vortex.
                     profile_plan = import_bundle_to_vortex_profile(
                         prepared_bundle, user_data, game_id, selected_profile_name,
                         context.logger, include_mod_files=False,
@@ -5519,31 +5530,10 @@ class CollectionTransferPanel(ttk.Frame):
                         raise CollectionTransferError(
                             "The refreshed native Collection archive plan no longer targets the selected Vortex profile."
                         )
-                    if profile_plan.get("operation") == "vortex_archive_installation_pending":
-                        from .vortex_archive_installer import read_vortex_archive_queue
-                        queue_path = profile_plan.get("archiveInstallQueuePath")
-                        if not queue_path:
-                            raise CollectionTransferError("The refreshed native Vortex archive plan is missing its queue file.")
-                        queue_payload = read_vortex_archive_queue(queue_path)
-                        if (str(queue_payload.get("targetProfileId") or "") != str(profile_id)
-                                or str(queue_payload.get("targetGameId") or "") != str(game_id)):
-                            Path(str(queue_path)).unlink(missing_ok=True)
-                            raise CollectionTransferError(
-                                "The refreshed native Vortex archive queue targets a different game or profile."
-                            )
 
                 archive_plan = profile_plan.get("archivePreflightPlan")
                 if isinstance(archive_plan, dict) and archive_plan.get("enabled"):
                     if not self._request_worker_archive_preflight(archive_plan):
-                        queue_path = profile_plan.get("archiveInstallQueuePath")
-                        if queue_path:
-                            try:
-                                Path(str(queue_path)).unlink(missing_ok=True)
-                            except OSError:
-                                context.logger.warning(
-                                    "Could not remove the unstarted native Collection archive queue after preflight cancellation: %s",
-                                    queue_path,
-                                )
                         raise OperationCancelled("Archive file Installer preflight was cancelled by the user.")
 
                 queue_result: dict[str, Any] | None = None
@@ -5551,170 +5541,102 @@ class CollectionTransferPanel(ttk.Frame):
                     profile_plan.get("report")
                     if isinstance(profile_plan.get("report"), dict) else {}
                 )
-                post_install_scope: dict[str, set[str]] | None = None
+                post_install_scope: dict[str, list[str]] | None = None
                 preserve_native_fomod_refs: list[str] = []
-                queue_finished = True
                 if profile_plan.get("operation") == "vortex_archive_installation_pending":
-                    queue_path = str(profile_plan.get("archiveInstallQueuePath") or "")
-                    if not queue_path:
-                        raise RuntimeError(
-                            "Vortex reported archive jobs for the native Collection without a queue file path."
-                        )
-                    vortex_executable = discover_vortex_executable()
-                    queue_process = launch_vortex_archive_queue(
-                        user_data, vortex_executable, context.logger,
-                    )
-
-                    def report_native_collection_queue_progress(
-                        current: int, total: int, current_mod: str,
-                    ) -> None:
-                        message = _tr_source("Installing native Collection archives")
-                        if total:
-                            message = f"{message}: {current}/{total} {current_mod}".strip()
-                        progress(4, 6, message, "phase")
-
-                    queue_result = wait_for_vortex_archive_queue(
-                        queue_path, queue_process, context.logger,
-                        cancel_check=context.check_cancelled,
-                        progress_callback=report_native_collection_queue_progress,
-                    )
-                    wait_for_vortex_to_close(
-                        context.logger, cancel_check=context.check_cancelled,
-                        progress_callback=lambda _message: progress(
-                            4, 6, _tr_source("Installing native Collection archives"), "phase",
-                        ),
-                    )
-                    context.check_cancelled()
-                    queue_finished = queue_result.get("finished") is True
-                    if queue_finished:
-                        preserve_native_fomod_refs = [
-                            str(job.get("sourceModRef"))
-                            for job in queue_result.get("jobs", [])
-                            if isinstance(job, dict)
-                            and job.get("status") == "completed"
-                            and job.get("installedModId")
-                            and job.get("sourceModRef")
-                        ]
-                        post_install_scope = build_post_install_mod_matching_scope(
-                            profile_plan, queue_result,
-                        )
-                    else:
-                        context.logger.warning(
-                            "Native Vortex Collection archive queue did not finish; final profile matching and metadata were deferred."
-                        )
-
-                if queue_finished:
-                    # Installation is now complete (or no archives needed installation).
-                    # The user chooses where final profile metadata and plugin/order
-                    # data are applied; the initial selected profile has not yet been
-                    # overwritten because the first pass was planning-only.
-                    existing_profile_names = [
-                        str(_mapping(value).get("name") or "")
-                        for value in _find_game_profiles(profile_state, str(game_id)).values()
-                        if str(_mapping(value).get("name") or "").strip()
+                    queue_result = install_into_vortex(
+                        profile_plan, prepared_bundle, user_data, game_id, native_collection_profile_selection)
+                    preserve_native_fomod_refs = [
+                        str(job.get("sourceModRef"))
+                        for job in queue_result.get("jobs", [])
+                        if isinstance(job, dict)
+                        and job.get("status") == "completed"
+                        and job.get("installedModId")
+                        and job.get("sourceModRef")
                     ]
-                    profile_destination = self._request_worker_profile_destination_choice(
-                        selected_profile_name, existing_profile_names,
+
+                # The first pass chose between equal installed variants. Without its
+                # decision the second pass would call such a mod ambiguous again.
+                if initial_report.get("modMappingTable"):
+                    post_install_scope = build_post_install_mod_matching_scope(
+                        profile_plan, queue_result or {},
                     )
-                    create_new_profile = profile_destination.get("choice") == "new"
-                    final_profile_name = (
-                        str(profile_destination.get("profile_name") or "").strip()
-                        if create_new_profile else selected_profile_name
+
+                # The metadata goes to the profile the user selected for the import.
+                context.check_cancelled()
+                progress(4, 6, _tr_source("Verifying installed native Collection mods"), "phase")
+                profile_final = import_bundle_to_vortex_profile(
+                    prepared_bundle, user_data, game_id, selected_profile_name,
+                    context.logger,
+                    include_mod_files=False,
+                    selection=native_collection_profile_selection,
+                    matching_rows=matching_rows,
+                    # FOMOD matching was performed during the preflight; after
+                    # installs only configured Mod Matching is repeated.
+                    fomod_version_matching=False,
+                    archive_file_installer=False,
+                    fomod_archive_file_installer_mode=False,
+                    source_download_directory=downloads_directory or None,
+                    preserve_native_fomod_refs=preserve_native_fomod_refs,
+                    post_install_matching_scope_by_ref=post_install_scope,
+                    overwrite_existing_profile=True,
+                    progress_callback=import_progress,
+                    cancel_check=context.check_cancelled,
+                )
+                profile_report = (
+                    profile_final.get("report")
+                    if isinstance(profile_final.get("report"), dict) else {}
+                )
+                if initial_report.get("fomodVersionMatching") is not None:
+                    profile_report["fomodVersionMatching"] = deepcopy(
+                        initial_report.get("fomodVersionMatching")
                     )
-                    if not final_profile_name:
-                        raise CollectionTransferError(
-                            "The final Vortex profile destination was not selected. No profile metadata was applied."
-                        )
-                    context.check_cancelled()
-                    progress(4, 6, _tr_source("Verifying installed native Collection mods"), "phase")
-                    profile_final = import_bundle_to_vortex_profile(
-                        prepared_bundle, user_data, game_id, final_profile_name,
-                        context.logger,
-                        include_mod_files=False,
-                        selection=native_collection_profile_selection,
+                if str(profile_report.get("profileId") or "").strip() != str(profile_id):
+                    raise CollectionTransferError(
+                        "The final Vortex profile import did not return the selected profile."
+                    )
+                final_mapping = (
+                    profile_report.get("modMappingTable")
+                    if isinstance(profile_report.get("modMappingTable"), list) else []
+                )
+                resolved_ids = {
+                    str(row.get("sourceRef")): str(_mapping(row.get("target")).get("storageKey"))
+                    for row in final_mapping
+                    if isinstance(row, dict)
+                    and row.get("sourceRef")
+                    and _mapping(row.get("target")).get("storageKey")
+                }
+                with _VORTEX_STATE_ACCESS_LOCK:
+                    collection_result = create_vortex_collection_from_bundle(
+                        prepared_bundle, user_data, game_id, profile_id,
+                        collection_name, context.logger,
+                        require_local_archives=False,
+                        downloads_directory=downloads_directory or None,
+                        selection=selection,
                         matching_rows=matching_rows,
-                        # FOMOD matching was performed during the preflight; after
-                        # installs only configured Mod Matching is repeated.
                         fomod_version_matching=False,
-                        archive_file_installer=False,
-                        fomod_archive_file_installer_mode=False,
-                        source_download_directory=downloads_directory or None,
-                        preserve_native_fomod_refs=preserve_native_fomod_refs,
-                        post_install_matching_scope_by_ref=post_install_scope,
-                        overwrite_existing_profile=not create_new_profile,
+                        create_backup=False,
                         progress_callback=import_progress,
+                        rollback_backup_path=backup_path,
                         cancel_check=context.check_cancelled,
+                        overwrite_existing_collection=True,
+                        pre_resolved_mod_ids=resolved_ids,
+                        pre_resolved_mod_ids_partial=True,
+                        pre_resolved_mod_refs_authoritative={
+                            str(row.get("sourceRef")) for row in final_mapping
+                            if isinstance(row, dict) and row.get("sourceRef")
+                        },
+                        profile_scoped_rule_storage=True,
+                        order_rule_storage=order_rule_storage,
                     )
-                    profile_report = (
-                        profile_final.get("report")
-                        if isinstance(profile_final.get("report"), dict) else {}
-                    )
-                    if initial_report.get("fomodVersionMatching") is not None:
-                        profile_report["fomodVersionMatching"] = deepcopy(
-                            initial_report.get("fomodVersionMatching")
-                        )
-                    final_profile_id = str(profile_report.get("profileId") or "").strip()
-                    if not final_profile_id:
-                        raise CollectionTransferError(
-                            "The final Vortex profile import did not return a verified profile ID."
-                        )
-                    final_mapping = (
-                        profile_report.get("modMappingTable")
-                        if isinstance(profile_report.get("modMappingTable"), list) else []
-                    )
-                    resolved_ids = {
-                        str(row.get("sourceRef")): str(_mapping(row.get("target")).get("storageKey"))
-                        for row in final_mapping
-                        if isinstance(row, dict)
-                        and row.get("sourceRef")
-                        and _mapping(row.get("target")).get("storageKey")
-                    }
-                    with _VORTEX_STATE_ACCESS_LOCK:
-                        collection_result = create_vortex_collection_from_bundle(
-                            prepared_bundle, user_data, game_id, final_profile_id,
-                            collection_name, context.logger,
-                            require_local_archives=False,
-                            downloads_directory=downloads_directory or None,
-                            selection=selection,
-                            matching_rows=matching_rows,
-                            fomod_version_matching=False,
-                            create_backup=False,
-                            progress_callback=import_progress,
-                            rollback_backup_path=backup_path,
-                            cancel_check=context.check_cancelled,
-                            overwrite_existing_collection=True,
-                            pre_resolved_mod_ids=resolved_ids,
-                            pre_resolved_mod_ids_partial=True,
-                            pre_resolved_mod_refs_authoritative={
-                                str(row.get("sourceRef")) for row in final_mapping
-                                if isinstance(row, dict) and row.get("sourceRef")
-                            },
-                            profile_scoped_rule_storage=True,
-                            order_rule_storage=order_rule_storage,
-                            profile_scoped_relationship_cleanup_profile_ids=(
-                                {str(profile_id)} if final_profile_id != str(profile_id) else set()
-                            ),
-                        )
-                    collection_result["postInstallProfilePass"] = {
-                        "status": "completed",
-                        "targetChoice": "new_profile" if create_new_profile else "update_selected_profile",
-                        "profileId": final_profile_id,
-                        "profileName": final_profile_name,
-                        "matchedInstalledMods": len(resolved_ids),
-                        "fomodVersionMatchingRerun": False,
-                        "modMappingTable": deepcopy(final_mapping),
-                    }
-                else:
-                    collection_result["postInstallProfilePass"] = {
-                        "status": "deferred_queue_incomplete",
-                        "profileId": str(profile_id),
-                        "profileName": selected_profile_name,
-                        "reason": "native_archive_queue_not_finished",
-                    }
-                    collection_result.setdefault("warnings", []).append(
-                        "The native Vortex archive queue did not reach a verified finished state. "
-                        "The Collection remains associated with the selected profile, while final profile metadata and member-ID reconciliation are deferred."
-                    )
+                collection_result["postInstallProfilePass"] = {
+                    "status": "completed",
+                    "profileId": str(profile_id),
+                    "profileName": selected_profile_name,
+                    "matchedInstalledMods": len(resolved_ids),
+                    "fomodVersionMatchingRerun": False,
+                    "modMappingTable": deepcopy(final_mapping),
+                }
                 if queue_result is not None:
                     jobs = [job for job in queue_result.get("jobs", []) if isinstance(job, dict)]
                     collection_result["archiveInstallation"] = {
@@ -5729,10 +5651,11 @@ class CollectionTransferPanel(ttk.Frame):
                     }
                     if (not queue_result.get("finished")
                             or any(job.get("status") != "completed" for job in jobs)):
-                        collection_result.setdefault("warnings", []).append(
-                            "One or more native Vortex archive jobs did not complete successfully. "
-                            "Only verified installed mods were reconciled into the native Collection."
-                        )
+                        if any(job.get("status") not in {"completed", "failed", "download_required"} for job in jobs):
+                            collection_result.setdefault("warnings", []).append(
+                                "One or more mods could not be installed from their archives. "
+                                "Only installed mods were linked with the Collection."
+                            )
                 if native_collection_mod_transfer_result is not None:
                     staging_backup_root = native_collection_mod_transfer_result.get("stagingBackupRoot")
                     if staging_backup_root:
@@ -5749,30 +5672,12 @@ class CollectionTransferPanel(ttk.Frame):
                     collection_result["archivePreflightPlan"] = deepcopy(archive_plan)
                 return {"destination": "Vortex Collection", **collection_result}
         backup_path = create_destination_backup("Vortex", user_data)
-        # Keep the temporary extraction root on the selected Vortex instance's
-        # volume when possible. Profile Transfer always copies the payload into
-        # independent destination files; same-volume placement simply avoids
-        # unnecessary cross-volume I/O during that copy.
+        # Beside the staging folder the unpacked mods only have to be moved.
         vortex_user_data_root = Path(user_data).expanduser().resolve()
-        vortex_temp_parent = vortex_user_data_root
-        if not vortex_temp_parent.is_dir():
-            raise FileNotFoundError(f"The selected Vortex user-data folder is missing: {vortex_temp_parent}")
-        try:
-            with _VORTEX_STATE_ACCESS_LOCK:
-                staging_state, _state_root, _state_kind = load_collection_state(
-                    user_data, "direct_db", context.logger,
-                )
-            resolved_staging = _resolve_staging_folder(staging_state, vortex_user_data_root, str(game_id))
-            if resolved_staging.parent.is_dir():
-                vortex_temp_parent = resolved_staging.parent
-            context.logger.info(
-                "Collections -> Vortex native import uses actual staging volume: staging=%s temp_parent=%s",
-                resolved_staging, vortex_temp_parent,
-            )
-        except Exception as exc:
-            context.logger.warning(
-                "Could not resolve Vortex staging path before extraction; using user-data volume fallback: %s", exc,
-            )
+        if not vortex_user_data_root.is_dir():
+            raise FileNotFoundError(f"The selected Vortex user-data folder is missing: {vortex_user_data_root}")
+        vortex_temp_parent, download_folders = _vortex_work_folders(
+            user_data, game_id, downloads_directory, context.logger)
         with tempfile.TemporaryDirectory(
             prefix="mvtb-collection-vortex-native-", dir=vortex_temp_parent,
         ) as temporary:
@@ -5797,14 +5702,13 @@ class CollectionTransferPanel(ttk.Frame):
                 extracted = extract_collection_mod_files_archive(
                     bundle, sidecar_path, Path(temporary) / "mod-file-payload", context.logger,
                     progress_callback=import_progress, cancel_check=context.check_cancelled,
-                    include_mod_refs=needed_mod_refs,
+                    include_mod_refs=needed_mod_refs, download_folders=download_folders,
                 )
                 context.check_cancelled()
                 progress(3, 6, _tr_source("Transferring and registering Collection mods in Vortex"), "phase")
                 context.check_cancelled()
-                # The sidecar is extracted on the Vortex instance volume when
-                # possible. Profile Transfer copies the verified files into
-                # independent staging files; this temporary tree is disposable.
+                # Profile Transfer moves the verified files out of this temporary
+                # tree into staging, or copies them from another drive.
                 context.mutation_started = True
                 with _VORTEX_STATE_ACCESS_LOCK:
                     try:
@@ -5814,7 +5718,7 @@ class CollectionTransferPanel(ttk.Frame):
                             matching_rows=matching_rows, selection=native_collection_profile_selection,
                             rollback_backup_path=backup_path,
                             progress_callback=import_progress,
-                            cancel_check=context.check_cancelled,
+                            cancel_check=context.check_cancelled, move_source_files=True,
                         )
                         context.vortex_collection_mod_transfer_result = mod_transfer_result
                         context.check_cancelled()
@@ -5875,6 +5779,9 @@ class CollectionTransferPanel(ttk.Frame):
                 if staging_backup_root:
                     shutil.rmtree(Path(str(staging_backup_root)), ignore_errors=True)
                 context.vortex_collection_mod_transfer_result = None
+                context.logger.info(
+                    "The mods of the Collection are installed; the user deploys them in Vortex.",
+                    extra=user_note("user_note_select_profile", profile=str(result.get("targetProfileName") or profile_id)))
         progress(6, 6, _tr_source("Native Vortex Collection import complete"), "phase")
         result["preTransferBackup"] = backup_path
         return {"destination": "Vortex Collection", **result}
@@ -6067,7 +5974,7 @@ class CollectionTransferPanel(ttk.Frame):
                 context.logger.info("All approved source manager(s) closed successfully: %s", manager_label)
             result = worker(context, *args)
             check_cancelled()
-            context.logger.info("Collection operation result: %s", result)
+            context.logger.info("Collection operation result: %s", _short_result(result))
         except OperationCancelled as exc:
             cancelled = True
             status = "cancelled"
@@ -6109,12 +6016,16 @@ class CollectionTransferPanel(ttk.Frame):
                             context.created_mod_folders, context.rollback_target_instance, context.logger,
                         )
                         context.logger.info("Collections MO2 transaction rollback removed new mod folders: %s", rollback_stats)
+                    elif getattr(context, "created_mod_folders", None):
+                        from .archive_installer import remove_installed_folders
+                        remove_installed_folders(context.created_mod_folders, context.logger)
                 except Exception as restore_exc:
                     rollback_failed = True
                     rollback_error = str(restore_exc)
-                    context.logger.exception(
+                    context.logger.info(
                         "Collection cancellation rollback failed; preserve this backup for manual recovery: %s",
-                        backup_path,
+                        backup_path, exc_info=True,
+                        extra=user_note("user_note_rollback_incomplete", backup=backup_path),
                     )
             elif getattr(context, "mutation_started", False):
                 rollback_failed = True
@@ -6151,12 +6062,15 @@ class CollectionTransferPanel(ttk.Frame):
                             context.created_mod_folders, context.rollback_target_instance, context.logger,
                         )
                         context.logger.info("Collections MO2 failure rollback removed new mod folders: %s", rollback_stats)
+                    elif getattr(context, "created_mod_folders", None):
+                        from .archive_installer import remove_installed_folders
+                        remove_installed_folders(context.created_mod_folders, context.logger)
                 except Exception as restore_exc:
                     rollback_failed = True
                     rollback_error = str(restore_exc)
                     context.logger.exception(
                         "Collection failure rollback failed; preserve this backup for manual recovery: %s",
-                        backup_path,
+                        backup_path, extra=user_note("user_note_rollback_incomplete", backup=backup_path),
                     )
             elif getattr(context, "mutation_started", False):
                 rollback_failed = True
@@ -6199,26 +6113,22 @@ class CollectionTransferPanel(ttk.Frame):
         event.wait()
         return bool(response.get("accepted", False))
 
-    def _request_worker_profile_destination_choice(
-        self, current_profile_name: str, existing_profile_names: list[str] | tuple[str, ...],
-    ) -> dict[str, str]:
-        """Ask whether post-install metadata should update the selected or a new profile."""
-        event = threading.Event()
-        response: dict[str, str] = {"choice": "existing", "profile_name": current_profile_name}
-        self.messages.put((
-            "profile-destination-request", str(current_profile_name),
-            list(existing_profile_names), event, response,
-        ))
-        event.wait()
-        return response
-
     def _request_worker_archive_preflight(self, plan: dict[str, Any]) -> bool:
         """Show the shared three-category archive preflight on the Tk thread."""
         event = threading.Event()
         response: dict[str, Any] = {"accepted": False}
-        self.messages.put(("archive-preflight-request", dict(plan), event, response))
+        self.messages.put(("archive-preflight-request", deepcopy(plan), event, response))
         event.wait()
+        plan.update(response.get("plan") or {})
         return bool(response.get("accepted", False))
+
+    def _request_worker_fomod_choice(self, job: dict[str, Any], wizard: Any) -> Any:
+        """Show the installer pages of a mod without a usable saved choice."""
+        event = threading.Event()
+        response: dict[str, Any] = {"answers": None}
+        self.messages.put(("fomod-choice-request", job, wizard, event, response))
+        event.wait()
+        return response["answers"]
 
     def _request_worker_fomod_enrichment(self, plan: dict[str, Any]) -> str:
         """Ask once, on Tk's main thread, before reconstructing source selections."""
@@ -6227,6 +6137,17 @@ class CollectionTransferPanel(ttk.Frame):
         self.messages.put(("fomod-enrichment-request", dict(plan), event, response))
         event.wait()
         return str(response.get("decision") or "cancel")
+
+    def _confirm_worker_inactive_plugins(self, report: dict[str, Any] | None) -> None:
+        """Let the user cancel when plugins are not active in the source profile."""
+        if report is None:
+            return
+        event = threading.Event()
+        response: dict[str, Any] = {"accepted": False}
+        self.messages.put(("inactive-plugins-request", report, event, response))
+        event.wait()
+        if not response["accepted"]:
+            raise OperationCancelled("The export was cancelled because plugins are not active in the source profile.")
 
     def _request_worker_mo2_fomod_plus_notice(self, diagnostics: dict[str, Any] | None) -> None:
         """Show MO2 FOMOD Plus availability only when one of the two checks failed."""
@@ -6323,9 +6244,19 @@ class CollectionTransferPanel(ttk.Frame):
                 try:
                     from .archive_preflight_ui import show_archive_preflight_dialog
                     response["accepted"] = bool(show_archive_preflight_dialog(self, plan, self._t))
+                    response["plan"] = plan
                 except Exception as exc:
                     self._append_log(f"Archive file Installer preflight dialog failed: {exc}", logging.ERROR)
                     response["accepted"] = False
+                finally:
+                    event.set()
+            elif kind == "fomod-choice-request":
+                _kind, job, wizard, event, response = message
+                try:
+                    from .fomod_wizard_ui import show_fomod_wizard
+                    response["answers"] = show_fomod_wizard(self, job, wizard, self._t)
+                except Exception as exc:
+                    self._append_log(f"FOMOD selection dialog failed: {exc}", logging.ERROR)
                 finally:
                     event.set()
             elif kind == "fomod-enrichment-request":
@@ -6338,6 +6269,15 @@ class CollectionTransferPanel(ttk.Frame):
                     response["decision"] = "cancel"
                 finally:
                     event.set()
+            elif kind == "inactive-plugins-request":
+                _kind, report, event, response = message
+                try:
+                    from .archive_preflight_ui import show_inactive_plugins_dialog
+                    response["accepted"] = show_inactive_plugins_dialog(self, report, self._t)
+                except Exception as exc:
+                    self._append_log(f"Inactive plugins dialog failed: {exc}", logging.ERROR)
+                finally:
+                    event.set()
             elif kind == "mo2-fomod-plus-notice":
                 _kind, diagnostics, event = message
                 try:
@@ -6345,15 +6285,6 @@ class CollectionTransferPanel(ttk.Frame):
                     show_mo2_fomod_plus_notice(self, diagnostics, self._t)
                 except Exception as exc:
                     self._append_log(f"MO2 FOMOD Plus availability notice failed: {exc}", logging.ERROR)
-                finally:
-                    event.set()
-            elif kind == "profile-destination-request":
-                _kind, current_name, existing_names, event, response = message
-                try:
-                    response.update(self._show_profile_destination_dialog(current_name, existing_names))
-                except Exception as exc:
-                    self._append_log(f"Profile destination dialog failed; selected profile will be updated: {exc}", logging.ERROR)
-                    response.update({"choice": "existing", "profile_name": current_name})
                 finally:
                     event.set()
             elif kind == "progress":
@@ -6530,18 +6461,14 @@ class CollectionTransferPanel(ttk.Frame):
                                     details=details_text,
                                 ),
                             )
-                        messagebox.showinfo(
-                            self._t("wj_import_complete_dialog_title"),
-                            "\n\n".join(filter(None, (
-                                self._t("wj_import_complete_dialog_body", list=result.get('list'),
-                                        source_profile=result.get('sourceProfile') or self._t("wj_value_selected"),
-                                        destination=result.get('destination'),
-                                        target_profile=result.get('targetName') or self._t("wj_value_created"),
-                                        log=log_dir),
-                                no_effect_notice(log_dir, self._t("fomod_no_effect_notice")),
-                                mod_tools_notice(log_dir, self._t("mm_tools_notice")),
-                                self._vortex_download_notice(result)))),
-                        )
+                        self._show_completion(
+                            log_dir, self._t("wj_import_complete_dialog_title"),
+                            self._t("wj_import_complete_dialog_body", list=result.get('list'),
+                                    source_profile=result.get('sourceProfile') or self._t("wj_value_selected"),
+                                    destination=result.get('destination'),
+                                    target_profile=result.get('targetName') or self._t("wj_value_created"),
+                                    log=log_dir))
+                        self._offer_manager_launch(result)
                 elif operation == "scan-vortex-collections":
                     self._scan_worker_result(result)
                     self.status_var.set(self._t("collection_scan_finished"))
@@ -6551,15 +6478,14 @@ class CollectionTransferPanel(ttk.Frame):
                         next_output = result.get("nextOutputPath")
                         if next_output:
                             self.export_output_path_var.set(str(next_output))
-                    messagebox.showinfo(self._t("collection_done_title"), "\n\n".join(filter(None, (
-                        self._format_profile_result(result, log_dir)
+                    self._show_completion(
+                        log_dir, self._t("collection_done_title"),
+                        self._format_profile_result(result)
                         if result.get("mo2Result") or result.get("destination") == "Vortex Profile"
-                        else self._format_result(result),
-                        no_effect_notice(log_dir, self._t("fomod_no_effect_notice")),
-                        mod_tools_notice(log_dir, self._t("mm_tools_notice")),
-                        self._vortex_download_notice(result)))))
+                        else self._format_result(result))
                     if result.get("collectionName"):
                         self.new_collection_name_var.set(str(result["collectionName"]))
+                    self._offer_manager_launch(result)
             elif kind == "cancelled":
                 self.worker_running = False
                 self.run_button.configure(state="normal")
@@ -6571,7 +6497,10 @@ class CollectionTransferPanel(ttk.Frame):
                     status_text = _tr_source("Cancelled, but restoring the previous backup failed. Keep this backup for recovery: {detail}").format(detail=rollback_detail)
                     self.status_var.set(status_text)
                     self.progress.set_status(status_text)
-                    self._append_log(status_text, logging.ERROR)
+                    self._append_log(status_text, USER_NOTIFICATION)
+                    show_completion_window(
+                        self, self._t, self._t("collection_error_title"),
+                        completion_segments(self._t, log_dir, _tr_source("Rollback failed"), [status_text]), log_dir)
                 elif rollback_restored:
                     status_text = _tr_source("Cancelled — previous destination backup restored successfully.")
                     self._set_collection_progress(100, 100, status_text, counter_text=_tr_source("Rollback complete"))
@@ -6599,7 +6528,12 @@ class CollectionTransferPanel(ttk.Frame):
                 handled, _closed = close_manager_from_guard_error(
                     self, self._t, message[1], status_var=self.status_var,
                 )
-                if not handled:
+                if not handled and message[2] is not None:
+                    show_completion_window(
+                        self, self._t, self._t("collection_error_title"),
+                        completion_segments(self._t, message[2], self._t("collection_error_title"), [],
+                                            errors=[message[1]]), message[2])
+                elif not handled:
                     messagebox.showerror(self._t("collection_error_title"), message[1])
         flush_logs()
         # Yield back to Tk frequently while draining; retain message order and
@@ -6616,7 +6550,7 @@ class CollectionTransferPanel(ttk.Frame):
             follow_tail = True
         segments: list[tuple[str | None, list[str]]] = []
         for line, level in entries:
-            tag = "ERROR" if level and level >= logging.ERROR else "WARNING" if level and level >= logging.WARNING else None
+            tag = log_level_tag(level)
             if not segments or segments[-1][0] != tag:
                 segments.append((tag, [line]))
             else:
@@ -6640,14 +6574,11 @@ class CollectionTransferPanel(ttk.Frame):
     def _append_log(self, line: str, level: int | None = None) -> None:
         self._append_logs([(line, level)])
 
-    def _vortex_download_notice(self, result: dict[str, Any]) -> str:
-        """Tell how Vortex downloads the mods of the new Collection that are still missing."""
-        def find(value: Any) -> int:
-            if not isinstance(value, dict):
-                return 0
-            return int(value.get("vortexDownloadableMembers") or 0) or max(map(find, value.values()), default=0)
-        count = find(result)
-        return self._t("vortex_collection_download_notice", count=count) if count else ""
+    def _show_completion(self, log_dir: Any, title: str, facts: str) -> None:
+        """Show the result of a finished import or export with all its messages."""
+        headline = self._t("transfer_status_completed_with_issues") if finished_with_issues(log_dir) else title
+        show_completion_window(
+            self, self._t, title, completion_segments(self._t, log_dir, headline, [facts]), log_dir)
 
     @staticmethod
     def _format_result(result: dict[str, Any]) -> str:
@@ -6657,12 +6588,12 @@ class CollectionTransferPanel(ttk.Frame):
                     "output", "backupPath", "preTransferBackup", "integrity",
                     "profileOrderEnforcementStatus", "nativeProfileSorterSupported",
                     "nativeProfileSorterEnforced", "profileOrderEnforcementUpstreamIssue",
-                    "profileOrderEnforcementNotice", "profileOrderEnforcementWarning"):
-            if result.get(key) is not None:
+                    "profileOrderEnforcementWarning"):
+            if result.get(key) not in (None, ""):
                 lines.append(f"{key}: {result[key]}")
         return "\n".join(lines)
 
-    def _format_profile_result(self, result: dict[str, Any], log_dir: Any) -> str:
+    def _format_profile_result(self, result: dict[str, Any]) -> str:
         """Summarise a profile import; the complete result is in the run log."""
         mo2 = result.get("mo2Result")
         if not mo2:
@@ -6686,5 +6617,5 @@ class CollectionTransferPanel(ttk.Frame):
             details.append(str(result["profileOrderEnforcementWarning"]))
         if result.get("preTransferBackup"):
             details.append(_tr_source("Rollback backup: {path}", path=result["preTransferBackup"]))
-        return self._t("import_complete_message").format(
-            location=mo2.get("targetProfile") or result.get("destination"), details="\n".join(details), logs=log_dir)
+        target = Path(str(mo2.get("targetProfile") or result.get("destination"))).name
+        return "\n".join([f"{self._t('collection_target')} {target}", *details])

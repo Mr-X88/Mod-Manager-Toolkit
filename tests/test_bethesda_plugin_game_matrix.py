@@ -67,12 +67,11 @@ class BethesdaPluginGameFormatMatrixTests(unittest.TestCase):
                     b"Master.esm\nActive.esm\nDisabled.esp\n",
                     game_id=game_id,
                 )
-                plugin_lines = plugins.decode("utf-8").splitlines()
-                self.assertIn("*Active.esm", plugin_lines)
-                self.assertIn("Master.esm", plugin_lines)
-                self.assertNotIn("*Master.esm", plugin_lines)
-                self.assertIn("Disabled.esp", plugin_lines)
-                self.assertNotIn("*Disabled.esp", plugin_lines)
+                # MO2 activates every line of this list and takes a '*' as part of the file name.
+                self.assertEqual(
+                    [line for line in plugins.decode("utf-8").splitlines() if not line.startswith("#")],
+                    ["Active.esm"],
+                )
                 self.assertEqual(
                     order.decode("utf-8").splitlines(),
                     ["Master.esm", "Active.esm", "Disabled.esp"],
@@ -99,8 +98,9 @@ class BethesdaPluginGameFormatMatrixTests(unittest.TestCase):
                 self.assertEqual(diagnostics["sourceEnabledPlugins"], 1)
 
     def test_mo2_to_vortex_activation_conversion_matrix(self):
-        # Gamebryo MO2 profile files use an active-only list; every listed entry
-        # becomes active in Vortex. Starfield carries explicit per-line state.
+        # A list without any marker names only active plugins. Vortex marks them
+        # for newer games; for older games a '*' would belong to the file name.
+        # Starfield carries explicit per-line state.
         for game_id in (*LEGACY_ACTIVE_ONLY_GAMES, *EXPLICIT_MARKER_GAMES):
             with self.subTest(game_id=game_id):
                 if game_id.startswith("starfield"):
@@ -109,11 +109,15 @@ class BethesdaPluginGameFormatMatrixTests(unittest.TestCase):
                     expected_enabled = 1
                 else:
                     source = b"Active.esm\nPatch.esp\n"
-                    expected = b"*Active.esm\n*Patch.esp\n"
+                    expected = source if game_id in LEGACY_ACTIVE_ONLY_GAMES else b"*Active.esm\n*Patch.esp\n"
                     expected_enabled = 2
                 result, diagnostics = _normalize_mo2_plugins_for_vortex(source, game_id)
                 self.assertEqual(result, expected)
                 self.assertEqual(diagnostics["enabledPlugins"], expected_enabled)
+        # Earlier versions of MMT wrote markers for older games, too.
+        result, diagnostics = _normalize_mo2_plugins_for_vortex(b"*Active.esm\nDisabled.esp\n", "skyrim")
+        self.assertEqual(result, b"Active.esm\n")
+        self.assertEqual((diagnostics["enabledPlugins"], diagnostics["disabledPlugins"]), (1, 1))
 
     def test_plugin_master_dependency_activation_uses_game_specific_vortex_format(self):
         # This used to parse all Vortex sources as Fallout-4-style and silently

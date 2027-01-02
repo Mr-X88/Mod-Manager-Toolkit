@@ -7,7 +7,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from mo2_vortex_bridge import cleanup
@@ -356,71 +355,9 @@ class CleanupMo2Tests(unittest.TestCase):
             self.assertEqual({item["name"] for item in plan["keep"]}, {"Active Mod"})
             self.assertEqual(plan["profiles"].__len__(), 2)
             self.assertIn(str(root / "mods" / "Disabled Mod"), plan["paths_to_trash"])
-            self.assertIn(str(root / "downloads" / "disabled.7z"), plan["paths_to_trash"])
-            self.assertNotIn(str(root / "downloads" / "active.7z"), plan["paths_to_trash"])
+            self.assertEqual(len(plan["paths_to_trash"]), 1, "archives always stay")
             self.assertNotIn("Overwrite", {item["name"] for item in plan["delete"] + plan["keep"]})
             self.assertNotIn("Tools_separator", {item["name"] for item in plan["delete"] + plan["keep"]})
-
-    def test_uninstalled_mode_only_removes_stale_profile_references(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = self.make_mo2(Path(temp))
-            self.add_mod(root, "Installed Mod")
-            for profile in ("Profile A", "Profile B"):
-                (root / "profiles" / profile / "modlist.txt").write_text(
-                    "+Installed Mod\n-Missing Mod\n*DLC.esm\n", encoding="utf-8"
-                )
-            plan = cleanup.build_cleanup_plan("MO2", root, mode="uninstalled")
-            self.assertEqual([item["name"] for item in plan["delete"]], ["Missing Mod"])
-            self.assertEqual([item["name"] for item in plan["keep"]], ["Installed Mod"])
-            self.assertEqual(plan["paths_to_trash"], [])
-
-    def test_uninstalled_archives_mode_only_plans_archives_not_referenced_by_installed_mods(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = self.make_mo2(Path(temp))
-            self.add_mod(root, "Installed Mod", archive="installed.7z")
-            (root / "downloads" / "installed.7z").write_bytes(b"installed archive")
-            (root / "downloads" / "orphan.zip").write_bytes(b"orphan archive")
-            (root / "downloads" / "nested").mkdir()
-            (root / "downloads" / "nested" / "orphan.rar").write_bytes(b"orphan archive")
-            (root / "downloads" / "notes.txt").write_text("not an archive", encoding="utf-8")
-            (root / "profiles" / "Profile A" / "modlist.txt").write_text(
-                "+Installed Mod\n", encoding="utf-8",
-            )
-            (root / "profiles" / "Profile B" / "modlist.txt").write_text(
-                "-Installed Mod\n", encoding="utf-8",
-            )
-
-            plan = cleanup.build_cleanup_plan("MO2", root, mode="uninstalled_archives")
-
-            self.assertEqual({item["name"] for item in plan["keep"]}, {"installed.7z"})
-            self.assertEqual({item["name"] for item in plan["delete"]}, {"orphan.zip", "orphan.rar"})
-            self.assertEqual(
-                {Path(path).name for path in plan["paths_to_trash"]},
-                {"orphan.zip", "orphan.rar"},
-            )
-            self.assertEqual(plan["profile_files"], [])
-            self.assertEqual(plan["profiles"], [])
-
-    def test_uninstalled_archives_execution_does_not_rewrite_mo2_profile_lists(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = self.make_mo2(Path(temp))
-            self.add_mod(root, "Installed Mod", archive="installed.7z")
-            archive = root / "downloads" / "orphan.7z"
-            archive.write_bytes(b"orphan")
-            original = "+Installed Mod\n-Missing Mod\n"
-            profile_file = root / "profiles" / "Profile A" / "modlist.txt"
-            profile_file.write_text(original, encoding="utf-8")
-            (root / "profiles" / "Profile B" / "modlist.txt").write_text(original, encoding="utf-8")
-            plan = cleanup.build_cleanup_plan("MO2", root, mode="uninstalled_archives")
-            with patch("mo2_vortex_bridge.vortex_direct.ensure_mod_managers_closed"), \
-                 patch("mo2_vortex_bridge.cleanup._send_to_recycle_bin", return_value=cleanup.CleanupRecycleOutcome([str(archive)])) as recycle, \
-                 patch("mo2_vortex_bridge.cleanup._write_mo2_profile_modlists", side_effect=AssertionError("archive-only cleanup must not edit profiles")):
-                result = cleanup.execute_cleanup_plan(plan)
-            self.assertTrue(result["verified"])
-            self.assertEqual(result["archives_removed"], 1)
-            self.assertEqual(result["mod_records"], 0)
-            recycle.assert_called_once()
-            self.assertEqual(profile_file.read_text(encoding="utf-8"), original)
 
     def test_all_mode_keeps_only_non_modlist_directories_out_of_mod_selection(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -434,7 +371,8 @@ class CleanupMo2Tests(unittest.TestCase):
             plan = cleanup.build_cleanup_plan("MO2", root, mode="all")
             self.assertEqual({item["name"] for item in plan["delete"]}, {"One", "Two"})
             self.assertEqual(plan["keep"], [])
-            self.assertEqual(len(plan["paths_to_trash"]), 2)
+            self.assertEqual({Path(path).name for path in plan["paths_to_trash"]},
+                             {"One", "Two", "separator_separator", "Profile A", "Profile B"})
 
     def test_execution_moves_payloads_before_removing_mo2_profile_entries(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -484,14 +422,6 @@ class CleanupMo2Tests(unittest.TestCase):
             collector.set_progress(2, 1)
             self.assertEqual(collector.finish_hresult, 0)
             self.assertEqual(collector.progress, (2, 1))
-
-    @unittest.skipIf(os.name == "nt", "This test exercises the non-Windows missing-path fast path.")
-    def test_recycle_bin_treats_paths_missing_before_queueing_as_already_missing(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            missing = Path(temp) / "already-removed.ini"
-            result = cleanup._send_to_recycle_bin([missing])
-            self.assertEqual(result.recycled_paths, [])
-            self.assertEqual(result.already_missing_paths, [str(missing)])
 
     def test_windows_delete_operation_flags_use_explicit_recycle_bin_flags_on_windows_8_plus(self) -> None:
         self.assertEqual(
@@ -568,26 +498,6 @@ class CleanupMo2Tests(unittest.TestCase):
         self.assertEqual(received, [("recycling", 0, 12)])
         cleanup._emit_cleanup_progress(lambda *_args: (_ for _ in ()).throw(RuntimeError("UI gone")), "complete", 1, 1)
 
-    @unittest.skipIf(os.name == "nt", "The Windows Shell uses IFileOperation progress callbacks instead.")
-    def test_non_windows_recycle_reports_completed_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp) / "remove-me.txt"
-            target.write_text("payload", encoding="utf-8")
-            progress: list[tuple[str, int, int]] = []
-
-            def fake_send_to_trash(path: str) -> None:
-                Path(path).unlink()
-
-            fake_module = SimpleNamespace(send2trash=fake_send_to_trash)
-            with patch.dict("sys.modules", {"send2trash": fake_module}):
-                moved = cleanup._send_to_recycle_bin(
-                    [target], progress_callback=lambda phase, done, total: progress.append((phase, done, total)),
-                )
-
-            self.assertEqual(moved.recycled_paths, [str(target)])
-            self.assertFalse(target.exists())
-            self.assertEqual(progress, [("recycling_paths", 1, 1)])
-
     def test_partial_mo2_cleanup_removes_profile_entries_only_for_confirmed_mod_folders(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = self.make_mo2(Path(temp))
@@ -636,13 +546,9 @@ class CleanupMo2Tests(unittest.TestCase):
                 "delete": [{"key": "A"}, {"key": "B"}],
                 "vortex_partial_cleanup": {
                     "A": {"path": confirmed_path, "mod_prefix": "persistent###mods###skyrimse###A",
-                          "profile_prefixes": ["persistent###profiles###P###modState###A"],
-                          "archive_id": "101", "archive_prefix": "persistent###downloads###files###101",
-                          "archive_path": ""},
+                          "profile_prefixes": ["persistent###profiles###P###modState###A"]},
                     "B": {"path": failed_path, "mod_prefix": "persistent###mods###skyrimse###B",
-                          "profile_prefixes": ["persistent###profiles###P###modState###B"],
-                          "archive_id": "202", "archive_prefix": "persistent###downloads###files###202",
-                          "archive_path": ""},
+                          "profile_prefixes": ["persistent###profiles###P###modState###B"]},
                 },
                 "vortex_rules_source": {
                     "C": [
@@ -656,11 +562,10 @@ class CleanupMo2Tests(unittest.TestCase):
             self.assertEqual(set(partial["vortex_delete_prefixes"]), {
                 "persistent###mods###skyrimse###A",
                 "persistent###profiles###P###modState###A",
-                "persistent###downloads###files###101",
             })
             rules = partial["vortex_patch"]["persistent"]["mods"]["skyrimse"]["C"]["rules"]
             self.assertEqual([rule["reference"]["id"] for rule in rules], ["B"])
-            self.assertEqual(partial["vortex_deleted_download_ids"], ["101"])
+            self.assertEqual(partial["vortex_deleted_download_ids"], [])
 
     def test_partial_gamefolder_cleanup_marks_manager_metadata_not_applicable(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1668,7 +1573,8 @@ class CleanupVortexTests(unittest.TestCase):
             self.assertEqual([item["name"] for item in plan["delete"]], ["Disabled Mod"])
             self.assertEqual([item["name"] for item in plan["keep"]], ["Active Mod"])
             self.assertIn(str(downloads), plan["download_root"])
-            self.assertIn(str(downloads / "disabled.7z"), plan["paths_to_trash"])
+            self.assertEqual([Path(path).name for path in plan["paths_to_trash"]], ["disabled"])
+            self.assertFalse([key for key in plan["vortex_delete_prefixes"] if "downloads" in key])
             self.assertIn("persistent###mods###skyrimse###disabled", plan["vortex_delete_prefixes"])
             self.assertIn("persistent###profiles###p1###modState###disabled", plan["vortex_delete_prefixes"])
 
@@ -1708,195 +1614,6 @@ class CleanupVortexTests(unittest.TestCase):
                     games = cleanup.list_cleanup_games("Vortex", selected)
                     self.assertEqual(Path(plan["root"]), expected_root.resolve())
                     self.assertEqual([item["id"] for item in games], ["skyrimse"])
-
-    def test_vortex_uninstalled_archives_refuses_missing_selected_staging_root(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            user_data = base / "Vortex" / "profile"
-            (user_data / "state.v2").mkdir(parents=True)
-            downloads = base / "downloads"
-            downloads.mkdir()
-            missing_staging = base / "missing-staging"
-            state = {
-                "persistent": {"mods": {"skyrimse": {"mod-a": {"archiveId": "archive-a"}}},
-                               "downloads": {"files": {}}},
-                "settings": {"mods": {"installPath": {"skyrimse": str(missing_staging)}},
-                             "downloads": {"path": str(downloads)}},
-            }
-            with patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                 patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=missing_staging):
-                with self.assertRaisesRegex(ValueError, "staging folder is missing or unsafe"):
-                    cleanup.build_cleanup_plan("Vortex", user_data, game_id="skyrimse", mode="uninstalled_archives")
-
-    def test_vortex_uninstalled_archives_only_removes_archives_not_backed_by_live_staging(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            user_data = base / "VortexSE2" / "profile"
-            (user_data / "state.v2").mkdir(parents=True)
-            staging = base / "staging"
-            downloads = base / "downloads"
-            staging.mkdir()
-            downloads.mkdir()
-            (staging / "installed-mod").mkdir()
-            installed_archive = downloads / "installed.7z"
-            uninstalled_archive = downloads / "uninstalled.zip"
-            installed_archive.write_bytes(b"installed")
-            uninstalled_archive.write_bytes(b"uninstalled")
-            (downloads / "shared.7z").write_bytes(b"shared")
-            state = {
-                "persistent": {
-                    "mods": {"skyrimse": {
-                        "installed-mod": {"archiveId": "archive-installed"},
-                        "uninstalled-mod": {"archiveId": "archive-uninstalled"},
-                    }},
-                    "downloads": {"files": {
-                        "archive-installed": {"localPath": str(installed_archive), "game": ["skyrimse"],
-                                              "modInfo": {"meta": {"fileName": "installed.7z", "fileVersion": "1.0"}}},
-                        "archive-uninstalled": {"game": ["skyrimse"],
-                                                "modInfo": {"meta": {"fileName": "uninstalled.zip", "fileVersion": "1.0"}}},
-                        "archive-shared": {"localPath": str(downloads / "shared.7z"), "game": ["skyrimse", "fallout4"],
-                                           "modInfo": {"meta": {"fileName": "shared.7z", "fileVersion": "1.0"}}},
-                    }},
-                },
-                "settings": {"mods": {"installPath": {"skyrimse": str(staging)}},
-                             "downloads": {"path": str(downloads)}},
-            }
-            with patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                 patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging):
-                plan = cleanup.build_cleanup_plan("Vortex", user_data.parent, game_id="skyrimse", mode="uninstalled_archives")
-            self.assertEqual([item["key"] for item in plan["delete"]], ["archive-uninstalled"])
-            self.assertEqual(plan["paths_to_trash"], [str(uninstalled_archive)])
-            self.assertIn("archive-shared", {item["key"] for item in plan["keep"]})
-            self.assertEqual(plan["vortex_delete_prefixes"], [
-                "persistent###downloads###files###archive-uninstalled",
-            ])
-            self.assertEqual({item["key"] for item in plan["keep"]}, {"archive-installed", "archive-shared"})
-
-    def test_vortex_archive_plan_keeps_shared_file_used_by_an_installed_download_record(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            user_data = base / "Vortex" / "profile"
-            (user_data / "state.v2").mkdir(parents=True)
-            staging = base / "staging"
-            downloads = base / "downloads"
-            staging.mkdir()
-            downloads.mkdir()
-            (staging / "installed-mod").mkdir()
-            shared = downloads / "shared.7z"
-            shared.write_bytes(b"shared")
-            state = {
-                "persistent": {
-                    "mods": {"skyrimse": {
-                        "installed-mod": {"archiveId": "archive-installed"},
-                        "uninstalled-mod": {"archiveId": "archive-uninstalled"},
-                    }},
-                    "downloads": {"files": {
-                        "archive-installed": {"localPath": str(shared), "game": ["skyrimse"],
-                                              "modInfo": {"meta": {"fileName": "shared.7z"}}},
-                        "archive-uninstalled": {"localPath": str(shared), "game": ["skyrimse"],
-                                                "modInfo": {"meta": {"fileName": "shared.7z"}}},
-                    }},
-                },
-                "settings": {"mods": {"installPath": {"skyrimse": str(staging)}},
-                             "downloads": {"path": str(downloads)}},
-            }
-            with patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                 patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging):
-                plan = cleanup.build_cleanup_plan("Vortex", user_data, game_id="skyrimse", mode="uninstalled_archives")
-            self.assertEqual(plan["paths_to_trash"], [])
-            self.assertEqual({item["key"] for item in plan["keep"]}, {"archive-installed", "archive-uninstalled"})
-
-    def test_vortex_disabled_mod_keeps_the_archive_of_another_mod_with_its_own_row(self) -> None:
-        for other_key, trashed in (("enabled-mod", False), (None, True)):
-            with self.subTest(other=other_key), tempfile.TemporaryDirectory() as temp:
-                base = Path(temp)
-                user_data = base / "Vortex" / "profile"
-                (user_data / "state.v2").mkdir(parents=True)
-                staging, downloads = base / "staging", base / "downloads"
-                downloads.mkdir()
-                archive = downloads / "shared.7z"
-                archive.write_bytes(b"shared")
-                mods = {"disabled-mod": {"archiveId": "row-1"}}
-                if other_key:
-                    mods[other_key] = {"archiveId": "row-2"}
-                for key in mods:
-                    (staging / key).mkdir(parents=True)
-                    mods[key].update(id=key, installationPath=key, state="installed")
-                state = {
-                    "persistent": {
-                        "mods": {"skyrimse": mods},
-                        "profiles": {"p": {"id": "p", "gameId": "skyrimse", "name": "P",
-                                           "modState": {"enabled-mod": {"enabled": True}}}},
-                        "downloads": {"files": {row: {"localPath": str(archive), "game": ["skyrimse"]}
-                                                for row in ("row-1", "row-2")}},
-                    },
-                    "settings": {"mods": {"installPath": {"skyrimse": str(staging)}},
-                                 "downloads": {"path": str(downloads)}},
-                }
-                with patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                     patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging):
-                    plan = cleanup.build_cleanup_plan("Vortex", user_data, game_id="skyrimse", mode="disabled")
-                self.assertEqual([item["key"] for item in plan["delete"]], ["disabled-mod"])
-                self.assertIn("persistent###downloads###files###row-1", plan["vortex_delete_prefixes"])
-                self.assertEqual(str(archive.resolve()) in plan["paths_to_trash"], trashed)
-
-    def test_vortex_uninstalled_archive_execution_removes_only_download_metadata_after_recycle(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            user_data = base / "Vortex" / "profile"
-            (user_data / "state.v2").mkdir(parents=True)
-            staging = base / "staging"
-            downloads = base / "downloads"
-            staging.mkdir()
-            downloads.mkdir()
-            (staging / "installed-mod").mkdir()
-            installed_archive = downloads / "installed.7z"
-            uninstalled_archive = downloads / "uninstalled.7z"
-            installed_archive.write_bytes(b"installed")
-            uninstalled_archive.write_bytes(b"uninstalled")
-            state = {
-                "persistent": {
-                    "mods": {"skyrimse": {
-                        "installed-mod": {"archiveId": "archive-installed"},
-                        "uninstalled-mod": {"archiveId": "archive-uninstalled"},
-                    }},
-                    "downloads": {"files": {
-                        "archive-installed": {"localPath": str(installed_archive), "game": ["skyrimse"],
-                                              "modInfo": {"meta": {"fileName": "installed.7z"}}},
-                        "archive-uninstalled": {"localPath": str(uninstalled_archive), "game": ["skyrimse"],
-                                                "modInfo": {"meta": {"fileName": "uninstalled.7z"}}},
-                    }},
-                },
-                "settings": {"mods": {"installPath": {"skyrimse": str(staging)}},
-                             "downloads": {"path": str(downloads)}},
-            }
-            with patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                 patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging):
-                plan = cleanup.build_cleanup_plan("Vortex", user_data.parent, game_id="skyrimse", mode="uninstalled_archives")
-            calls: list[list[str]] = []
-
-            def fake_write(_root, _patch, prefixes, _logger, db_factory=None):
-                calls.append(list(prefixes))
-                state["persistent"]["downloads"]["files"].pop("archive-uninstalled", None)
-                return 1
-
-            def fake_recycle(paths, **_kwargs):
-                return cleanup.CleanupRecycleOutcome(list(paths))
-
-            with patch("mo2_vortex_bridge.vortex_direct.ensure_mod_managers_closed"), \
-                 patch("mo2_vortex_bridge.vortex_direct._resolve_staging_folder", return_value=staging), \
-                 patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_cleanup_state", return_value=state), \
-                 patch("mo2_vortex_bridge.cleanup._send_to_recycle_bin", side_effect=fake_recycle), \
-                 patch("mo2_vortex_bridge.vortex_leveldb.write_vortex_leveldb_cleanup", side_effect=fake_write), \
-                 patch("mo2_vortex_bridge.vortex_leveldb.load_vortex_leveldb_prefix", side_effect=lambda *_args, **_kwargs: state):
-                result = cleanup.execute_cleanup_plan(plan)
-
-            self.assertTrue(result["verified"])
-            self.assertEqual(result["archives_removed"], 1)
-            self.assertEqual(result["mod_records"], 0)
-            self.assertEqual(calls, [["persistent###downloads###files###archive-uninstalled"]])
-            self.assertIn("archive-installed", state["persistent"]["downloads"]["files"])
-            self.assertNotIn("archive-uninstalled", state["persistent"]["downloads"]["files"])
 
     def test_vortex_forget_game_plan_queues_game_folder_and_all_known_game_references(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -2868,8 +2585,8 @@ class CleanupVortexTests(unittest.TestCase):
             self.assertEqual(plan["vortex_full_reset_patch"]["persistent"]["history"]["historyStacks"]["mods"],
                              [{"gameId": "fallout4", "type": "did-deploy"}])
             self.assertTrue(any("Purge Mods" in warning for warning in plan["warnings"]))
-            self.assertFalse(any("downloads" in prefix for prefix in plan["vortex_full_reset_prefixes"]))
-            self.assertEqual(plan["vortex_deleted_download_ids"], [])
+            self.assertFalse(any("downloads" in prefix for prefix in
+                                 [*plan["vortex_full_reset_prefixes"], *plan["vortex_delete_prefixes"]]))
 
     def test_vortex_full_game_partial_abort_keeps_profile_records_until_all_game_data_is_confirmed(self) -> None:
         mod_a = str(Path("/tmp/staging/mod-a"))

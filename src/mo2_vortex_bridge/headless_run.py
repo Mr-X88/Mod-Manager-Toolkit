@@ -176,8 +176,6 @@ class Answers:
         elif kind == "archive-preflight-request":
             item[3]["accepted"] = True
             item[2].set()
-        elif kind == "profile-destination-request":
-            item[3].set()  # the preset answer keeps the selected profile
         else:
             # Notices and optional questions: an empty answer means "skip".
             for part in item[1:]:
@@ -274,7 +272,7 @@ def run_collection_import(job: dict[str, Any], root: Path, cancel: threading.Eve
         raise HeadlessRunError(f"The mod files archive does not exist: {sidecar}")
     selection: dict[str, Any] = build_selection(job)
     selection.update({
-        "mvtb_order_rule_storage": "global", "mvtb_archive_file_installer": False, "auto_root_injector": False,
+        "mvtb_order_rule_storage": "global", "mvtb_archive_file_installer": bool(job.get("archive_file_installer", False)), "auto_root_injector": False,
     })
     rows = [list(row) for row in DEFAULT_MOD_MATCHING_ROWS]
     name = str(job.get("target_profile") or "")

@@ -312,9 +312,13 @@ class VortexLevelDB:
         ))
         persistent = state.get("persistent")
         if not isinstance(persistent, dict):
-            raise VortexLevelDBError(
-                "Vortex state.v2 has no readable persistent mod/profile records."
-            )
+            # A cleaned or new instance has no mods and profiles yet. Only a
+            # database without any settings is not a usable Vortex database.
+            if not isinstance(state.get("settings"), dict):
+                raise VortexLevelDBError(
+                    "Vortex state.v2 has no readable persistent mod/profile records."
+                )
+            persistent = state["persistent"] = {}
         persistent.setdefault("mods", {})
         persistent.setdefault("profiles", {})
         settings = state.get("settings")

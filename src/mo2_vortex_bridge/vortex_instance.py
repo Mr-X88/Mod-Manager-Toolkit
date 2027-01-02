@@ -240,7 +240,7 @@ def _setup_from_manifest(
                 f"The {name} staging folder would be inside the Vortex application directory: {staging_root}"
             )
         user_data_root.mkdir(parents=True, exist_ok=True)
-        staging_root.mkdir(parents=True, exist_ok=True)
+        # Vortex creates and marks a missing staging folder itself. It reports an unmarked one as invalid.
         shortcut_path = container / instance_shortcut_name(number)
         if create_shortcut:
             _create_windows_shortcut(
@@ -325,7 +325,7 @@ def prepare_vortex_instance(
     created_user_data_root = not user_data_root.exists()
     data_container.mkdir(parents=True, exist_ok=True)
     user_data_root.mkdir(parents=True, exist_ok=True)
-    staging_root.mkdir(parents=True, exist_ok=True)
+    # Vortex creates and marks the staging folder itself. It reports an unmarked one as invalid.
 
     if create_shortcut:
         _create_windows_shortcut(

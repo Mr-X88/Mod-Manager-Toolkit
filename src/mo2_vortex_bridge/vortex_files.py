@@ -31,9 +31,10 @@ from .source_metadata import has_positive_nexus_id, normalize_source_kind
 from .plugin_dependencies import (scan_mod_plugin_masters, resolve_vortex_mod_staging_folder,
                                   annotate_plugin_master_targets)
 from .nexus_mod_requirements import fetch_nexus_mod_page_requirements
-from .game_identity import identity_from_vortex, vortex_id_for_domain
+from .game_identity import identity_from_vortex, vortex_id_for_domain, vortex_mod_nexus_domain
 from .mod_matching import strip_mod_name_version_suffix, strip_mod_name_version_suffix_fields
 from .order_evidence import log_order_pair_decision, log_order_scan_summary
+from .user_notifications import user_note
 
 
 VORTEX_INSTANCE_DATA_FOLDER_NAME = "Vortex Data"
@@ -387,7 +388,8 @@ def discover_vortex_state_file(vortex_dir: Path | None = None,
         logger.info("Selected Vortex file snapshot: %s (kind=%s, modified=%s, age_hours=%.2f)",
                     path, kind, modified.isoformat(), age / 3600.0)
         if age > 48 * 3600:
-            logger.warning("Selected Vortex snapshot is older than 48 hours; profile/mod metadata may be stale")
+            logger.info("Selected Vortex snapshot is older than 48 hours; profile/mod metadata may be stale",
+                        extra=user_note("user_note_old_state"))
         if len(candidates) > 1:
             logger.info("Found %d valid Vortex JSON state candidates; selected newest by modification time",
                         len(candidates))
@@ -412,6 +414,110 @@ def load_vortex_state(snapshot: VortexStateFile, logger: logging.Logger) -> dict
 
 def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _uploader_member_id(*values: Any) -> int | None:
+    """Return the public Nexus member ID from an ID or from a ``/users/<id>`` address."""
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            continue
+        match = re.fullmatch(r"(?:https?://(?:www\.)?nexusmods\.com/(?:[^/?#]+/)?users/)?(\d{1,12})/?", str(value).strip())
+        if match and int(match[1]) > 0:
+            return int(match[1])
+    return None
+
+
+def known_uploader_ids(persistent: Any) -> dict[str, int]:
+    """Map uploader names to their public Nexus member IDs, from all local mods and downloads.
+
+    A name with more than one ID is left out: a wrong profile is worse than none.
+    """
+    persistent = _obj(persistent)
+    found: dict[str, set[int]] = {}
+    attributes = [
+        _obj(_obj(mod).get("attributes")) for mods in _obj(persistent.get("mods")).values()
+        for mod in _obj(mods).values() if _obj(mod).get("type") != "collection"
+    ]
+    downloads = list(_obj(_obj(persistent.get("downloads")).get("files")).values())
+    for credits in (*(public_mod_credits(item) for item in attributes),
+                    *(public_mod_credits({}, item) for item in downloads)):
+        if credits.get("uploader") and credits.get("uploaderId"):
+            found.setdefault(credits["uploader"], set()).add(credits["uploaderId"])
+    return {name: next(iter(ids)) for name, ids in found.items() if len(ids) == 1}
+
+
+def add_uploader_link(attributes: dict[str, Any]) -> None:
+    """Add the profile address that the mods page of Vortex opens."""
+    member_id = _uploader_member_id(attributes.get("uploaderId"))
+    if member_id and attributes.get("uploader") and not attributes.get("uploaderUrl"):
+        attributes["uploaderUrl"] = f"https://www.nexusmods.com/users/{member_id}"
+
+
+def public_mod_credits(attributes: Any, download: Any = None) -> dict[str, Any]:
+    """Return the public author, uploader and uploader ID of a mod, not data about the user of this computer.
+
+    Only local data is used: the mod attributes and what Vortex stored with the download.
+    """
+    attributes, info = _obj(attributes), _obj(_obj(download).get("modInfo"))
+    nexus = _obj(_obj(info.get("nexus")).get("modInfo"))
+    details = _obj(_obj(info.get("meta")).get("details"))
+    choices = {
+        "author": (attributes.get("author"), nexus.get("author"), details.get("author")),
+        "uploader": (attributes.get("uploader"), nexus.get("uploaded_by"), _obj(nexus.get("user")).get("name")),
+    }
+    result: dict[str, Any] = {}
+    for key, values in choices.items():
+        # "Anonymous" is the placeholder of older MMT exports.
+        name = next((value.strip() for value in values
+                     if isinstance(value, str) and value.strip() not in {"", "Anonymous"}), "")
+        if name:
+            result[key] = name
+    # An ID belongs to the name next to it; never combine the two from different uploaders.
+    uploader, user = result.get("uploader"), _obj(nexus.get("user"))
+    member_id = None
+    if uploader and str(attributes.get("uploader") or "").strip() == uploader:
+        member_id = _uploader_member_id(attributes.get("uploaderId"), attributes.get("uploaderUrl"))
+    if uploader and not member_id and uploader in (nexus.get("uploaded_by"), user.get("name")):
+        member_id = _uploader_member_id(user.get("member_id"), user.get("id"), nexus.get("uploaded_users_profile_url"))
+    if member_id:
+        result["uploaderId"] = member_id
+    return result
+
+
+def missing_nexus_credits(download: Any, credits: dict[str, Any], mod_id: Any = None) -> dict[str, Any]:
+    """Return the author/uploader fields that the ``modInfo.nexus.modInfo`` of a Nexus download lacks.
+
+    The fields have the names of Vortex. Existing values stay, and Vortex replaces the
+    whole block when it queries Nexus itself.
+    """
+    nexus = _obj(_obj(_obj(download).get("modInfo")).get("nexus"))
+    own_id = _obj(nexus.get("ids")).get("modId")
+    if own_id in (None, "") or (mod_id not in (None, "") and str(mod_id) != str(own_id)):
+        return {}
+    current = nexus.get("modInfo", {})
+    if not isinstance(current, dict):
+        return {}
+    result: dict[str, Any] = {}
+    if credits.get("author") and not current.get("author"):
+        result["author"] = credits["author"]
+    if credits.get("uploader"):
+        if not current.get("uploaded_by"):
+            result["uploaded_by"] = credits["uploader"]
+        current_user = _obj(current.get("user"))
+        user: dict[str, Any] = {}
+        name = current_user.get("name")
+        if not name:
+            name = user["name"] = current.get("uploaded_by") or credits["uploader"]
+        # The Collection page of Vortex builds its link from "id"; an installation reads "member_id".
+        member_id = _uploader_member_id(current_user.get("member_id"), current_user.get("id")) or (
+            credits.get("uploaderId") if name == credits["uploader"] else None)
+        if member_id:
+            user.update({key: member_id for key in ("id", "member_id") if not current_user.get(key)})
+            if not current.get("uploaded_users_profile_url"):
+                result["uploaded_users_profile_url"] = f"https://www.nexusmods.com/users/{member_id}"
+        if user:
+            result["user"] = user
+    return result
 
 
 def _pick(objects: list[dict[str, Any]], keys: tuple[str, ...]) -> tuple[Any, str | None]:
@@ -451,7 +557,7 @@ def _safe_vortex_mod_attributes(value: Any) -> dict[str, Any]:
         "fileSize", "homepage", "url", "installTime", "installerChoices",
         "logicalFileName", "modId", "modName", "modSize", "name",
         "newestFileId", "pictureUrl", "source", "updatedTimestamp",
-        "uploadedTimestamp", "version", "dependencies", "requirements",
+        "uploadedTimestamp", "uploader", "uploaderId", "uploaderUrl", "version", "dependencies", "requirements",
         "modDependencies", "modRequirements", "requiredMods", "required",
         "recommendedMods", "recommended", "suggestedMods", "suggestedDependencies",
         "optionalMods", "optionalDependencies", "optional",
@@ -1064,6 +1170,13 @@ def _safe_vortex_download_metadata(value: Any) -> dict[str, Any]:
         cleaned = {}
     if isinstance(local_name, str) and local_name.strip():
         cleaned["localPath"] = local_name.replace("\\", "/").rsplit("/", 1)[-1]
+    # The sanitizer cannot tell a public mod author from the owner of a Collection.
+    details = _obj(_obj(_obj(cleaned.get("modInfo")).get("meta")).get("details"))
+    if "author" in details:
+        details.pop("author")
+        author = public_mod_credits({}, result).get("author")
+        if author:
+            details["author"] = author
     return cleaned
 
 
@@ -1932,11 +2045,12 @@ def _run_fomod_archive_countercheck(
             return []
         if wrong:
             summary["wrongInstalledFilesMods"].append({"modName": item.get("name"), "files": wrong})
-            logger.warning(
+            logger.info(
                 "Installed FOMOD files differ from the saved Vortex choice; FOMOD processing skipped for this mod. "
                 "Reinstall it in Vortex: mod=%s files=%d: %s", item.get("name"), len(wrong),
                 "; ".join(f"{row['path']} expected={row['expected'] or 'base files'} "
                           f"installed={row['installed'] or 'base files'}" for row in wrong),
+                extra=user_note("user_note_fomod_reinstall", [item.get("name")]),
             )
         return wrong
 
@@ -3094,6 +3208,22 @@ def _vortex_category_catalog_for_game(
     return merged, used_keys
 
 
+def vortex_category_name(category: Any, catalog: dict[str, Any]) -> str:
+    """Return the name of a Vortex category, or "" if its ID is unknown.
+
+    A Collection holds names, because the IDs of own categories differ between
+    computers. Like Vortex, only the first ID of a list such as "51,1704" counts.
+    """
+    if isinstance(category, bool) or not isinstance(category, (str, int)):
+        return ""
+    text = str(category).strip()
+    is_id = re.fullmatch(r"\d+(\s*[,;]\s*\d+)*", text) is not None
+    if is_id:
+        text = re.split(r"[,;]", text)[0].strip()
+    name = _obj(catalog.get(text)).get("name")
+    return str(name) if name else "" if is_id else text
+
+
 def _vortex_inline_category_records(objects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Collect category objects embedded directly in Vortex mod/download data."""
     result: dict[str, dict[str, Any]] = {}
@@ -3879,15 +4009,21 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
     nexus_page_lookup_enabled = bool(include_nexus_mod_page_requirements)
     nexus_page_lookup_summary: dict[str, int] = {"eligibleMods": 0, "fetched": 0, "partial": 0, "lookupFailed": 0}
     if include_dependencies and nexus_page_lookup_enabled:
+        def page_domain(record: dict[str, Any]) -> str:
+            """A mod ID is only valid together with its game."""
+            return vortex_mod_nexus_domain(
+                nexus_game_domain, record.get("nexusModId"), record.get("vortexAttributes"),
+                record.get("vortexDownloadMetadata")) or nexus_game_domain
+
         page_mod_ids = sorted({
-            str(record.get("nexusModId"))
+            (page_domain(record), str(record.get("nexusModId")).strip())
             for record in result_mods
             if isinstance(record, dict)
             and str(record.get("source") or "").casefold() == "nexus"
             and record.get("nexusModId") is not None
             and str(record.get("nexusModId")).strip().isdigit()
             and int(str(record.get("nexusModId")).strip()) > 0
-        }, key=lambda value: int(value))
+        }, key=lambda value: (value[0], int(value[1])))
         nexus_page_lookup_summary["eligibleMods"] = len(page_mod_ids)
         if page_mod_ids:
             # A page-level requirement has a Nexus mod ID but no file ID.
@@ -3896,15 +4032,18 @@ def vortex_state_to_export(state: dict[str, Any], logger: logging.Logger,
             # shared identity precedence, and all four fields must survive the
             # transfer.  The resolver still refuses to guess where the data
             # does not identify one active target uniquely.
-            page_requirements_by_mod = fetch_nexus_mod_page_requirements(
-                nexus_game_domain, page_mod_ids, logger,
-                primary_file_lookup_mod_ids=page_mod_ids,
-            )
+            page_requirements_by_mod: dict[tuple[str, str], Any] = {}
+            for domain in sorted({domain for domain, _mod_id in page_mod_ids}):
+                domain_mod_ids = [mod_id for own_domain, mod_id in page_mod_ids if own_domain == domain]
+                for mod_id, page in fetch_nexus_mod_page_requirements(
+                    domain, domain_mod_ids, logger, primary_file_lookup_mod_ids=domain_mod_ids,
+                ).items():
+                    page_requirements_by_mod[(domain, mod_id)] = page
             for record in result_mods:
                 if not isinstance(record, dict):
                     continue
                 mod_id = str(record.get("nexusModId") or "").strip()
-                page_requirements = page_requirements_by_mod.get(mod_id)
+                page_requirements = page_requirements_by_mod.get((page_domain(record), mod_id))
                 if not isinstance(page_requirements, dict):
                     continue
                 # Saved MMT metadata came from a prior successful acquisition and

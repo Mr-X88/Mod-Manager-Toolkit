@@ -33,6 +33,7 @@ from . import __version__
 from .bundle import BundleError, create_bundle, inspect_bundle, read_bundle_contents
 from .companion import _manifest_base, _enrich_preserved_vortex_rule_references
 from .export_sanitization import strip_local_vortex_mod_keys, sanitize_portable_collection_export
+from .game_identity import mod_nexus_domain, vortex_mod_nexus_domain
 from .selection import DEFAULT_SELECTION, filter_vortex_mod_rules, is_deactivated_profile_member, normalize_selection
 from .worker_runtime import OperationCancelled
 from .vortex_leveldb import (
@@ -41,7 +42,9 @@ from .vortex_leveldb import (
 )
 from .vortex_files import (
     VortexStateFile, load_vortex_state, discover_vortex_state_file, resolve_vortex_user_data_folder,
-    is_vortex_user_data_folder, _safe_vortex_download_metadata, _pick,
+    is_vortex_user_data_folder, _safe_vortex_download_metadata, _pick, missing_nexus_credits, public_mod_credits,
+    known_uploader_ids,
+    _vortex_category_catalog_for_game, vortex_category_name,
     build_vortex_archive_size_inventory,
 )
 from .privacy import safe_relative_install_path, sanitize_collection_value
@@ -60,6 +63,8 @@ from .vortex_collection_archive import (
     mark_unused_archives_optional, member_domain, members_for_vortex, own_archives, remove_archives,
     write_collection_archive,
 )
+from .source_metadata import chosen_website, is_nexus_url
+from .user_notifications import user_note
 
 COLLECTION_TRANSFER_RESERVED = False
 COLLECTION_TRANSFER_IMPLEMENTED = True
@@ -67,6 +72,19 @@ COLLECTION_TRANSFER_IMPLEMENTED = True
 
 class CollectionTransferError(RuntimeError):
     """Raised when a collection cannot be converted without losing required data."""
+
+
+# MMT's own texts for members without a download page; the curator of a Collection did not write them.
+_MANUAL_INSTALL = "Download and install this mod manually."
+_MANUAL_WITHOUT_NEXUS_IDS = "Download and install this mod manually; the source has no complete Nexus mod/file identity."
+_MANUAL_WITHOUT_SOURCE = "Install this mod manually; no external download source was supplied."
+
+
+def _drop_generic_instructions(data: Any) -> None:
+    """Vortex lists the instructions of installed members too, where MMT's own text only misleads."""
+    if isinstance(data, dict) and data.get("instructions") in (
+            _MANUAL_INSTALL, _MANUAL_WITHOUT_NEXUS_IDS, _MANUAL_WITHOUT_SOURCE):
+        del data["instructions"]
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -231,6 +249,17 @@ def _vortex_make_mod_reference(attributes: dict[str, Any]) -> dict[str, Any]:
     if logical_name:
         result["logicalFileName"] = logical_name
     return sanitize_collection_value(result)
+
+
+def _exact_version_match(version: Any) -> str | None:
+    """Return the version as the source wrote it, unless Vortex would read that text as a range.
+
+    Vortex shows this text for a mod that is not installed yet, so "13" must not become "13.0.0".
+    """
+    text = str(version or "").strip()
+    if text and not re.search(r"[\s*<>=~^|+]|(?:^|\.)[xX](?:\.|$)|^v\d+\.\d+\.\d+-", text):
+        return text
+    return _vortex_coerce_to_semver(text) or _vortex_coerce_to_semver(text.removeprefix("v"))
 
 
 def _has_vortex_portable_reference_identity(reference: dict[str, Any]) -> bool:
@@ -509,7 +538,8 @@ def _vortex_collection_mod_from_member(state: dict[str, Any], game_id: str,
                                        download: dict[str, Any], display_name: str,
                                        version: Any, optional: bool, phase: int,
                                        membership_reference: dict[str, Any],
-                                       collection_attributes: dict[str, Any]) -> dict[str, Any] | None:
+                                       collection_attributes: dict[str, Any],
+                                       category_name: str = "") -> dict[str, Any] | None:
     """Build one ICollectionMod using extension-collections' native field names."""
     attrs = _mapping(source_mod_record.get("attributes"))
     meta = _mapping(_mapping(download.get("modInfo")).get("meta"))
@@ -523,7 +553,11 @@ def _vortex_collection_mod_from_member(state: dict[str, Any], game_id: str,
                          details.get("url"), details.get("homepage"))
     homepage = next((value for value in source_candidates
                      if isinstance(value, str) and value.strip().startswith(("https://", "http://"))), None)
+    website = chosen_website(attrs) if not configured_source.get("url") else None
+    homepage = website or homepage
     valid_homepage = isinstance(homepage, str)
+    if not source_type and website:
+        source_type = "browse"
     if not source_type:
         has_nexus_pair = (
             str(attrs.get("modId") or details.get("modId") or "").isdigit()
@@ -555,14 +589,14 @@ def _vortex_collection_mod_from_member(state: dict[str, Any], game_id: str,
             else:
                 source_type = "manual"
                 source["type"] = "manual"
-                source.setdefault("instructions", "Download and install this mod manually; the source has no complete Nexus mod/file identity.")
+                source.setdefault("instructions", _MANUAL_WITHOUT_NEXUS_IDS)
         else:
             source["modId"] = int(mod_id)
             source["fileId"] = int(file_id)
     if source_type in {"browse", "direct"} and not source.get("url"):
         source_type = "manual"
         source["type"] = "manual"
-        source.setdefault("instructions", "Download and install this mod manually.")
+        source.setdefault("instructions", _MANUAL_INSTALL)
     if source_type != "bundle":
         md5 = attrs.get("fileMD5") or download.get("fileMD5") or download.get("fileMd5") or meta.get("fileMD5")
         if md5:
@@ -603,8 +637,8 @@ def _vortex_collection_mod_from_member(state: dict[str, Any], game_id: str,
         "domainName": domain,
         "source": source,
         "details": {
-            "type": str(source_mod_record.get("type") or "") or None,
-            "category": attrs.get("categoryName") or attrs.get("category"),
+            "type": str(source_mod_record.get("type") or ""),
+            "category": category_name or None,
         },
         "phase": int(phase or 0),
     }
@@ -617,7 +651,7 @@ def _vortex_collection_mod_from_member(state: dict[str, Any], game_id: str,
     if attrs.get("patches") not in (None, {}, []):
         mod["patches"] = sanitize_collection_value(attrs.get("patches"))
     if source_type == "manual" and not source.get("instructions") and source.get("url"):
-        source["instructions"] = "Download and install this mod manually."
+        source["instructions"] = _MANUAL_INSTALL
     return sanitize_collection_value(mod)
 
 
@@ -815,6 +849,7 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
     # metadata. The collection's portable version is already stored in the
     # collection extension, while the target receives a new local ID.
     install_mode = _mapping(_mapping(attrs.get("collection")).get("installMode"))
+    uploader_ids = known_uploader_ids(state.get("persistent"))
     raw_rules = collection.get("rules") if isinstance(collection.get("rules"), list) else []
     preserved_raw_rules = sanitize_collection_value(raw_rules) if chosen["mod_rules"] else []
     if chosen["mod_rules"] and not chosen["fomod"]:
@@ -833,6 +868,8 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
                 preserved["extra"] = extra
             else:
                 preserved.pop("extra", None)
+    category_catalog = _vortex_category_catalog_for_game(
+        _mapping(state.get("persistent")), game_id, _game_domain(game_id), logger)[0]
     collection_attributes = _mapping(attrs.get("collection"))
     preserved_native_mod_rules = filter_vortex_mod_rules(
         sanitize_collection_value(collection_attributes.get("modRules"))
@@ -941,13 +978,18 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
             or (Path(archive_name).stem if archive_name else f"Collection mod {ordinal}")
         ).strip()
         mod_ref = f"vortex-collection-rule-{rule_index:04d}-{_safe_id(display_name, 'mod')}"
-        identifiers: dict[str, Any] = {"nexusModId": attrs_mod.get("modId"), "nexusFileId": attrs_mod.get("fileId"), "other": {}}
+        other_game = vortex_mod_nexus_domain(game_id, attrs_mod.get("modId"), attrs_mod, download)
+        identifiers: dict[str, Any] = {"nexusModId": attrs_mod.get("modId"), "nexusFileId": attrs_mod.get("fileId"),
+                                       **({"nexusGameDomain": other_game} if other_game else {}), "other": {}}
         version = (attrs_mod.get("version")
                    or _mapping(_mapping(download.get("modInfo")).get("meta")).get("fileVersion")
                    or ref.get("version"))
         categories = []
+        category_name = ""
         if chosen["categories"] and attrs_mod.get("category") is not None:
-            categories.append({"id": attrs_mod.get("category"), "name": attrs_mod.get("categoryName"), "source": "vortex"})
+            category_name = str(attrs_mod.get("categoryName")
+                                or vortex_category_name(attrs_mod.get("category"), category_catalog))
+            categories.append({"id": attrs_mod.get("category"), "name": category_name or None, "source": "vortex"})
         fomod_value = install_mode.get(display_name)
         rule_extra = _mapping(rule.get("extra"))
         raw_saved_installer_choices = (
@@ -1040,6 +1082,11 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
                 "downloadMetadata": _safe_vortex_download_metadata(download) if chosen["archive"] else {},
             }},
         }
+        credits = public_mod_credits(attrs_mod, download)
+        if credits.get("uploader") in uploader_ids:
+            credits.setdefault("uploaderId", uploader_ids[credits["uploader"]])
+        if credits:
+            mod["metadata"] = credits
         if chosen["dependencies"]:
             _add_vortex_dependencies(mod, attrs_mod)
         if chosen["source"]:
@@ -1051,11 +1098,14 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
             )
             homepage = attrs_mod.get("homepage") or attrs_mod.get("url") or attrs_mod.get("website")
             valid_homepage = isinstance(homepage, str) and homepage.strip().startswith(("https://", "http://"))
-            source_kind = "nexus" if has_nexus_pair else "browse" if valid_homepage else "manual"
+            website = chosen_website(attrs_mod)
+            source_kind = "website" if website else "nexus" if has_nexus_pair else "browse" if valid_homepage else "manual"
             source_value = {
                 "kind": source_kind,
                 "name": attrs_mod.get("source") if isinstance(attrs_mod.get("source"), str) else source_kind,
-                "url": homepage.strip() if source_kind == "browse" else None,
+                # The Nexus page follows from the IDs; every other address would be lost.
+                "url": website or (homepage.strip() if valid_homepage and (
+                    source_kind != "nexus" or not is_nexus_url(homepage)) else None),
                 "site": "nexusmods.com" if source_kind == "nexus" else None,
                 "externalId": mod_id if source_kind == "nexus" else None,
             }
@@ -1072,7 +1122,7 @@ def _manifest_for_collection(state: dict[str, Any], collection: dict[str, Any],
         native_mod = _vortex_collection_mod_from_member(
             state, game_id, source_mod_key, source_mod_record, download,
             display_name, version, native_optional,
-            _collection_rule_phase(rule), _mapping(ref), collection_attributes,
+            _collection_rule_phase(rule), _mapping(ref), collection_attributes, category_name,
         )
         if native_mod is not None:
             native_member_rows.append({
@@ -1665,6 +1715,7 @@ def _run_collection_7zip_archive(
                 progress_state["scan_files"] = max(
                     progress_state["scan_files"], int(scan_match.group(2)),
                 )
+                return  # the file it names is only found, not packed
             # Progress is a carriage-return-delimited numeric status line.
             # Anchoring it avoids interpreting a mod filename containing
             # e.g. "100%" as completion.
@@ -1743,7 +1794,7 @@ def _run_collection_7zip_archive(
             # Reserve the first 10% of the archive phase for 7-Zip's real
             # pre-compression scan. Compression then advances through the
             # remaining 90%, keeping the bar monotonic across both phases.
-            if percent == 0 and files_completed == 0 and scan_files > 0:
+            if percent == 0 and files_completed == 0:
                 scan_ratio = min(1.0, scan_files / max(1, total_files))
                 phase_percent = int(round(scan_ratio * 10))
                 processed_bytes = int(max(0, total_bytes) * phase_percent / 100)
@@ -1765,7 +1816,7 @@ def _run_collection_7zip_archive(
                     "Creating installed mod-files ZIP archive ({threads} threads)",
                     threads=thread_count,
                 )
-                if percent == 0 and scan_files > 0:
+                if percent == 0 and files_completed == 0:
                     activity = _tr_source("7-Zip is scanning and preparing the input file list")
                     label = (
                         f"{base_label} · {activity} · scanned {scan_files}/{total_files} files · "
@@ -1778,8 +1829,11 @@ def _run_collection_7zip_archive(
                         f"{_collection_format_bytes(completed_file_bytes)}/"
                         f"{_collection_format_bytes(total_bytes)}"
                     )
+                # 7-Zip says nothing for minutes while it packs large files; the
+                # running time shows that it is still working.
+                minutes, seconds = divmod(int(now - started), 60)
                 progress_callback(
-                    processed_bytes, max(1, total_bytes), label, "archive_create",
+                    processed_bytes, max(1, total_bytes), f"{label} \u00b7 {minutes}:{seconds:02d} min", "archive_create",
                 )
                 last_reported = signature
                 last_callback_at = now
@@ -1924,6 +1978,7 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
     mods_index: list[dict[str, Any]] = []
     included_refs: set[str] = set()
     included_folders: set[str] = set()
+    packed_folders: list[tuple[Path, str]] = []
     included_members: set[str] = set()
     file_sources: list[tuple[Path, str, int]] = []
     total_bytes = 0
@@ -1941,6 +1996,9 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
             except Exception:
                 logger.debug("Collection mod-file packing progress callback failed", exc_info=True)
 
+    if not source_records:
+        raise CollectionTransferError("The selected profile contains no mods to export: no mod is enabled in it. "
+            "Disabled mods are exported only with \"Transfer Deactivated Mods\".")
     report_progress(0, len(source_records), "Preparing installed mod files")
     try:
         for record_index, record in enumerate(source_records, start=1):
@@ -1994,6 +2052,7 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
             if file_count:
                 included_refs.add(mod_ref)
                 included_folders.add(folder_identity)
+                packed_folders.append((source_folder, folder_relative))
                 mods_index.append({"id": mod_ref, "name": str(record.get("name") or mod_ref),
                                    "folder": folder_relative, "fileCount": file_count,
                                    "sizeBytes": mod_bytes})
@@ -2041,9 +2100,15 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
                 source_root_name = archive_source_root.name
                 if not source_root_name:
                     raise ValueError("the source mods folder is a drive root and has no folder name")
+                # Resolving is slow on Windows (minutes for 200,000 files). Once
+                # for each mod is enough: the listing leaves out links below it.
+                for folder, folder_relative in packed_folders:
+                    inside_root = folder.resolve().relative_to(archive_source_root).as_posix()
+                    if inside_root.casefold() != folder_relative.casefold():
+                        raise ValueError(f"source path cannot be represented with the portable archive name: {folder}")
                 for file_path, member, _size in file_sources:
-                    relative_inside_root = file_path.resolve().relative_to(archive_source_root).as_posix()
-                    if f"mods/{relative_inside_root}".casefold() != member.casefold():
+                    relative_inside_root = member.removeprefix("mods/")
+                    if not file_path.as_posix().casefold().endswith(f"/{relative_inside_root}".casefold()):
                         raise ValueError(
                             f"source path cannot be represented with the portable archive name: {file_path}"
                         )
@@ -2124,7 +2189,7 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
                 raise
             except Exception as exc:
                 fallback_reason = f"7-Zip archive creation/validation failed: {exc}"
-                logger.warning("7-Zip Collection archive path failed; falling back to Python ZIP: %s", fallback_reason)
+                logger.info("7-Zip Collection archive path failed; falling back to Python ZIP: %s", fallback_reason)
                 temporary.unlink(missing_ok=True)
                 Path(str(temporary) + ".tmp").unlink(missing_ok=True)
                 for file_name in files_index:
@@ -2254,203 +2319,13 @@ def attach_collection_mod_files_archive(bundle_path: str | Path, source_type: st
             "archiveBytes": archive_size, "sha256": archive_hash.hexdigest(),
             "archiveEngine": archive_engine, "compressionThreads": compression_threads}
 
-def _run_collection_7zip_extract(
-    executable: str,
-    archive_path: Path,
-    target_root: Path,
-    member_names: list[str],
-    total_bytes: int,
-    logger: logging.Logger,
-    *,
-    progress_callback: Callable[[int, int, str, str], None] | None = None,
-    cancel_check: Callable[[], None] | None = None,
-) -> int:
-    """Extract an already-preflighted Collection ZIP with multithreaded 7-Zip.
-
-    A UTF-8 list file restricts extraction to the exact, prevalidated members;
-    wildcard expansion is disabled. ZIP CRC checks are performed by 7-Zip while
-    reading each member. The caller verifies the exact resulting file inventory.
-    """
-    from .vortex_files import _archive_subprocess_kwargs
-
-    thread_count = _collection_7zip_thread_count()
-    list_path: Path | None = None
-    process: subprocess.Popen | None = None
-    output_tail = bytearray()
-    state = {"percent": 0, "output_bytes": 0, "output_lines": 0, "last_line": ""}
-    state_lock = threading.Lock()
-    started = time.monotonic()
-    timed_out = False
-    try:
-        fd, raw_list_path = tempfile.mkstemp(
-            prefix=".mvtb-collection-extract-", suffix=".txt", dir=str(target_root.parent),
-        )
-        list_path = Path(raw_list_path)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write("collection-mod-files.json\n")
-            for name in member_names:
-                stream.write(name.replace("\\", "/") + "\n")
-
-        command = [
-            str(executable), "x", "-tzip", f"-mmt={thread_count}",
-            "-bso1", "-bsp1", "-bb0", "-scsUTF-8", "-sccUTF-8", "-spd", "-y",
-            f"-o{target_root}", str(archive_path), f"@{list_path}",
-        ]
-        logger.info(
-            "Starting 7-Zip Collection extraction: threads=%d files=%d bytes=%d "
-            "progress=percentage exact_member_list=%s",
-            thread_count, len(member_names), total_bytes, list_path.name,
-        )
-        process = subprocess.Popen(
-            command, cwd=str(target_root.parent), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=8192,
-            **_archive_subprocess_kwargs(),
-        )
-
-        def drain_output() -> None:
-            stream = process.stdout if process is not None else None
-            if stream is None:
-                return
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            pending = ""
-
-            def consume(line: str) -> None:
-                stripped = line.strip()
-                if not stripped:
-                    return
-                with state_lock:
-                    state["output_lines"] += 1
-                    state["last_line"] = stripped[:240]
-                    match = re.match(r"^\s*(\d{1,3})%(?:\s|$)", stripped)
-                    if match:
-                        state["percent"] = max(state["percent"], min(100, int(match.group(1))))
-
-            try:
-                while True:
-                    chunk = stream.read1(8192) if hasattr(stream, "read1") else stream.read(8192)
-                    if not chunk:
-                        break
-                    with state_lock:
-                        state["output_bytes"] += len(chunk)
-                        output_tail.extend(chunk)
-                        if len(output_tail) > 16384:
-                            del output_tail[:-8192]
-                    pending += decoder.decode(chunk)
-                    lines = re.split(r"[\r\n]", pending)
-                    pending = lines.pop() if lines else ""
-                    for line in lines:
-                        consume(line)
-                pending += decoder.decode(b"", final=True)
-                if pending:
-                    consume(pending)
-            except (OSError, ValueError):
-                logger.debug("Could not fully read 7-Zip Collection extraction output", exc_info=True)
-
-        reader = threading.Thread(target=drain_output, name="mvtb-7zip-extract-output", daemon=True)
-        reader.start()
-        last_reported = -1
-        last_callback_at = 0.0
-        last_logged_bucket = -1
-        last_logged_at = started
-        while process.poll() is None:
-            if cancel_check is not None:
-                cancel_check()
-            elapsed = time.monotonic() - started
-            if elapsed > 12 * 60 * 60:
-                timed_out = True
-                raise TimeoutError("7-Zip Collection extraction exceeded the 12-hour safety timeout.")
-            with state_lock:
-                percent = int(state["percent"])
-                output_bytes = int(state["output_bytes"])
-                output_lines = int(state["output_lines"])
-                last_line = str(state["last_line"])
-            current = min(max(0, total_bytes), int(max(0, total_bytes) * percent / 100))
-            now = time.monotonic()
-            if progress_callback is not None and (percent != last_reported or now - last_callback_at >= 0.5):
-                label = (
-                    _tr_source("Extracting installed mod-files ZIP archive ({threads} threads)", threads=thread_count)
-                    + f" · 7-Zip · {percent}% · { _collection_format_bytes(current) }/"
-                    + _collection_format_bytes(total_bytes)
-                )
-                progress_callback(current, max(1, total_bytes), label, "archive_extract")
-                last_reported = percent
-                last_callback_at = now
-            bucket = percent // 10
-            if bucket > last_logged_bucket or now - last_logged_at >= 15.0:
-                logger.info(
-                    "7-Zip Collection extraction progress: %d%%; data=%s/%s; elapsed=%.1fs; "
-                    "output_bytes=%d; output_lines=%d; last_output=%r",
-                    percent, _collection_format_bytes(current), _collection_format_bytes(total_bytes),
-                    elapsed, output_bytes, output_lines, last_line,
-                )
-                last_logged_bucket = max(last_logged_bucket, bucket)
-                last_logged_at = now
-            time.sleep(0.20)
-        return_code = process.wait()
-        reader.join(timeout=3)
-        with state_lock:
-            final_percent = int(state["percent"])
-            detail = bytes(output_tail).decode("utf-8", errors="replace").strip()
-        if timed_out or return_code != 0:
-            raise CollectionTransferError(
-                f"7-Zip could not extract the Collection mod-file archive (exit code {return_code}): {detail[-2000:]}"
-            )
-        if progress_callback is not None:
-            progress_callback(
-                max(1, total_bytes), max(1, total_bytes),
-                _tr_source("Extracting installed mod-files ZIP archive ({threads} threads)", threads=thread_count)
-                + f" · 7-Zip · {max(100, final_percent)}%", "archive_extract",
-            )
-        logger.info(
-            "7-Zip Collection extraction finished: exit_code=%d reported_percent=%d files=%d bytes=%d elapsed=%.1fs",
-            return_code, final_percent, len(member_names), total_bytes, time.monotonic() - started,
-        )
-        return thread_count
-    except OperationCancelled:
-        if process is not None:
-            try:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=5)
-            except Exception:
-                try:
-                    process.kill()
-                    process.wait(timeout=5)
-                except Exception:
-                    pass
-        raise
-    except Exception:
-        if process is not None:
-            try:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=5)
-            except Exception:
-                try:
-                    process.kill()
-                    process.wait(timeout=5)
-                except Exception:
-                    pass
-        raise
-    finally:
-        if list_path is not None:
-            try:
-                list_path.unlink(missing_ok=True)
-            except OSError:
-                logger.debug("Could not remove temporary Collection extraction list: %s", list_path, exc_info=True)
-        if process is not None and process.stdout is not None:
-            try:
-                process.stdout.close()
-            except Exception:
-                pass
-
-
 def _inventory_extracted_collection_tree(target_root: Path) -> dict[str, int]:
     """Return exact extracted relative file paths and sizes without following links."""
     import stat
 
     files: dict[str, int] = {}
-    pending = [target_root]
+    start = len(os.path.join(target_root, ""))
+    pending = [str(target_root)]
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     while pending:
         current = pending.pop()
@@ -2462,12 +2337,10 @@ def _inventory_extracted_collection_tree(target_root: Path) -> dict[str, int]:
                     raise CollectionTransferError(
                         f"Extracted Collection archive unexpectedly created a link/reparse point: {entry.path}"
                     )
-                entry_path = Path(entry.path)
                 if stat.S_ISDIR(info.st_mode):
-                    pending.append(entry_path)
+                    pending.append(entry.path)
                 elif stat.S_ISREG(info.st_mode):
-                    relative = entry_path.relative_to(target_root).as_posix()
-                    files[relative] = max(0, int(info.st_size))
+                    files[entry.path[start:].replace(os.sep, "/")] = max(0, int(info.st_size))
                 else:
                     raise CollectionTransferError(
                         f"Extracted Collection archive created an unsupported filesystem entry: {entry.path}"
@@ -2496,18 +2369,55 @@ def bundle_with_mod_folders(
     return manifest, members
 
 
+def _check_archive_of_another_export(
+    sidecar: Path, manifest: dict[str, Any], include_mod_refs: Any, logger: logging.Logger,
+) -> None:
+    """Accept the mod files of an earlier export for a package that has none of its own.
+
+    The package then has no checksum of the archive. Its index names every mod,
+    so it must have all mods that are needed, with the same ID and name.
+    """
+    try:
+        with zipfile.ZipFile(sidecar) as archive:
+            info = archive.getinfo("collection-mod-files.json")
+            if info.file_size > 128 * 1024 * 1024:
+                raise CollectionTransferError("The mod-file archive index is unexpectedly large.")
+            index = json.loads(archive.read(info).decode("utf-8-sig"))
+    except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+        raise CollectionTransferError(
+            f"The selected file is not a mod-file archive of this program: {sidecar.name}") from exc
+    packed = index.get("mods") if isinstance(index, dict) else None
+    available = {(str(item.get("id")), str(item.get("name")).casefold())
+                 for item in (packed if isinstance(packed, list) else []) if isinstance(item, dict)}
+    wanted = None if include_mod_refs is None else {str(value) for value in include_mod_refs}
+    needed = [record for record in manifest.get("mods") or [] if isinstance(record, dict) and record.get("id")
+              and (wanted is None or str(record["id"]) in wanted)]
+    missing = [str(record.get("name") or record["id"]) for record in needed
+               if (str(record["id"]), str(record.get("name") or record["id"]).casefold()) not in available]
+    if missing:
+        raise CollectionTransferError(
+            f"The Profile Data JSON was exported without mod files, and the selected archive {sidecar.name} does not "
+            f"have all of its mods. Missing: {len(missing)} of {len(needed)} ({', '.join(missing[:5])}"
+            f"{', \u2026' if len(missing) > 5 else ''}). Export the Collection again with its mod files.")
+    logger.info("The Profile Data JSON was exported without mod files; the selected archive %s has all %d needed mods "
+                "and is used. Every file is checked with the checksum inside the archive.", sidecar.name, len(needed))
+
+
 def extract_collection_mod_files_archive(
     bundle_path: str | Path, sidecar_path: str | Path, destination: str | Path,
     logger: logging.Logger, *,
     progress_callback: Callable[[int, int, str, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
     include_mod_refs: set[str] | list[str] | tuple[str, ...] | None = None,
+    download_folders: list[str | Path] | tuple[str | Path, ...] = (),
 ) -> dict[str, Any]:
     """Verify and safely extract the optional mod-file sidecar to a temporary mods root.
 
-    Multithreaded 7-Zip is preferred for large sidecars. Python zipfile remains
-    the safe fallback if 7-Zip is unavailable. The package SHA-256, ZIP member
-    CRCs, archive index, safe paths and exact extracted inventory are all checked.
+    Mods whose original archive is in one of ``download_folders`` are unpacked from
+    there; only the other files come from the sidecar. Several 7-Zip processes are
+    preferred; Python zipfile remains the safe fallback if 7-Zip is unavailable. The
+    package SHA-256, ZIP member CRCs, archive index, safe paths and exact extracted
+    inventory are all checked.
     """
     bundle = Path(bundle_path).expanduser().resolve()
     sidecar = Path(sidecar_path).expanduser().resolve()
@@ -2517,12 +2427,13 @@ def extract_collection_mod_files_archive(
     manifest, _extras = _bundle_parts(bundle)
     metadata = _mapping(_mapping(manifest.get("extensions")).get("collectionModFiles"))
     if not metadata:
-        raise CollectionTransferError("The selected .mvtb package does not reference a separate mod-file archive.")
-    expected_size = metadata.get("sizeBytes")
-    if not isinstance(expected_size, int) or expected_size < 0:
-        raise CollectionTransferError("The mod-file archive metadata is missing its exact byte size.")
-    if sidecar.stat().st_size != expected_size:
-        raise CollectionTransferError("The mod-file archive size does not match the selected .mvtb package.")
+        _check_archive_of_another_export(sidecar, manifest, include_mod_refs, logger)
+    else:
+        expected_size = metadata.get("sizeBytes")
+        if not isinstance(expected_size, int) or expected_size < 0:
+            raise CollectionTransferError("The mod-file archive metadata is missing its exact byte size.")
+        if sidecar.stat().st_size != expected_size:
+            raise CollectionTransferError("The mod-file archive size does not match the selected .mvtb package.")
 
     def report_progress(current: int, total: int, label: str, unit: str = "mod_files") -> None:
         if progress_callback is not None:
@@ -2533,25 +2444,27 @@ def extract_collection_mod_files_archive(
             except Exception:
                 logger.debug("Collection mod-file extraction progress callback failed", exc_info=True)
 
-    expected_hash = str(metadata.get("sha256") or "").casefold()
-    if len(expected_hash) != 64 or any(char not in "0123456789abcdef" for char in expected_hash):
-        raise CollectionTransferError("The mod-file archive metadata is missing a valid SHA-256 digest.")
     report_progress(0, 1, "Verifying installed mod-files archive", "archive_verify")
-    digest = hashlib.sha256()
-    verified_bytes = 0
-    verification_total = max(1, sidecar.stat().st_size)
-    with sidecar.open("rb") as stream:
-        while True:
-            if cancel_check is not None:
-                cancel_check()
-            chunk = stream.read(16 * 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-            verified_bytes += len(chunk)
-            report_progress(verified_bytes, verification_total, "Verifying installed mod-files archive", "archive_verify")
-    if digest.hexdigest().casefold() != expected_hash:
-        raise CollectionTransferError("The mod-file archive SHA-256 does not match the selected .mvtb package.")
+    if metadata:
+        expected_hash = str(metadata.get("sha256") or "").casefold()
+        if len(expected_hash) != 64 or any(char not in "0123456789abcdef" for char in expected_hash):
+            raise CollectionTransferError("The mod-file archive metadata is missing a valid SHA-256 digest.")
+        digest = hashlib.sha256()
+        verified_bytes = 0
+        verification_total = max(1, sidecar.stat().st_size)
+        with sidecar.open("rb") as stream:
+            while True:
+                if cancel_check is not None:
+                    cancel_check()
+                chunk = stream.read(16 * 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                verified_bytes += len(chunk)
+                report_progress(
+                    verified_bytes, verification_total, "Verifying installed mod-files archive", "archive_verify")
+        if digest.hexdigest().casefold() != expected_hash:
+            raise CollectionTransferError("The mod-file archive SHA-256 does not match the selected .mvtb package.")
     report_progress(1, 1, "Installed mod-files archive verified", "archive_verify")
 
     target_root = Path(destination).expanduser().resolve()
@@ -2640,85 +2553,95 @@ def extract_collection_mod_files_archive(
                 _tr_source("Extracting installed mod-files ZIP archive"), "archive_extract",
             )
 
+            from .mod_files_unpack import UnpackError, unpack_from_archives, unpack_mods_zip
+
+            def report_bytes(done: int, label: str) -> None:
+                current = max(0, min(done, expected_extract_bytes))
+                report_progress(
+                    current, expected_extract_bytes,
+                    f"{label} \u00b7 {_collection_format_bytes(current)}/"
+                    f"{_collection_format_bytes(expected_extract_bytes)}", "archive_extract")
+
+            if not expected_sizes:
+                logger.info("Collection sidecar extraction skipped: all selected mods already match installed mods")
+            files_by_folder: dict[str, dict[str, tuple[int, int]]] = {}
+            for member, size in expected_sizes.items():
+                _mods, folder, relative = member.split("/", 2)
+                files_by_folder.setdefault(folder, {})[relative] = (size, int(archive.getinfo(member).CRC))
+            archive_names = {
+                str(record.get("id")): Path(
+                    str(_mapping(record.get("archive")).get("fileName") or "").replace("\\", "/")).name
+                for record in manifest.get("mods") or [] if isinstance(record, dict)
+            }
+            from_archives = unpack_from_archives(
+                files_by_folder,
+                {str(item.get("folder") or ""): archive_names.get(str(item.get("id") or ""), "") for item in selected_mods},
+                download_folders, mods_root, target_root.parent / "a", logger,
+                report=lambda done: report_bytes(done, _tr_source("Extracting selected mod files")),
+                cancel_check=cancel_check,
+            ) if download_folders and files_by_folder else set()
+            remaining = [member for member in expected_sizes if tuple(member.split("/", 2)[1:]) not in from_archives]
+            extracted_bytes = sum(expected_sizes.values()) - sum(expected_sizes[member] for member in remaining)
+
             seven_zip = None
-            if expected_sizes:
+            if remaining:
                 try:
                     from .vortex_files import _find_seven_zip_executable
                     seven_zip = _find_seven_zip_executable()
                 except Exception:
                     logger.debug("Could not locate 7-Zip for Collection extraction; using Python fallback", exc_info=True)
-            else:
-                logger.info("Collection sidecar extraction skipped: all selected mods already match installed MO2 targets")
-
+            extraction_threads = 1
+            extraction_engine = "python-zipfile" if remaining else "original-archives"
             if seven_zip:
                 try:
-                    extraction_threads = _run_collection_7zip_extract(
-                        seven_zip, sidecar, target_root, sorted(expected_sizes),
-                        expected_extract_bytes, logger,
-                        progress_callback=progress_callback, cancel_check=cancel_check,
+                    extraction_threads = unpack_mods_zip(
+                        seven_zip, sidecar, [archive.getinfo(member) for member in remaining], target_root,
+                        target_root.parent / "z", logger,
+                        report=lambda done: report_bytes(
+                            extracted_bytes + done, _tr_source("Extracting installed mod-files ZIP archive")),
+                        cancel_check=cancel_check,
                     )
                     extraction_engine = "7zip"
+                    remaining = []
+                except UnpackError as exc:
+                    raise CollectionTransferError(
+                        f"7-Zip could not extract the Collection mod-file archive ({exc})") from exc
                 except OSError as exc:
-                    # If 7-Zip cannot be launched at all, fall back only after
-                    # removing any partial output. A started 7-Zip process that
-                    # reports archive/CRC errors is not silently bypassed.
-                    logger.warning("Could not start 7-Zip Collection extraction; using Python fallback: %s", exc)
-                    shutil.rmtree(target_root, ignore_errors=True)
-                    target_root.mkdir(parents=True, exist_ok=True)
-                    extraction_threads = 1
-                    extraction_engine = "python-zipfile"
-                    seven_zip = None
-            else:
-                extraction_threads = 1
-                extraction_engine = "python-zipfile"
+                    # If 7-Zip cannot be launched at all, Python unpacks the files.
+                    # A started 7-Zip process that reports archive/CRC errors is
+                    # not silently bypassed.
+                    logger.info("Could not start 7-Zip Collection extraction; using Python fallback: %s", exc)
 
-            if seven_zip is None:
-                mods_root.mkdir(parents=True, exist_ok=True)
-                extracted_files = 0
-                extracted_bytes = 0
-                for item in selected_file_records:
-                    if cancel_check is not None:
-                        cancel_check()
-                    member = str(item.get("path") or "")
-                    from .bundle import _safe_member_name
-                    member = _safe_member_name(member)
-                    target = (target_root / Path(*Path(member).parts)).resolve()
-                    try:
-                        target.relative_to(target_root)
-                    except ValueError as exc:
-                        raise CollectionTransferError(f"Unsafe extraction target: {member}") from exc
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    size = 0
-                    member_info = archive.getinfo(member)
-                    with archive.open(member, "r") as source, target.open("xb") as output:
-                        while True:
-                            if cancel_check is not None:
-                                cancel_check()
-                            chunk = source.read(4 * 1024 * 1024)
-                            if not chunk:
-                                break
-                            output.write(chunk)
-                            size += len(chunk)
-                            report_progress(
-                                extracted_bytes + size, expected_extract_bytes,
-                                _tr_source("Extracting from installed mod-files ZIP archive: {filename}",
-                                           filename=Path(member).name),
-                                "archive_extract",
-                            )
-                    if size != expected_sizes[member]:
-                        raise CollectionTransferError(f"Extracted file size did not match the archive index: {member}")
-                    extracted_files += 1
-                    extracted_bytes += size
-                    report_progress(
-                        extracted_bytes, expected_extract_bytes,
-                        _tr_source("Extracting installed mod-files ZIP archive"), "archive_extract",
-                    )
-                extraction_engine = "python-zipfile"
-        index_path = target_root / "collection-mod-files.json"
-        if index_path.exists():
-            index_path.unlink()
+            for member in remaining:
+                from .bundle import _safe_member_name
+                target = (target_root / Path(*Path(_safe_member_name(member)).parts)).resolve()
+                try:
+                    target.relative_to(target_root)
+                except ValueError as exc:
+                    raise CollectionTransferError(f"Unsafe extraction target: {member}") from exc
+                target.parent.mkdir(parents=True, exist_ok=True)
+                size = 0
+                with archive.open(member, "r") as source, target.open("wb") as output:
+                    while True:
+                        if cancel_check is not None:
+                            cancel_check()
+                        chunk = source.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        size += len(chunk)
+                        report_bytes(extracted_bytes + size, _tr_source(
+                            "Extracting from installed mod-files ZIP archive: {filename}", filename=Path(member).name))
+                if size != expected_sizes[member]:
+                    raise CollectionTransferError(f"Extracted file size did not match the archive index: {member}")
+                extracted_bytes += size
         mods_root.mkdir(parents=True, exist_ok=True)
-        actual_files = _inventory_extracted_collection_tree(target_root)
+        # Windows keeps the spelling of a folder that exists already.
+        spelling = {member.casefold(): member for member in expected_sizes}
+        actual_files = {
+            spelling.get(member.casefold(), member): size
+            for member, size in _inventory_extracted_collection_tree(target_root).items()
+        }
         if actual_files != expected_sizes:
             missing = sorted(set(expected_sizes) - set(actual_files))[:5]
             extra = sorted(set(actual_files) - set(expected_sizes))[:5]
@@ -2753,6 +2676,7 @@ def extract_collection_mod_files_archive(
         "filesIncluded": extracted_files, "bytesExtracted": extracted_bytes,
         "archiveModsAvailable": len(index.get("mods") or []),
         "selectedModsAvailable": len(selected_mods),
+        "filesFromOriginalArchives": len(from_archives),
         "integrity": "verified", "bundleIntegrity": inspection.get("integrity"),
         "extractionEngine": extraction_engine, "extractionThreads": extraction_threads,
     }
@@ -2902,7 +2826,9 @@ def convert_vortex_collection_json_to_bundle(source_json: str | Path, output_bun
                 "includedInBundle": False,
                 "relativePath": None,
             }
-        identifiers = {"nexusModId": mod_id, "nexusFileId": file_id, "other": {}}
+        other_game = mod_nexus_domain(domain, raw.get("domainName")) if mod_id else None
+        identifiers = {"nexusModId": mod_id, "nexusFileId": file_id,
+                       **({"nexusGameDomain": other_game} if other_game else {}), "other": {}}
         native_rule_index = len(raw_rules)
         raw_rules.append({
             "type": "recommends" if bool(raw.get("optional", False)) else "requires",
@@ -5619,7 +5545,7 @@ def _native_collection_mod_from_manifest_record(record: dict[str, Any], game_dom
     elif source_type in {"browse", "direct"}:
         source["url"] = url
     else:
-        source["instructions"] = "Install this mod manually; no external download source was supplied."
+        source["instructions"] = _MANUAL_WITHOUT_SOURCE
     archive = _mapping(record.get("archive"))
     file_name = str(archive.get("fileName") or "").strip()
     if file_name:
@@ -5754,7 +5680,7 @@ def _native_collection_member_rule(native_mod: dict[str, Any], game_id: str | No
     if source_type in {"browse", "manual", "direct"}:
         result["downloadHint"] = {
             "url": source.get("url"),
-            "instructions": source.get("instructions") or "Download and install this mod manually.",
+            "instructions": source.get("instructions") or _MANUAL_INSTALL,
             "mode": source_type,
         }
     mod_type = _mapping(native_mod.get("details")).get("type")
@@ -6480,6 +6406,44 @@ def _build_wabbajack_staging_variant2_relationships(
     return relationships, diagnostics
 
 
+def _mo2_file_conflict_order(
+    entries: list[dict[str, Any]], folders: dict[str, Path | None], logger: logging.Logger, *,
+    suppressed_pairs: set[frozenset[str]] = frozenset(),
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[list[tuple[str, str, int]], set[str]]:
+    """Return (winner, loser, shared files) of active mods with equal files, and the mods that were read.
+
+    In MO2 the mod with the higher priority wins. Vortex needs a rule for the same result.
+    """
+    records: list[dict[str, Any]] = []
+    for position, entry in enumerate(entries, start=1):
+        mod_ref = str(entry.get("modRef") or "")
+        folder = folders.get(mod_ref)
+        if entry.get("enabled") is not True or folder is None:
+            continue
+        if cancel_check is not None:
+            cancel_check()
+        if progress_callback is not None:
+            progress_callback(position, len(entries), "Inspecting and matching Collection rules", "mods")
+        inventory = _scan_vortex_staging_mod_files(folder)
+        records.append({
+            "ref": mod_ref, "enabled": True, "priority": entry.get("priority"),
+            "complete": inventory["complete"], "files": inventory["files"],
+        })
+    evidence = build_priority_overlap_evidence(records, suppressed_pairs=suppressed_pairs)
+    log_order_scan_summary(
+        logger, source="mo2-collection-file-conflicts", status="completed",
+        inventories_scanned=evidence["eligibleInventoryCount"], pairs_considered=evidence["overlapPairCount"],
+        pairs_applied=len(evidence["pairs"]), pairs_suppressed=len(evidence["suppressedPairs"]),
+        pairs_skipped=evidence["samePriorityPairCount"], pairs_unresolved=evidence["incompleteRecords"],
+    )
+    return (
+        [(pair["winnerRef"], pair["loserRef"], len(pair["sharedPaths"])) for pair in evidence["pairs"]],
+        {record["ref"] for record in records if record["complete"]},
+    )
+
+
 def _native_mod_reference_from_manifest_record(record: dict[str, Any]) -> dict[str, Any]:
     attrs = _manifest_record_vortex_attributes(record)
     return _vortex_make_mod_reference(attrs)
@@ -6573,7 +6537,7 @@ def export_mo2_profile_as_collection_bundle(instance: str | Path, profile_name: 
             if not record:
                 continue
             native_mod = _native_collection_mod_from_manifest_record(
-                record, domain, optional=deactivated, phase=0,
+                record, member_domain(record, domain), optional=deactivated, phase=0,
             )
             native_source = _mapping(native_mod.get("source"))
             native_source.setdefault("tag", _vortex_collection_member_tag(mod_ref))
@@ -6586,6 +6550,21 @@ def export_mo2_profile_as_collection_bundle(instance: str | Path, profile_name: 
         native_mod_rules = _native_mod_rules_from_mo2_records(
             [records_by_id[key] for key in active_refs if key in records_by_id], active_refs, logger,
         )
+        # The target cannot see the files of mods that Vortex downloads later.
+        file_conflict_order: list[tuple[str, str, int]] = []
+        if normalize_selection(selection)["mod_rules"]:
+            from .mo2_instance import mo2_instance_paths, resolve_mo2_instance
+            mods_dir = Path(mo2_instance_paths(resolve_mo2_instance(instance))["mods"])
+            folder_names = {
+                ref: str(_mapping(_mapping(records_by_id[ref].get("extensions")).get("mo2")).get("sourceFolderName")
+                         or records_by_id[ref].get("name") or "")
+                for ref in active_refs
+            }
+            file_conflict_order, _read_refs = _mo2_file_conflict_order(
+                [item for item in profile_entries if isinstance(item, dict)],
+                {ref: mods_dir / name if name else None for ref, name in folder_names.items()},
+                logger, progress_callback=progress_callback,
+            )
         native_info = {
             "author": "Anonymous", "authorUrl": "", "name": str(profile_name),
             "description": f"MO2 profile '{profile_name}' exported as a portable Vortex Collection.",
@@ -6607,6 +6586,9 @@ def export_mo2_profile_as_collection_bundle(instance: str | Path, profile_name: 
             "nativeModMap": native_mod_map,
             "nativeCollection": sanitize_collection_value(native_collection),
             "nativeModRules": sanitize_collection_value(native_mod_rules),
+            "mo2FileConflictOrder": [
+                {"winnerRef": winner, "loserRef": loser} for winner, loser, _shared in file_conflict_order
+            ],
             "installMode": {},
             "privacy": {"localPathsRemoved": True, "personalIdentityFieldsRemoved": True},
         }
@@ -7057,6 +7039,86 @@ def _find_target_download_id(record: dict[str, Any], manifest: dict[str, Any],
 
 
 
+def _complete_member_reference(reference: dict[str, Any], domain: str) -> None:
+    """Let Vortex find the file of a member in its downloads and on Nexus.
+
+    Vortex asks Nexus for all members at once and repeats the question for every file that the
+    answer lacks. Without the game or the file ID it can never find the file, so its Collection
+    page stays at "Checking Dependencies" forever.
+
+    With a ``repo`` Vortex compares both of its IDs and not the file hash. A file from another
+    website has no IDs, so it would never be recognized in the downloads.
+    """
+    repo = _mapping(reference.get("repo"))
+    if repo:
+        if any(re.fullmatch(r"0*[1-9]\d*", str(repo.get(key) or "")) is None for key in ("modId", "fileId")):
+            # Vortex then uses the file hash and name.
+            del reference["repo"]
+        elif str(repo.get("repository") or "").casefold() == "nexus" and not repo.get("gameId") and domain:
+            repo["gameId"] = domain
+    version = str(reference.get("versionMatch") or "")
+    if not reference.get("repo") and reference.get("fileMD5") and (version == "*" or version.endswith("+prefer")):
+        # Vortex ignores fileMD5 if any version is allowed, but not this field.
+        reference.setdefault("md5Hint", reference["fileMD5"])
+
+
+def _member_has_usable_data(
+    record: dict[str, Any], installed: dict[str, Any] | None, download: dict[str, Any], source: dict[str, Any],
+    *, state: dict[str, Any], root: Path, game: str, download_root: Path | None,
+) -> bool:
+    """Tell whether MMT or Vortex can link, install or download this Collection member.
+
+    One of these is enough: its installed files, its archive file, or where to get it
+    (the exact Nexus file or a website).
+    """
+    from .plugin_dependencies import resolve_vortex_mod_staging_folder
+
+    attributes = _mapping(_mapping(installed).get("attributes"))
+    if installed and resolve_vortex_mod_staging_folder(
+            state, root, game, installed.get("installationPath") or attributes.get("installationPath")):
+        return True
+    name = str(download.get("localPath") or "").replace("\\", "/").rpartition("/")[2]
+    games = download.get("game") if isinstance(download.get("game"), list) else [download.get("game")]
+    if name and games and games[0] and download_root is not None and (download_root / str(games[0]) / name).is_file():
+        return True
+    identifiers = _mapping(record.get("identifiers"))
+    return bool(source.get("url") or any(str(mod_id or "").isdigit() and str(file_id or "").isdigit() for mod_id, file_id in (
+        (source.get("modId"), source.get("fileId")), (attributes.get("modId"), attributes.get("fileId")),
+        (identifiers.get("nexusModId"), identifiers.get("nexusFileId")))))
+
+
+def _missing_download_hashes(downloads: dict[str, Any], archive_ids: list[str], download_root: Path | None,
+                             logger: logging.Logger, progress: Callable[[int, int, str], None]) -> dict[str, str]:
+    """Calculate the MD5 of downloads that Vortex registered without one.
+
+    Vortex calculates it once, when it first sees a file. If it is closed before a large file
+    is done, the hash stays empty, and Vortex cannot recognize the file for a Collection.
+    """
+    from .vortex_direct import _hash_archive_file
+
+    files: dict[str, Path] = {}
+    for archive_id in dict.fromkeys(archive_ids):
+        row = _mapping(downloads.get(archive_id))
+        name = str(row.get("localPath") or "").replace("\\", "/").rpartition("/")[2]
+        games = row.get("game") if isinstance(row.get("game"), list) else [row.get("game")]
+        if (download_root is None or not name or not games or not games[0] or row.get("state") != "finished"
+                or row.get("fileMD5") or row.get("fileMd5")):
+            continue
+        path = download_root / str(games[0]) / name
+        if path.is_file():
+            files[archive_id] = path
+    hashes: dict[str, str] = {}
+    for index, (archive_id, path) in enumerate(files.items()):
+        progress(index, len(files), path.name)
+        try:
+            hashes[archive_id] = _hash_archive_file(path)["fileMD5"]
+        except OSError as exc:
+            logger.warning("Could not calculate the missing hash of a Vortex download: %s (%s)", path.name, exc)
+    if hashes:
+        logger.info("Missing hashes of Vortex downloads calculated: downloads=%d", len(hashes))
+    return hashes
+
+
 def _vortex_reference_for_download(download: dict[str, Any], archive_id: str,
                                    game_id: str, hint: str,
                                    original_reference: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -7072,7 +7134,7 @@ def _vortex_reference_for_download(download: dict[str, Any], archive_id: str,
     # reject an otherwise valid target reference. Build them only from the
     # actual destination download below. Keep portable rule hints (tag,
     # versionMatch, fileExpression, custom extension fields) intact.
-    for field in ("id", "repo", "fileMD5", "gameId", "logicalFileName"):
+    for field in ("id", "repo", "fileMD5", "md5Hint", "gameId", "logicalFileName"):
         reference.pop(field, None)
     reference["archiveId"] = str(archive_id)
     info = _mapping(download.get("modInfo"))
@@ -7111,6 +7173,12 @@ def _vortex_reference_for_download(download: dict[str, Any], archive_id: str,
         # Mirror Vortex downloadToModRef: logicalFileName is not reduced to a
         # basename, and localPath is the fallback when no logical name exists.
         reference["logicalFileName"] = str(logical_name)
+    if reference.get("versionMatch") in (None, ""):
+        # The Collection page of Vortex shows this as the version of a mod that is not installed yet.
+        version_match = _exact_version_match(reference.get("version") or meta.get("fileVersion"))
+        if version_match:
+            reference["versionMatch"] = version_match
+    _complete_member_reference(reference, _game_domain(str(reference["gameId"]), meta))
     reference.setdefault("idHint", hint)
     # These are transfer-only source-resolution hints. They must never be
     # written into Vortex's native ICollection modRules references.
@@ -7208,8 +7276,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                                          pre_resolved_mod_refs_authoritative: set[str] | list[str] | None = None,
                                          fomod_version_matching: bool = True,
                                          profile_scoped_rule_storage: bool = False,
-                                         profile_scoped_relationship_cleanup_profile_ids: set[str] | list[str] | None = None,
-                                         order_rule_storage: str | None = None) -> dict[str, Any]:
+                                                                              order_rule_storage: str | None = None) -> dict[str, Any]:
     """Create a local user-generated Collection in Vortex and attach it to a profile.
 
     Collection members are resolved through the same ModMatchingContext and configured
@@ -7509,9 +7576,11 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             and mod_ref in authoritative_pre_resolved_refs
             and not pre_resolved_key
         ):
-            unresolved.append(
-                f"{record.get('name') or mod_ref}: post-install mapping explicitly confirmed that no installed target was resolved"
-            )
+            # Its archive was missing or could not be installed. Do not match again:
+            # that could link another variant. The member stays open in the
+            # Collection, as in the pass before the installation.
+            logger.info("Collection member stays open because it is not installed: name=%s", record.get("name") or mod_ref)
+            target_by_mod_ref[mod_ref] = ("", {}, record)
             matching_diagnostics.append({
                 "sourceModRef": mod_ref,
                 "sourceName": str(record.get("name") or mod_ref),
@@ -7521,6 +7590,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 "candidateKeys": [],
                 "resolved": False,
                 "reason": "source_ref_was_present_in_final_post_install_mapping_without_target",
+                "portableCollectionFallback": True,
             })
             report_progress(len(target_by_mod_ref) + len(unresolved), max(len(collection_entries), 1),
                             "Linking transferred Vortex mods", "mods")
@@ -7747,6 +7817,22 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         target_by_mod_ref[mod_ref] = (str(archive_id) if archive_id else "", download, record)
         report_progress(len(target_by_mod_ref), max(len(collection_entries), 1),
                         "Matching existing Vortex downloads", "downloads")
+    from .vortex_direct import _resolve_vortex_download_root, _vortex_archive_id
+
+    download_root = _resolve_vortex_download_root(state, root, logger)
+
+    def report_hashing(current: int, total: int, label: str) -> None:
+        if cancel_check:
+            cancel_check()
+        report_progress(current, total, label, "downloads")
+
+    calculated_hashes = _missing_download_hashes(
+        target_downloads,
+        [archive_id for member_ref, (archive_id, _download, _record) in target_by_mod_ref.items()
+         if archive_id and member_ref not in target_installed_mod_key_by_ref],
+        download_root, logger, report_hashing)
+    for archive_id, file_md5 in calculated_hashes.items():
+        target_downloads[archive_id]["fileMD5"] = file_md5
     # The .mods.zip sidecar is a first-class fallback for native Vortex
     # collections. Each index entry identifies the source manifest row and its
     # verified extracted folder. Validate all paths again before staging.
@@ -7841,6 +7927,45 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             if profile_folder is not None:
                 sidecar_mod_folders[archive_ref] = profile_folder
 
+    uploader_ids = known_uploader_ids(state.get("persistent"))
+
+    def member_credits(record: dict[str, Any], member_ref: str) -> dict[str, Any]:
+        matched = target_by_mod_ref.get(member_ref)
+        credits = public_mod_credits(_mapping(record.get("metadata")), matched[1] if matched else None)
+        if credits.get("uploader") in uploader_ids:
+            credits.setdefault("uploaderId", uploader_ids[credits["uploader"]])
+        return credits
+
+    category_catalog = _vortex_category_catalog_for_game(
+        _mapping(state.get("persistent")), target_game, _game_domain(target_game), logger)[0]
+
+    def member_category(record: dict[str, Any], preserved: Any) -> str:
+        """Return the category name; exports up to v0.152 contain the ID instead."""
+        entries = record.get("categories") if isinstance(record.get("categories"), list) else []
+        entry = _mapping(entries[0]) if entries else {}
+        return next(filter(None, (
+            vortex_category_name(value, category_catalog) for value in (entry.get("name"), preserved, entry.get("id"))
+        )), "")
+
+    def _attach_member_credits(new_rule: dict[str, Any], member_ref: str, record: dict[str, Any]) -> None:
+        """Vortex shows ``extra`` for missing members and stores its author and version on install."""
+        if member_ref in target_installed_mod_key_by_ref:
+            return
+        extra = _mapping(new_rule.get("extra"))
+        extra.pop("author", None)
+        extra.update(member_credits(record, member_ref))
+        category = member_category(record, extra.pop("category", None))
+        if category:
+            extra["category"] = category
+        if record.get("version") not in (None, ""):
+            extra.setdefault("version", str(record["version"]))
+            # Vortex shows versionMatch while a member is missing or downloaded: keep the source's spelling.
+            reference = _mapping(new_rule.get("reference"))
+            if reference.get("versionMatch") and reference["versionMatch"] == _vortex_coerce_to_semver(record["version"]):
+                reference["versionMatch"] = _exact_version_match(record["version"])
+        if extra:
+            new_rule["extra"] = extra
+
     native_collection_mods_by_ref: dict[str, dict[str, Any]] = {}
     bundle_folder_names_by_ref: dict[str, str] = {}
     selected_entry_by_ref = {
@@ -7871,6 +7996,10 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         # generated membership/modRules references share an unambiguous key.
         native_source = _mapping(native_mod.get("source"))
         native_source["tag"] = _vortex_collection_member_tag(member_ref)
+        if member_ref in target_installed_mod_key_by_ref or target_by_mod_ref[member_ref][0]:
+            # Vortex builds the member rules from this file again.
+            _drop_generic_instructions(native_source)
+            _drop_generic_instructions(native_mod)
         native_mod["source"] = native_source
         # Existing installed Vortex records take precedence over a sidecar:
         # linking their actual local key is how Vortex recognizes an already
@@ -7890,6 +8019,19 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                     "tag": _vortex_collection_member_tag(member_ref),
                 }
                 bundle_folder_names_by_ref[member_ref] = generated_name
+        # Vortex checks this format, finds the category by name and uses "type" as the mod type.
+        native_details = _mapping(native_mod.get("details"))
+        native_type = str(native_details.get("type") or "")
+        native_details["type"] = "" if native_type in {"mod", "game-file"} else native_type
+        category = member_category(record, native_details.pop("category", None))
+        if category:
+            native_details["category"] = category
+        native_mod["details"] = native_details
+        # Older exports name every mod author "Anonymous"; Vortex would store that on install.
+        native_mod.pop("author", None)
+        author = member_credits(record, member_ref).get("author")
+        if author:
+            native_mod["author"] = author
         native_collection_mods_by_ref[member_ref] = native_mod
 
     def _local_installed_member_reference(mod_ref: str, original_reference: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -7985,6 +8127,38 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 member_ref, len(rebuilt.get("selections") or []),
             )
 
+    def _archive_of_member(mod_ref: str) -> Path | None:
+        """Return the archive of a member in this Vortex instance."""
+        from .vortex_files import _resolve_vortex_download_archive
+        target_match = target_by_mod_ref.get(mod_ref)
+        target_download = target_match[1] if target_match and isinstance(target_match[1], dict) else {}
+        target_record = target_installed_mod_record_by_ref.get(mod_ref)
+        if not isinstance(target_record, dict):
+            target_record = {
+                "id": mod_ref,
+                "attributes": {"fileName": (target_download.get("fileName") or _mapping(target_download.get("attributes")).get("fileName") or target_download.get("name"))} if target_download else {},
+            }
+        if not target_download and not target_record.get("attributes"):
+            return None
+        return _resolve_vortex_download_archive(
+            state, target_record, target_download, target_snapshot, str(target_game),
+        )[0]
+
+    def _read_member_installers_ahead() -> None:
+        """Let threads read the installers, which takes seconds for each large archive."""
+        if not chosen.get("fomod", True) or not chosen.get("vortex_fomod_to_mo2_plus", False):
+            return
+        from .archive_read_ahead import read_ahead
+        paths = []
+        for mod_ref, record in mods_by_id.items():
+            fomod = _mapping(_mapping(record).get("fomod"))
+            if isinstance(fomod.get("rawMO2Selection"), dict) or isinstance(fomod.get("rawVortexChoices"), dict):
+                try:
+                    paths.append(_archive_of_member(mod_ref))
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    continue  # reported when the member is handled
+        read_ahead([path for path in paths if path is not None], logger)
+
     def _mmt_fomod_plus_data_for_member(mod_ref: str, record: dict[str, Any]) -> dict[str, Any] | None:
         if not chosen.get("fomod", True) or not chosen.get("vortex_fomod_to_mo2_plus", False):
             return None
@@ -7997,23 +8171,12 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         payload = fomod.get("rawMO2Selection")
         conversion_source = str(fomod.get("selectionSource") or "").casefold()
         conversion_report: dict[str, Any] = {"status": "already_present"}
-        target_match = target_by_mod_ref.get(mod_ref)
-        target_download = target_match[1] if target_match and isinstance(target_match[1], dict) else {}
-        target_record_for_archive = target_installed_mod_record_by_ref.get(mod_ref)
-        if not isinstance(target_record_for_archive, dict):
-            target_record_for_archive = {
-                "id": mod_ref,
-                "attributes": {"fileName": (target_download.get("fileName") or _mapping(target_download.get("attributes")).get("fileName") or target_download.get("name"))} if target_download else {},
-            }
         has_plus_payload = isinstance(payload, dict) and isinstance(payload.get("steps"), list)
         raw_vortex = fomod.get("rawVortexChoices")
         target_archive = None
-        if (has_plus_payload or isinstance(raw_vortex, dict)) and (target_download or target_record_for_archive.get("attributes")):
+        if has_plus_payload or isinstance(raw_vortex, dict):
             try:
-                from .vortex_files import _resolve_vortex_download_archive
-                target_archive, _target_archive_resolution = _resolve_vortex_download_archive(
-                    state, target_record_for_archive, target_download, target_snapshot, str(target_game),
-                )
+                target_archive = _archive_of_member(mod_ref)
             except (OSError, RuntimeError, ValueError, TypeError) as archive_exc:
                 logger.info(
                     "Collection import could not resolve the exact target archive for FOMOD Plus enrichment: member=%s error=%s",
@@ -8117,13 +8280,14 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         new_rule["extra"] = extra
 
     _reconstruct_collection_member_fomod_from_installed_target()
+    _read_member_installers_ahead()
 
     def portable_member_rule(mod_ref: str, record: dict[str, Any], kind: str,
                              original: dict[str, Any] | None = None) -> dict[str, Any]:
         native_mod = native_collection_mods_by_ref.get(mod_ref)
         if native_mod is None:
             native_mod = deepcopy(native_mod_by_ref.get(mod_ref) or _native_collection_mod_from_manifest_record(
-                record, str(_mapping(manifest.get("game")).get("domain") or target_game),
+                record, member_domain(record, str(_mapping(manifest.get("game")).get("domain") or target_game)),
                 optional=(kind == "recommends"), phase=0,
             ))
         generated = _native_collection_member_rule(
@@ -8182,7 +8346,9 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 new_rules.append(preserved_rule)
             elif mod_ref and rule_kind in {"requires", "recommends"} and mod_ref in bundle_folder_names_by_ref:
                 record = mods_by_id.get(mod_ref, {})
-                new_rules.append(portable_member_rule(mod_ref, record, rule_kind, preserved_rule))
+                bundled_rule = portable_member_rule(mod_ref, record, rule_kind, preserved_rule)
+                _attach_member_credits(bundled_rule, mod_ref, record)
+                new_rules.append(bundled_rule)
             elif target_archive_id:
                 target_download = _mapping(target_downloads.get(target_archive_id))
                 original_ref = deepcopy(reference)
@@ -8195,6 +8361,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 member_record = mods_by_id.get(mod_ref or "")
                 if isinstance(member_record, dict):
                     _attach_member_fomod_plus_data(preserved_rule, mod_ref or "", member_record)
+                    _attach_member_credits(preserved_rule, mod_ref or "", member_record)
                 new_rules.append(preserved_rule)
             elif rule_kind is not None:
                 # No target download is not a broken Collection member. Generate
@@ -8203,7 +8370,9 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 if not isinstance(record, dict):
                     unresolved.append(f"{rule_kind} rule #{raw_index + 1}: missing source member descriptor")
                     continue
-                new_rules.append(portable_member_rule(mod_ref or str(record.get("id") or ""), record, rule_kind, preserved_rule))
+                open_rule = portable_member_rule(mod_ref or str(record.get("id") or ""), record, rule_kind, preserved_rule)
+                _attach_member_credits(open_rule, mod_ref or "", record)
+                new_rules.append(open_rule)
                 logger.info("Collection membership retained as portable Vortex source: mod=%s reason=%s",
                             record.get("name") or mod_ref,
                             (target_match or (None, {}, {}))[0] or "no-local-download-match")
@@ -8254,6 +8423,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 if value not in (None, {}, []):
                     new_rule[field] = deepcopy(value)
             _attach_member_fomod_plus_data(new_rule, mod_ref, record)
+            _attach_member_credits(new_rule, mod_ref, record)
             phase = entry.get("collectionRulePhase", entry.get("installPhase", 0))
             try:
                 phase_value = max(0, min(int(phase), 1_000_000))
@@ -8266,6 +8436,11 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             new_rules.append(new_rule)
     if not new_rules:
         raise CollectionTransferError("No valid Collection rules were generated from the selected profile data.")
+    for rule in new_rules:
+        if _collection_dependency_kind(rule) in {"requires", "recommends"} and isinstance(rule.get("reference"), dict):
+            _complete_member_reference(rule["reference"], _game_domain(str(rule["reference"].get("gameId") or target_game)))
+            if rule["reference"].get("id") or rule["reference"].get("archiveId"):
+                _drop_generic_instructions(rule.get("extra"))
 
     expected_wabbajack_member_count: int | None = None
     expected_wabbajack_membership_row_keys: list[str] | None = None
@@ -8848,6 +9023,60 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             # identity source. The explicit portable fields above take priority.
             "sourceRule": sanitize_collection_value(raw_rule),
         })
+    from .vortex_direct import _profile_source_manager
+    if (profile_scoped_rule_storage and not is_wabbajack_native_collection
+            and _profile_source_manager(manifest, "") == "mo2"):
+        # MO2 has no before/after rules. Its order is the priority of the mods.
+        from .plugin_dependencies import resolve_vortex_mod_staging_folder
+        explicit_pairs = {
+            frozenset((str(item["sourceModRef"]), str(item["targetModRef"])))
+            for item in profile_scoped_relationships
+            if str(item.get("type") or "").casefold() in order_rule_types and item.get("targetModRef")
+        }
+        target_keys = list(target_installed_mod_key_by_ref.values())
+        staging_folders: dict[str, Path | None] = {}
+        for member_ref, target_key in target_installed_mod_key_by_ref.items():
+            target_record = _mapping(target_game_mods.get(target_key))
+            if target_record and target_keys.count(target_key) == 1:
+                staging_folders[member_ref] = resolve_vortex_mod_staging_folder(
+                    state, root, target_game,
+                    target_record.get("installationPath") or _mapping(target_record.get("attributes")).get("installationPath"),
+                )
+        conflict_order, read_refs = _mo2_file_conflict_order(
+            selected_source_profile_entries, staging_folders, logger, suppressed_pairs=explicit_pairs,
+            progress_callback=report_progress, cancel_check=cancel_check,
+        )
+        # The package knows the conflicts of mods that are not installed yet.
+        active_member_refs = {
+            str(item.get("modRef") or "") for item in selected_source_profile_entries if item.get("enabled") is True
+        }
+        saved_order = collection_info.get("mo2FileConflictOrder")
+        for pair in saved_order if isinstance(saved_order, list) else []:
+            winner_ref = str(_mapping(pair).get("winnerRef") or "")
+            loser_ref = str(_mapping(pair).get("loserRef") or "")
+            if (winner_ref != loser_ref and {winner_ref, loser_ref} <= active_member_refs
+                    and not {winner_ref, loser_ref} <= read_refs
+                    and frozenset((winner_ref, loser_ref)) not in explicit_pairs):
+                conflict_order.append((winner_ref, loser_ref, 0))
+        for winner_ref, loser_ref, shared_files in conflict_order:
+            portable_winner = _portable_profile_member_reference(winner_ref)
+            portable_loser = _portable_profile_member_reference(loser_ref)
+            if (not {winner_ref, loser_ref} <= set(target_installed_mod_key_by_ref)
+                    and (portable_winner is None or portable_loser is None)):
+                continue  # Vortex could not find the missing mod by such a rule.
+            profile_scoped_relationships.append({
+                "type": "after",
+                "variant": 2,
+                "sourceModRef": winner_ref,
+                "targetModRef": loser_ref,
+                "origin": "mo2-priority-file-conflict",
+                "portableSourceReference": portable_winner,
+                "portableTargetReference": portable_loser,
+                "evidence": {"sharedPathCount": shared_files},
+                "sourceRule": {
+                    "type": "after", "source": portable_winner or {}, "reference": portable_loser or {},
+                },
+            })
     profile_scoped_order_rule_count = sum(
         1 for item in profile_scoped_relationships
         if str(item.get("type") or "").casefold() in order_rule_types
@@ -9106,6 +9335,13 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                         "type": relationship["type"], "sourceModRef": source_key, "targetModRef": target_key,
                     })
                 continue
+            if str(relationship.get("targetModRef") or "") not in native_collection_mods_by_ref:
+                # The source profile still has rules for mods, or for old versions of mods, that
+                # are not in this Collection. Nothing would ever install them through it.
+                native_mod_rule_external.append(
+                    f"{relationship.get('origin')} ({relationship.get('type')}): the other mod is neither in the Collection nor installed"
+                )
+                continue
             if not isinstance(portable_source, dict) or not isinstance(portable_target, dict):
                 native_mod_rule_unresolved.append(
                     f"{relationship.get('origin')} ({relationship.get('type')}): a mod is not installed and has no portable reference"
@@ -9160,11 +9396,6 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         native_order_rule_removed = global_order_result["replaced"]
         native_order_rule_cycle_skipped = len(global_order_result["skippedConflicts"])
         order_warning = global_order_rule_warning(global_order_result)
-        if deferred_global_order_rules:
-            order_warning = (order_warning + " " if order_warning else "") + (
-                f"{len(deferred_global_order_rules)} order rule(s) refer to mods that are not installed yet. "
-                "They are stored in the Collection; Vortex applies them globally when it installs the Collection."
-            )
         if profile_scoped_order_rule_count:
             order_warning = (order_warning + " " if order_warning else "") + (
                 f"{profile_scoped_order_rule_count} rule(s) for single files were only stored in the profile and are not enforced by Vortex."
@@ -9510,7 +9741,21 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
     # Vortex's ICollection schema uses info/mods/modRules; collection-level
     # before/after rules are portable descriptors, not target-local mod IDs.
     native_collection_document["modRules"] = deepcopy(native_collection_rules_for_record)
+    safe_collection_document = sanitize_collection_value(native_collection_document)
+    for safe_mod, member in zip(safe_collection_document["mods"], native_collection_document["mods"]):
+        if member.get("author"):
+            # The public mod author; only the Collection owner stays anonymous.
+            safe_mod["author"] = member["author"]
 
+    members_without_data = [
+        str(mods_by_id[ref].get("name") or ref)
+        for ref, (_archive_id, download, _record) in target_by_mod_ref.items()
+        if ref not in bundle_folder_names_by_ref and mods_by_id[ref].get("modType") != "game-file"
+        and not _member_has_usable_data(
+            mods_by_id[ref], target_installed_mod_record_by_ref.get(ref), _mapping(download),
+            _mapping(_mapping(native_collection_mods_by_ref.get(ref)).get("source")),
+            state=state, root=root, game=target_game, download_root=download_root)
+    ]
     logger.info(
         "Collection member resolution: installed_mod_links=%d sidecar_bundle_members=%d portable_only_members=%d; new collection initial_state=disabled",
         len(target_installed_mod_key_by_ref), len(bundle_folder_names_by_ref),
@@ -9547,15 +9792,13 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             },
         },
     }
-    # Vortex downloads missing members only for a Collection that has an archive
-    # and is not in the Workshop. A complete one stays editable in the Workshop.
-    from .vortex_direct import _resolve_vortex_download_root, _vortex_archive_id
-    download_root = _resolve_vortex_download_root(state, root, logger)
+    # Create it like a Collection that Vortex downloaded itself: it belongs to an
+    # archive and is not in the Workshop. Vortex offers "Resume" only for these.
     download_folder = download_root / target_game if download_root is not None else None
     replaced_archives = own_archives(target_downloads, existing_collection_id)
     downloadable_members = members_for_vortex(new_rules)
     collection_archive_id = ""
-    if downloadable_members and download_folder is not None:
+    if download_folder is not None:
         collection_archive_id = _vortex_archive_id({str(key) for key in target_downloads})
         new_record["archiveId"] = collection_archive_id
         new_record["attributes"]["editable"] = False
@@ -9608,8 +9851,6 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         selected_mod_state_patch[new_collection_id] = {"enabled": False}
 
     expected_profile_relationship_feature: dict[str, Any] | None = None
-    expected_removed_profile_relationship_features: dict[str, Any] = {}
-    profile_scoped_relationship_delete_prefixes: list[str] = []
     if profile_scoped_rule_storage:
         profile_record_cursor: Any = profiles_root
         for part in profile_location:
@@ -9626,56 +9867,47 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
         if isinstance(selected_features_patch, dict):
             selected_features_patch["mmtProfileRelationships"] = deepcopy(expected_profile_relationship_feature)
 
-        # If the user chose a new target profile after installation, remove
-        # this Collection's temporary pre-install relationship payload from the
-        # originally selected profile. Other Collection entries are retained.
-        for cleanup_profile_id in sorted({
-            str(value).strip() for value in (profile_scoped_relationship_cleanup_profile_ids or [])
-            if str(value).strip() and str(value).strip() != str(profile_id)
-        }):
-            cleanup_location = _find_profile_location(profiles_root, cleanup_profile_id, target_game)
-            if not cleanup_location:
-                raise CollectionTransferError(
-                    f"Cannot remove temporary profile-scoped Collection rules from unknown profile '{cleanup_profile_id}'."
-                )
-            cleanup_cursor: Any = profiles_root
-            for part in cleanup_location:
-                cleanup_cursor = _mapping(cleanup_cursor).get(part)
-            cleanup_record = _mapping(cleanup_cursor)
-            cleanup_features = _mapping(cleanup_record.get("features"))
-            existing_feature = _mapping(cleanup_features.get("mmtProfileRelationships"))
-            existing_collections = _mapping(existing_feature.get("collections"))
-            had_collection_relationships = new_collection_id in existing_collections
-            existing_collections.pop(new_collection_id, None)
-            if had_collection_relationships:
-                profile_path = "###".join(("persistent", "profiles", *cleanup_location, "features", "mmtProfileRelationships"))
-                if existing_collections:
-                    profile_scoped_relationship_delete_prefixes.append(
-                        profile_path + "###collections###" + new_collection_id
-                    )
-                else:
-                    profile_scoped_relationship_delete_prefixes.append(profile_path)
-            if existing_collections:
-                cleaned_feature = deepcopy(existing_feature)
-                cleaned_feature["collections"] = existing_collections
-                expected_removed_profile_relationship_features[cleanup_profile_id] = sanitize_collection_value(cleaned_feature)
-            else:
-                expected_removed_profile_relationship_features[cleanup_profile_id] = None
-            cleanup_patch_cursor = ensure_profile_patch_cursor(tuple(cleanup_location))
-            cleanup_patch_features = cleanup_patch_cursor.setdefault("features", {})
-            if isinstance(cleanup_patch_features, dict):
-                if expected_removed_profile_relationship_features[cleanup_profile_id] is None:
-                    cleanup_patch_features.pop("mmtProfileRelationships", None)
-                else:
-                    cleanup_patch_features["mmtProfileRelationships"] = deepcopy(
-                        expected_removed_profile_relationship_features[cleanup_profile_id]
-                    )
-
     mods_patch = {new_collection_id: new_record}
     for mod_key, update in native_mod_rule_updates.items():
         mods_patch[mod_key] = {"rules": update["rules"]}
     patch = {"persistent": {"mods": {target_game: mods_patch}, "profiles": profile_patch}}
-    overwrite_delete_prefixes: list[str] = list(profile_scoped_relationship_delete_prefixes)
+    # For a member that is only downloaded, Vortex reads author and uploader from the download.
+    credited_downloads: dict[str, Any] = {}
+    for member_ref, (archive_id, download, record) in target_by_mod_ref.items():
+        if not archive_id or member_ref in target_installed_mod_key_by_ref or archive_id in replaced_archives:
+            continue
+        credits = missing_nexus_credits(
+            download, member_credits(record, member_ref), _mapping(record.get("identifiers")).get("nexusModId"))
+        if credits:
+            credited_downloads[archive_id] = {"modInfo": {"nexus": {"modInfo": credits}}}
+    # Vortex finds a downloaded member by its Nexus file, even if MMT did not match its name and size.
+    open_member_by_file = {
+        (str(ids.get("nexusModId")), str(ids.get("nexusFileId"))): (member_ref, record)
+        for member_ref, record in mods_by_id.items() if member_ref not in target_installed_mod_key_by_ref
+        for ids in [_mapping(record.get("identifiers"))] if ids.get("nexusModId") and ids.get("nexusFileId")
+    }
+    for archive_id, download in target_downloads.items():
+        if archive_id in credited_downloads or archive_id in replaced_archives:
+            continue
+        info = _mapping(_mapping(download).get("modInfo"))
+        ids = _mapping(_mapping(info.get("nexus")).get("ids"))
+        member_ref, record = open_member_by_file.get((str(ids.get("modId")), str(ids.get("fileId"))), ("", {}))
+        games = download.get("game") if isinstance(download.get("game"), list) else [download.get("game")]
+        domain = _mapping(info.get("meta")).get("domainName")
+        if not member_ref or target_game not in games or (
+                domain and str(domain).casefold() != str(member_domain(record, manifest_domain)).casefold()):
+            continue
+        credits = missing_nexus_credits(download, member_credits(record, member_ref), ids.get("modId"))
+        if credits:
+            credited_downloads[archive_id] = {"modInfo": {"nexus": {"modInfo": credits}}}
+    if credited_downloads:
+        logger.info("Author/uploader added to Vortex downloads from local data: downloads=%d", len(credited_downloads))
+    for archive_id, file_md5 in calculated_hashes.items():
+        if archive_id not in replaced_archives:
+            credited_downloads.setdefault(archive_id, {})["fileMD5"] = file_md5
+    if credited_downloads:
+        patch["persistent"]["downloads"] = {"files": credited_downloads}
+    overwrite_delete_prefixes: list[str] = []
     if existing_collection_id:
         # Replace the complete old record atomically, but retain its key and all
         # existing profile associations (which the patch above disables).
@@ -9784,7 +10016,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             bundled_count += 1
         collection_json_path = staging_folder / "collection.json"
         collection_json_path.write_text(
-            json.dumps(sanitize_collection_value(native_collection_document), ensure_ascii=False, indent=2),
+            json.dumps(safe_collection_document, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         if is_wabbajack_native_collection:
@@ -9827,7 +10059,7 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             collection_archive, download_row = write_collection_archive(
                 staging_folder, download_folder, collection_archive_id, new_collection_id, name, target_game,
                 logger, cancel_check)
-            patch["persistent"]["downloads"] = {"files": {collection_archive_id: download_row}}
+            patch["persistent"].setdefault("downloads", {"files": {}})["files"][collection_archive_id] = download_row
         report_progress(0, 1, "Writing native Vortex Collection metadata", "database")
         database_write_attempted = True
         if overwrite_delete_prefixes:
@@ -9898,19 +10130,6 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
                 raise CollectionTransferError(
                     "Vortex read-back verification failed: global-scope native Collection modRules were unexpectedly written."
                 )
-            verify_profiles_root = _mapping(_mapping(verified.get("persistent")).get("profiles"))
-            for cleanup_profile_id, expected_feature in expected_removed_profile_relationship_features.items():
-                cleanup_location = _find_profile_location(verify_profiles_root, cleanup_profile_id, target_game)
-                cleanup_verify_cursor: Any = verify_profiles_root
-                if cleanup_location:
-                    for part in cleanup_location:
-                        cleanup_verify_cursor = _mapping(cleanup_verify_cursor).get(part)
-                actual_feature = _mapping(_mapping(cleanup_verify_cursor).get("features")).get("mmtProfileRelationships")
-                if sanitize_collection_value(actual_feature) != expected_feature:
-                    raise CollectionTransferError(
-                        "Vortex read-back verification failed: temporary Collection relationship data was not removed "
-                        f"from previous profile '{cleanup_profile_id}'."
-                    )
         if is_wabbajack_native_collection:
             actual_rule_fingerprints: dict[str, str] = {}
             duplicate_actual_keys: list[str] = []
@@ -10047,26 +10266,37 @@ def create_vortex_collection_from_bundle(bundle_path: str | Path, user_data: str
             )
         raise
     remove_archives(download_folder, list(replaced_archives.values()), logger)
-    if collection_archive_id:
+    if collection_archive_id and downloadable_members:
         logger.info(
-            "Vortex can download %d missing Collection member(s): Vortex > Collections > %s > Resume", downloadable_members, name)
+            "Vortex can download %d missing Collection member(s): Vortex > Collections > %s > Resume", downloadable_members, name,
+            extra=user_note("vortex_collection_download_notice", count=downloadable_members))
     if preserved_staging_container is not None:
         try:
             shutil.rmtree(preserved_staging_container)
             logger.info("Removed preserved old Collection staging data after verified overwrite: %s", preserved_staging_container)
         except OSError:
-            logger.warning(
+            logger.info(
                 "New Collection is verified, but old Collection staging data could not be cleaned up: %s",
                 preserved_staging_container,
+                extra=user_note("user_note_old_folder", [preserved_staging_container.name]),
             )
     if rollback_temp_dir is not None:
         shutil.rmtree(rollback_temp_dir, ignore_errors=True)
+    from .vortex_staging_marker import mark_staging_folder
+    mark_staging_folder(verified, verify_mods, staging_root, target_game, logger)
     report_progress(1, 1, "Vortex Collection verified", "complete")
     effective_order_rule_seen = (
         order_rule_total if profile_scoped_rule_storage else native_order_rule_seen
     )
     if profile_rule_enforcement.get("profileOrderEnforcementNotice"):
-        logger.info("%s", profile_rule_enforcement["profileOrderEnforcementNotice"])
+        logger.info("%s", profile_rule_enforcement["profileOrderEnforcementNotice"], extra=user_note("user_note_rules_global"))
+    if members_without_data:
+        logger.info(
+            "Collection members without installed files, archive file or download information: %d", len(members_without_data),
+            extra={**user_note("user_note_collection_data_missing", members_without_data), **mod_issue_group_extra(
+                "Collection mods without usable data", members_without_data,
+                issue="Neither installed mod files, an archive file nor download information (website or Nexus file ID) is available.",
+                details="Install these mods yourself and import the Collection again.")})
     if profile_rule_enforcement.get("profileOrderEnforcementWarning"):
         logger.warning("%s", profile_rule_enforcement["profileOrderEnforcementWarning"])
     logger.info("Vortex Collection created and verified: id=%s membership_rules=%d native_mod_rules=%d before_after_seen=%d before_after_applied=%d before_after_already_present=%d before_after_cycle_skipped=%d before_after_unresolved=%d profile=%s database_rows=%d",
@@ -10160,7 +10390,8 @@ def import_bundle_to_vortex_profile(bundle_path: str | Path, user_data: str | Pa
                                     db_factory: Callable[..., Any] | None = None,
                                     progress_callback: Callable[[int, int, str, str], None] | None = None,
                                     cancel_check: Callable[[], None] | None = None,
-                                    temporary_parent: str | Path | None = None) -> dict[str, Any]:
+                                    temporary_parent: str | Path | None = None,
+                                    download_folders: list[str | Path] | tuple[str | Path, ...] = ()) -> dict[str, Any]:
     """Create a native Vortex profile from the current Profile Data JSON format.
 
     When the optional sidecar is selected, its installed mod folders are safely
@@ -10198,7 +10429,7 @@ def import_bundle_to_vortex_profile(bundle_path: str | Path, user_data: str | Pa
             extracted = extract_collection_mod_files_archive(
                 bundle, selected_sidecar, source_instance, logger,
                 progress_callback=progress_callback, cancel_check=cancel_check,
-                include_mod_refs=needed_mod_refs,
+                include_mod_refs=needed_mod_refs, download_folders=download_folders,
             )
         # The extraction needs an empty folder, so these are created after it.
         for folder in ("mods", "profiles"):
@@ -10208,6 +10439,7 @@ def import_bundle_to_vortex_profile(bundle_path: str | Path, user_data: str | Pa
             bundle, source_instance, root, name, game_id, logger,
             bundle_data=bundle_with_mod_folders(bundle, extracted) if extracted else None,
             include_mod_files=include_mod_files,
+            move_source_files=extracted is not None,
             db_factory=db_factory,
             progress_callback=progress_callback,
             selection=selection,
@@ -10228,8 +10460,8 @@ def import_bundle_to_vortex_profile(bundle_path: str | Path, user_data: str | Pa
             required_managers=("Vortex",),
             cancel_check=cancel_check,
         )
-    # Do not mask the pending queue operation: the Collection worker must run
-    # Vortex's native installer and complete the post-install metadata pass.
+    # Do not mask the pending queue operation: the Collection worker must
+    # install the archives and complete the post-install metadata pass.
     if result.get("operation") != "vortex_archive_installation_pending":
         result["operation"] = "collection_bundle_to_vortex_profile"
     else:

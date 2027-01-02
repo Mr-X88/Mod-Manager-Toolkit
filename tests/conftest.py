@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import socket
 import subprocess
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -38,6 +40,40 @@ def _never_start_the_installed_vortex():
     subprocess.Popen.__init__ = guarded
     yield
     subprocess.Popen.__init__ = original
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_internet():
+    """The result of a test must not depend on a website."""
+    original = socket.getaddrinfo
+
+    def local_only(host, *args, **options):
+        if host not in (None, "", "localhost", "127.0.0.1", "::1"):
+            raise OSError("no network in tests")
+        return original(host, *args, **options)
+
+    socket.getaddrinfo = local_only
+    yield
+    socket.getaddrinfo = original
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _start_tk_again_after_a_random_failure():
+    """Tcl sometimes does not start on Windows. The tests of a window would then be skipped without need."""
+    import tkinter
+    original = tkinter.Tk.__init__
+
+    def patient(self, *args, **options):
+        for _attempt in range(4):
+            try:
+                return original(self, *args, **options)
+            except tkinter.TclError:
+                time.sleep(0.2)
+        return original(self, *args, **options)
+
+    tkinter.Tk.__init__ = patient
+    yield
+    tkinter.Tk.__init__ = original
 
 
 @pytest.fixture(autouse=True)

@@ -185,22 +185,28 @@ class _ReadAhead:
                 self._active -= 1
 
 
+def read_ahead(paths: Iterable[Path], logger: logging.Logger) -> _ReadAhead:
+    """Read the installers of these archives in the background."""
+    from .fomod_reconstruction import read_fomod_module_config_identity
+
+    reader = _ReadAhead(list(dict.fromkeys(map(Path, paths))), read_fomod_module_config_identity, logger)
+    reader.start()
+    return reader
+
+
 def reading_ahead(items: Iterable[Item], archive_of: Callable[[Item], Path | None],
                   logger: logging.Logger) -> Iterator[Item]:
     """Yield the items unchanged while the installers of their archives are read ahead."""
-    from .fomod_reconstruction import read_fomod_module_config_identity
-
     items = list(items)
-    paths: dict[Path, None] = {}
+    paths: list[Path] = []
     for item in items:
         try:
             path = archive_of(item)
         except (OSError, RuntimeError, ValueError):
             continue
         if path is not None:
-            paths[Path(path)] = None
-    reader = _ReadAhead(list(paths), read_fomod_module_config_identity, logger)
-    reader.start()
+            paths.append(path)
+    reader = read_ahead(paths, logger)
     try:
         yield from items
     finally:

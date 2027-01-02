@@ -19,6 +19,7 @@ dependencies = []
 
 [project.optional-dependencies]
 direct-vortex = ["plyvel-next>=2.1.2; python_version >= '3.12'"]
+test = ["pytest>=8"]
 
 [project.scripts]
 mmt = "mo2_vortex_bridge.cli:main"
@@ -37,7 +38,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-mo2_vortex_bridge = ["data/*.json", "data/mo2_plugin/MVTBArchiveInstaller/*.py", "data/vortex_plugin/mvtb-archive-installer/*.json", "data/vortex_plugin/mvtb-archive-installer/*.js"]
+mo2_vortex_bridge = ["data/*.json", "data/*.ico"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mo2_vortex_bridge.version.APP_VERSION"}

@@ -160,10 +160,10 @@ class CompleteTransferTests(unittest.TestCase):
         self.assertFalse([text for text in texts if "Source MO2 mod folder" in text or "version mismatch" in text])
         panel = CollectionTransferPanel.__new__(CollectionTransferPanel)
         panel._t = lambda key, **_values: {
-            "import_complete_message": "{location}|{details}|{logs}",
+            "collection_target": "Target:",
             "import_mo2_complete_details": "{matched}/{unmatched}"}[key]
-        text = panel._format_profile_result({"destination": "Vortex Profile", **result}, "LOGS")
-        self.assertTrue(text.startswith("Vortex – From JSON|2/1\n- Absent Mod"), text)
+        text = panel._format_profile_result({"destination": "Vortex Profile", **result})
+        self.assertTrue(text.startswith("Target: Vortex – From JSON\n2/1\n- Absent Mod"), text)
 
     def test_archive_installer_lists_every_mod_that_vortex_does_not_have(self):
         self._transfer(10, 20, "TP_First")

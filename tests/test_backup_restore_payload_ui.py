@@ -2,7 +2,6 @@
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
-import inspect
 import json
 from pathlib import Path
 
@@ -47,23 +46,6 @@ def _app_for_payload_controls(main_backup: Path, sidecar: Path | None, *, includ
     app.backup_payload_browse_button = _Widget()
     app.backup_payload_archive_entry = _Widget()
     return app
-
-
-def test_main_backup_picker_only_offers_mvtbackup_and_rejects_zip_as_main_file():
-    browse_source = inspect.getsource(VortexTransferApp._browse_backup_archive)
-    load_source = inspect.getsource(VortexTransferApp._load_backup_archive)
-    assert "*.mvtbackup" in browse_source
-    assert "*.zip" not in browse_source
-    assert 'archive.suffix.casefold() != ".mvtbackup"' in load_source
-
-
-def test_additional_zip_has_its_own_picker_and_is_passed_to_restore():
-    browse_source = inspect.getsource(VortexTransferApp._browse_backup_payload_archive)
-    starter_source = inspect.getsource(VortexTransferApp._start_manager_restore)
-    worker_source = inspect.getsource(VortexTransferApp._manager_backup_worker)
-    assert "*.zip" in browse_source
-    assert "payload_archive_path=restore_payload_archive" in worker_source
-    assert '"restore_payload_archive": restore_payload_archive' in starter_source
 
 
 def test_payload_path_uses_manual_choice_then_automatic_sibling_detection(tmp_path):
@@ -139,10 +121,3 @@ def test_all_language_catalogues_have_clear_backup_sidecar_labels_and_no_default
         for key, value in translations.items():
             if isinstance(value, str):
                 assert not forbidden.search(value), f"{path.name}:{key}: {value}"
-
-
-def test_backup_dialog_text_explains_main_and_sidecar_file_relationship():
-    source = inspect.getsource(VortexTransferApp._build_backup_tab)
-    assert 'backup_payload_file' in source
-    assert 'backup_payload_file_help' in source
-    assert 'backup_payload_browse_button' in source

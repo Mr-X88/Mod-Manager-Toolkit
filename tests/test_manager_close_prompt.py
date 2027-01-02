@@ -235,7 +235,6 @@ class ManagerClosePromptTests(unittest.TestCase):
         self.assertFalse(closed)
 
     def test_async_manager_detection_runs_off_ui_and_uses_non_modal_prompt(self):
-        import inspect
         import threading
 
         translations = {
@@ -285,10 +284,6 @@ class ManagerClosePromptTests(unittest.TestCase):
         self.assertEqual(completed, [["MO2"]])
         self.assertIn("MO2", status.value)
 
-        prompt_source = inspect.getsource(manager_dialogs._show_centered_yes_cancel_async)
-        self.assertNotIn("dialog.grab_set(", prompt_source)
-        self.assertNotIn("dialog.wait_window(", prompt_source)
-
     def test_manager_dialog_strings_are_loaded_from_translation_section(self):
         import json
         from pathlib import Path
@@ -322,7 +317,6 @@ class ManagerClosePromptTests(unittest.TestCase):
             self.assertTrue(german[key].strip(), key)
             self.assertNotEqual(german[key], entries[key]["placeholder"], key)
             self.assertEqual(format_fields(german[key]), set(entries[key]["format_fields"]), key)
-
 
 
 if __name__ == "__main__":

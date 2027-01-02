@@ -556,7 +556,7 @@ def build_transfer_result_notices(
          "Queued archive placeholders created: {count}", "Queued Vortex archive placeholders: {count}"),
         ("archiveFilesMissingOrUnverified", "info", "import_notice_archives_unverified_title",
          "Archives missing or not verified: {count}", "Archives missing or not verified: {count}"),
-        ("archiveDownloadRowsInvalid", "warning", "import_notice_invalid_download_rows_title",
+        ("archiveDownloadRowsInvalid", "info", "import_notice_invalid_download_rows_title",
          "Existing incomplete/invalid download records handled: {count}",
          "Existing incomplete/invalid download records handled: {count}"),
     )

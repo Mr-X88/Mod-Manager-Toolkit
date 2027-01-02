@@ -276,8 +276,8 @@ def _importer(setup, monkeypatch, external, window=False):
     base = "mo2_vortex_bridge."
     monkeypatch.setattr(base + "vortex_direct.ensure_mod_managers_closed", lambda **_kwargs: None)
     monkeypatch.setattr(base + "backup_manager.new_pre_transfer_backup_path", lambda _name: setup.root / "b.mvtbackup")
-    monkeypatch.setattr(base + "mo2_archive_installer.launch_mo2_archive_queue",
-                        lambda *_a, **_k: pytest.fail("MMT installs the mods itself"))
+    monkeypatch.setattr(base + "archive_installer.install_archives",
+                        lambda *_a, **_k: pytest.fail("the files come from the installed list"))
 
     monkeypatch.setattr(wabbajack, "run_official_installer",
                         lambda *_a, **_k: pytest.fail("MMT installs the list without Wabbajack"))
@@ -413,8 +413,8 @@ def test_vortex_profile_gets_the_mod_files_like_a_profile_transfer(tmp_path, mon
     monkeypatch.setattr(collection_gui, "load_collection_state", lambda *_a, **_k: ({}, tmp_path, ""))
     monkeypatch.setattr(collection_gui, "load_vortex_leveldb_state", lambda *_a, **_k: {})
     monkeypatch.setattr(collection_gui, "vortex_profile_management_enabled", lambda _state: True)
-    monkeypatch.setattr(base + "vortex_archive_installer.launch_vortex_archive_queue",
-                        lambda *_a, **_k: pytest.fail("Vortex is not opened"))
+    monkeypatch.setattr(base + "archive_installer.install_archives",
+                        lambda *_a, **_k: pytest.fail("no archive is installed here"))
     monkeypatch.setattr(base + "backup_manager.new_pre_transfer_backup_path", lambda _name: tmp_path / "b")
     monkeypatch.setattr(base + "vortex_direct.ensure_mod_managers_closed", lambda **_kwargs: None)
     panel = CollectionTransferPanel.__new__(CollectionTransferPanel)
@@ -1110,19 +1110,17 @@ def test_exported_json_brings_the_choices_to_the_import(setup, monkeypatch) -> N
             context, exported["output"], "mo2", str(setup.target), profile, "", False, ROWS, True,
             {**collection_gui.DEFAULT_SELECTION, "mvtb_archive_file_installer": installer})
     run("Metadata", False)
-    assert '"plugins":["Low"]' in (setup.target / "mods" / "Same" / "meta.ini").read_text(encoding="utf-8")
-    assert '"plugins":["Low"]' not in (setup.target / "mods" / "Different" / "meta.ini").read_text(encoding="utf-8")
+    assert r'\"plugins\":[\"Low\"]' in (setup.target / "mods" / "Same" / "meta.ini").read_text(encoding="utf-8")
+    assert r'\"plugins\":[\"Low\"]' not in (setup.target / "mods" / "Different" / "meta.ini").read_text(encoding="utf-8")
 
-    def stop(*_args, **_kwargs):
-        raise RuntimeError("MO2 would start")
-    monkeypatch.setattr(base + "mo2_archive_installer.launch_mo2_archive_queue", stop)
-    with pytest.raises(RuntimeError, match="MO2 would start"):
-        run("Archives", True)
     jobs = {}
-    for path in setup.target.rglob("*.json"):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        for job in data.get("jobs", []) if isinstance(data, dict) else []:
-            jobs[job["modName"].split(" [FOMOD-")[0]] = (job["modName"], job["fomod"])
+
+    def stop(queued, *_args, **_kwargs):
+        jobs.update({job["modName"].split(" [FOMOD-")[0]: (job["modName"], job["fomod"]) for job in queued})
+        raise RuntimeError("stop before the installation")
+    monkeypatch.setattr(base + "archive_installer.install_archives", stop)
+    with pytest.raises(RuntimeError, match="stop before the installation"):
+        run("Archives", True)
     assert "Same" not in jobs, "already installed with these choices"
     assert jobs["Different"][0].startswith("Different [FOMOD-"), "a second variant"
     for name in ("Different", "Absent"):
@@ -1203,13 +1201,13 @@ def test_exported_json_has_the_real_versions_and_finds_mixed_mods(setup, monkeyp
         dict(collection_gui.DEFAULT_SELECTION))
     assert result["mo2Result"]["unmatchedMods"] == []
     panel._t = lambda key, **_values: {
-        "import_complete_message": "{location}|{details}|{logs}",
+        "collection_target": "Target:",
         "import_mo2_complete_details": "{matched}/{unmatched}"}[key]
-    text = panel._format_profile_result(result, "LOGS")
-    assert text.startswith(f"{result['mo2Result']['targetProfile']}|3/0") and text.endswith("|LOGS")
+    text = panel._format_profile_result(result)
+    assert text.startswith("Target: New\n3/0")
     assert "modRef" not in text and len(text) < 1000, "the raw result belongs in the log"
     many = {"mo2Result": {**result["mo2Result"], "unmatchedMods": [{"name": f"Mod {n}"} for n in range(40)]}}
-    assert panel._format_profile_result(many, "LOGS").count("\n- ") == 16
+    assert panel._format_profile_result(many).count("\n- ") == 16
     enabled = [line for line in (setup.target / "profiles" / "New" / "modlist.txt").read_text(
         encoding="utf-8").splitlines() if line.startswith("+")]
     assert enabled == ["+Notes", "+My Plain", "+Wrapped"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import zipfile
 import os
 import subprocess
 import sys
@@ -283,12 +284,15 @@ class VortexDatabaseTests(ServerTestCase):
         marked = [rule for rule in self.rules() if (rule.get("extra") or {}).get("mmtOrigin")]
         self.assertEqual([rule["type"] for rule in marked], ["after"], text)
 
-    def make_collection(self) -> Path:
+    def make_collection(self, suffix=".7z", size=None, categories=()) -> Path:
         manifest = _manifest_base(GAME, GAME, "mo2", "Test Profile", "test")
         manifest["mods"] = [{
             "id": f"mod-{index}", "name": name, "version": "1.0",
-            "archive": {"fileName": f"{name}-{100 + index}.7z", "format": "7z"},
+            "archive": {"fileName": f"{name}-{100 + index}{suffix}", "format": suffix[1:], "sizeBytes": size},
             "identifiers": {"nexusModId": 100 + index, "nexusFileId": 1000 + index, "other": {}},
+            "source": {"kind": "nexus"},
+            "categories": [{"id": categories[index], "name": None}] if categories else [],
+            "metadata": {"author": f"Author {index}", "uploader": f"Uploader {index}"},
             "extensions": {"vortex": {"vortexModKey": f"mod-{index}", "modRules": [
                 {"type": "before", "reference": {"id": "mod-1", "idHint": "mod-1"}}] if index == 0 else []}},
         } for index, name in enumerate(("Core Mod", "Patch Mod"))]
@@ -316,6 +320,119 @@ class VortexDatabaseTests(ServerTestCase):
         self.assertIn("Status: cancelled", text, "an existing Collection must not be replaced silently")
         text, _failed = self.client.run(**arguments, overwrite=True)
         self.assertRegex(text, r"Status: (success|completed_with_warnings)")
+
+    def test_members_that_are_not_installed_show_their_version_and_credits(self):
+        """Vortex reads versionMatch of a downloaded member and ``extra`` of a missing one."""
+        download = "persistent###downloads###files###dl"
+        self.make_vortex(**{
+            f"{download}###state": "finished", f"{download}###game": [GAME], f"{download}###size": 4,
+            f"{download}###localPath": "Core Mod-100.7z", f"{download}###fileMD5": "a" * 32,
+            f"{download}###modInfo###source": "nexus",
+            f"{download}###modInfo###meta###fileVersion": "1.0",
+            f"{download}###modInfo###meta###fileName": "Core Mod-100.7z",
+            f"{download}###modInfo###meta###logicalFileName": "Core Mod",
+            f"{download}###modInfo###meta###details###modId": "100",
+            f"{download}###modInfo###meta###details###fileId": "1000",
+            f"{download}###modInfo###nexus###ids###modId": 100,
+            f"{download}###modInfo###nexus###ids###fileId": 1000,
+            # Vortex named this archive differently, but it is the file of the second member.
+            f"{download}2###state": "finished", f"{download}2###game": [GAME], f"{download}2###size": 9,
+            f"{download}2###localPath": "Patch 101 1.0 2026-09-24.7z",
+            f"{download}2###modInfo###nexus###ids###modId": 101,
+            f"{download}2###modInfo###nexus###ids###fileId": 1001,
+            # Another file of the same mod page; Vortex has read its uploader from Nexus.
+            f"{download}3###state": "finished", f"{download}3###game": [GAME], f"{download}3###size": 8,
+            f"{download}3###localPath": "Patch old.7z",
+            f"{download}3###modInfo###nexus###ids###modId": 101,
+            f"{download}3###modInfo###nexus###ids###fileId": 7,
+            f"{download}3###modInfo###nexus###modInfo###uploaded_by": "Uploader 1",
+            f"{download}3###modInfo###nexus###modInfo###user###name": "Uploader 1",
+            f"{download}3###modInfo###nexus###modInfo###user###member_id": 55,
+            f"persistent###categories###{GAME}###26###name": "Body",
+            f"persistent###categories###{GAME}###26###order": 0,
+        })
+        downloads = self.root / "vortex" / "downloads" / GAME
+        downloads.mkdir(parents=True)
+        (downloads / "Core Mod-100.7z").write_bytes(b"data")
+        # The ID forms of older exports: a known one and an unknown one.
+        self.make_collection(size=4, categories=(26, "77,1704"))
+        text, failed = self.client.run(operation="collection_import", source="collection.json", target="vortex",
+                                       target_profile="First", collection_name="Mine")
+        self.assertFalse(failed, text)
+        rules = [rule for rule in self.rules() if rule["type"] == "requires"]
+        self.assertEqual([rule["reference"].get("archiveId") for rule in rules], ["dl", None], rules)
+        for index, rule in enumerate(rules):
+            self.assertEqual(
+                {key: rule["reference"]["repo"][key] for key in ("repository", "gameId", "modId", "fileId")},
+                {"repository": "nexus", "gameId": ("skyrimspecialedition", GAME)[index], "modId": str(100 + index),
+                 "fileId": str(1000 + index)}, "without the game Vortex checks dependencies forever")
+            self.assertEqual(rule["reference"]["versionMatch"], "1.0", "the version as the source wrote it")
+            self.assertEqual({key: rule["extra"][key] for key in ("author", "uploader", "version")},
+                             {"author": f"Author {index}", "uploader": f"Uploader {index}", "version": "1.0"})
+        document = json.loads(next((self.root / "vortex" / GAME / "mods").glob("*/collection.json")).read_text("utf-8"))
+        self.assertEqual([mod["author"] for mod in document["mods"]], ["Author 0", "Author 1"])
+        self.assertEqual([mod["details"] for mod in document["mods"]],
+                         [{"type": "", "category": "Body"}, {"type": ""}])
+        self.assertEqual([rule["extra"].get("category") for rule in rules], ["Body", None])
+        self.assertFalse([rule for rule in rules if "type" in rule["extra"]])
+        database = self.database()
+        try:
+            rows = {key.decode(): json.loads(value) for key, value in database.iterator()}
+        finally:
+            database.close()
+        shown = f"{download}###modInfo###nexus###modInfo"
+        self.assertEqual([rows.get(f"{shown}###{key}") for key in ("author", "uploaded_by", "user###name")],
+                         ["Author 0", "Uploader 0", "Uploader 0"])
+        self.assertNotIn(f"{shown}###user###id", rows, "no local record knows this uploader's ID")
+        self.assertEqual([rule["extra"].get("uploaderId") for rule in rules], [None, 55])
+        shown = f"{download}2###modInfo###nexus###modInfo"
+        self.assertEqual(
+            [rows.get(f"{shown}###{key}") for key in
+             ("author", "uploaded_by", "user###name", "user###id", "user###member_id", "uploaded_users_profile_url")],
+            ["Author 1", "Uploader 1", "Uploader 1", 55, 55, "https://www.nexusmods.com/users/55"])
+        self.assertNotIn(f"{download}3###modInfo###nexus###modInfo###author", rows, "not the file of a member")
+        self.assertEqual(rows[f"{download}###modInfo###nexus###ids###modId"], 100)
+        self.assertEqual(rows[f"{download}###localPath"], "Core Mod-100.7z")
+
+    def test_native_collection_installs_missing_mods_from_their_archives(self):
+        self.make_vortex()
+        source = self.make_collection(".zip")
+        downloads = self.root / "vortex" / "downloads" / GAME
+        downloads.mkdir(parents=True)
+        with zipfile.ZipFile(downloads / "Core Mod-100.zip", "w") as archive:
+            archive.writestr("Data/core.esp", b"plugin")
+        job = self.root / "job.json"
+        job.write_text(json.dumps({
+            "operation": "collection_import", "test_root": str(self.root), "source": str(source),
+            "target": str(self.root / "vortex"), "target_profile": "First", "collection_name": "Mine",
+            "downloads": str(downloads), "archive_file_installer": True, "dependencies": str(Path(self.leveldb.__file__).parent.parent)
+            if getattr(self.leveldb, "__file__", None) else str(self.root.parent / "packages"),
+        }), encoding="utf-8")
+        # A closed stdin would cancel the run.
+        with subprocess.Popen([sys.executable, "-m", "mo2_vortex_bridge.headless_run", str(job)],
+                              stdin=subprocess.PIPE) as run:
+            run.wait(180)
+        outcome = json.loads(job.with_suffix(".outcome").read_text(encoding="utf-8"))
+        self.assertEqual(outcome["status"], "completed", outcome)
+        mods = self.root / "vortex" / GAME / "mods"
+        installed = [path for path in mods.rglob("core.esp")]
+        self.assertEqual([path.read_bytes() for path in installed], [b"plugin"])
+        member = installed[0].relative_to(mods).parts[0]
+        self.assertEqual(len(list(mods.glob("*/collection.json"))), 1)
+        database = self.database()
+        try:
+            rows = {key.decode(): json.loads(value) for key, value in database.iterator()}
+        finally:
+            database.close()
+        self.assertTrue(rows[f"persistent###profiles###first###modState###{member}###enabled"])
+        self.assertEqual(rows[f"persistent###mods###{GAME}###{member}###attributes###uploader"], "Uploader 0")
+        collection = next(key.rsplit("###", 1)[0] for key, value in rows.items()
+                          if key.endswith("###type") and value == "collection")
+        members = [rule["reference"].get("id") for rule in rows[f"{collection}###rules"] if rule["type"] == "requires"]
+        self.assertEqual(members.count(member), 1)
+        self.assertEqual(len(members), 2, "the mod without an archive stays an open member")
+        manifest = json.loads(next(mods.glob("*/collection.json")).read_text(encoding="utf-8"))
+        self.assertEqual({mod["name"] for mod in manifest["mods"]}, {"Core Mod", "Patch Mod"})
 
     def test_collection_import_into_a_new_vortex_profile(self):
         self.make_vortex()

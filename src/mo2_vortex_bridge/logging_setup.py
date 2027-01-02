@@ -9,7 +9,6 @@ import uuid
 from collections import Counter
 from copy import copy
 from datetime import datetime
-from itertools import takewhile
 from pathlib import Path
 from typing import Any
 import os
@@ -17,6 +16,9 @@ import shutil
 import traceback
 
 from .privacy import redact_sensitive_text
+from .user_notifications import (
+    INCOMPLETE, USER_NOTIFICATION, USER_NOTIFICATION_NAME, UserNoteCollector, note_lines, remember_notes,
+)
 from .version import APP_VERSION, app_display_name
 
 
@@ -119,11 +121,11 @@ def _render_mod_issue_sections(groups: dict[str, dict[str, Any]]) -> list[str]:
     section, while repeated row details are shown only once where possible.
     """
     lines: list[str] = []
-    severity_order = {"CRITICAL": 0, "ERROR": 1, "WARNING": 2}
+    severity_order = {"CRITICAL": 0, "ERROR": 1, "WARNING": 2, USER_NOTIFICATION_NAME: 3}
     ordered_groups = sorted(
         groups.values(),
         key=lambda group: (
-            severity_order.get(str(group.get("severity") or "WARNING").upper(), 3),
+            severity_order.get(str(group.get("severity") or "WARNING").upper(), 4),
             str(group.get("category") or "").casefold(),
             str(group.get("issue") or "").casefold(),
         ),
@@ -181,7 +183,7 @@ class SummaryIssueHandler(logging.Handler):
     """Collect WARNING, ERROR and CRITICAL records for summary.log only."""
 
     def __init__(self) -> None:
-        super().__init__(level=logging.WARNING)
+        super().__init__(level=logging.INFO)
         self.issues: list[str] = []
         self.mod_issue_groups: dict[str, dict[str, Any]] = {}
         self._seen: set[tuple[int, str]] = set()
@@ -229,6 +231,8 @@ class SummaryIssueHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         if not self._is_problem(record):
+            if getattr(record, "mvtb_user_note", None):
+                self._collect_mod_issue_group(getattr(record, "mvtb_mod_issue_group", None), USER_NOTIFICATION_NAME)
             return
         try:
             self._collect_mod_issue_group(
@@ -272,58 +276,26 @@ class SummaryIssueHandler(logging.Handler):
             return
 
 
-NO_EFFECT_HEADING = "FOMOD options without effect found and not activated (the installed files are the same):"
-MOD_TOOLS_HEADING = "Tools added or corrected (MMTools list):"
-
-
 class FomodMethodCounter(logging.Handler):
     """Remember for every mod which reconstruction method gave the FOMOD choices."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.INFO)
         self.methods: dict[str, str] = {}
-        self.no_effect: dict[str, str] = {}
-        self.mod_tools: dict[str, str] = {}
 
     def emit(self, record: logging.LogRecord) -> None:
         entry = getattr(record, "mvtb_fomod_method", None)
         if entry:
             self.methods[entry[0]] = entry[1]
-        entry = getattr(record, "mvtb_fomod_no_effect", None)
-        if entry:
-            self.no_effect[entry[0]] = entry[1]
-        entry = getattr(record, "mvtb_mod_tool", None)
-        if entry:
-            self.mod_tools[entry[0]] = entry[1]
 
     def summary(self) -> str:
         counts = Counter(self.methods.values())
         return ", ".join(f"{name}: {counts[name]}" for name in sorted(counts, key=lambda name: (name == "not resolved", name)))
 
 
-def no_effect_notice(log_dir: str | Path, heading: str, *, limit: int = 15) -> str:
-    """Return the options without effect of a finished run for its completion window."""
-    return _summary_notice(log_dir, NO_EFFECT_HEADING, heading, limit)
-
-
-def mod_tools_notice(log_dir: str | Path, heading: str, *, limit: int = 15) -> str:
-    """Return the tools a finished run has added or corrected for its completion window."""
-    return _summary_notice(log_dir, MOD_TOOLS_HEADING, heading, limit)
-
-
-def _summary_notice(log_dir: str | Path, section: str, heading: str, limit: int) -> str:
-    try:
-        lines = (Path(log_dir) / "summary.log").read_text(encoding="utf-8", errors="replace").splitlines()
-        lines = lines[lines.index(section) + 1:]
-    except (OSError, ValueError):
-        return ""
-    found = [line.strip() for line in takewhile(lambda line: line.startswith("  - "), lines)]
-    return "\n".join([heading, *found[:limit], *(["…"] if len(found) > limit else [])])
-
-
 class RunContext:
     def __init__(self, run_id: str, run_dir: Path, logger: logging.Logger,
-                 operation: str, summary_handler: SummaryIssueHandler):
+                 operation: str, summary_handler: SummaryIssueHandler, user_notes: UserNoteCollector):
         self.run_id = run_id
         self.run_dir = run_dir
         self.logger = logger
@@ -331,6 +303,7 @@ class RunContext:
         self.summary_handler = summary_handler
         self.fomod_methods = FomodMethodCounter()
         logger.addHandler(self.fomod_methods)
+        self.user_notes = user_notes
         self.summary_data: dict[str, Any] = {}
         # Optional, operation-specific context shown directly below Operation
         # in summary.log. Values are supplied by the worker from the validated
@@ -407,6 +380,7 @@ class DeferredScanLogHandler(logging.Handler):
                 "timestamp": datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="seconds"),
                 "level": int(record.levelno),
                 "message": redact_sensitive_text(message),
+                "user_note": getattr(record, "mvtb_user_note", None),
             })
         except Exception:
             # Capturing a scan diagnostic must never interrupt source discovery.
@@ -676,6 +650,8 @@ def start_run(
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     ))
     logger.addHandler(summary_handler)
+    user_notes = UserNoteCollector()  # before the scan records are replayed below
+    logger.addHandler(user_notes)
     (run_dir / "summary.log").write_text(
         _version_header() + f"Operation: {operation}\nRun ID: {run_id}\nStatus: running\nProblems: none recorded yet\n",
         encoding="utf-8",
@@ -704,6 +680,7 @@ def start_run(
                 str(entry.get("operation") or "source-scan"),
                 str(entry.get("timestamp") or "time-unavailable"),
                 str(entry.get("message") or ""),
+                extra={"mvtb_user_note": entry["user_note"]} if entry.get("user_note") else None,
             )
         logger.info("End of deferred Scan Source diagnostics")
     # Expose the exact per-run directory to specialized report exporters so
@@ -714,7 +691,7 @@ def start_run(
     if removed_logs:
         logger.info("Automatic log retention removed %d run folder(s) older than %s days", removed_logs, os.environ.get("MVTB_LOG_RETENTION_DAYS", "30"))
     return RunContext(run_id=run_id, run_dir=run_dir, logger=logger,
-                      operation=operation, summary_handler=summary_handler)
+                      operation=operation, summary_handler=summary_handler, user_notes=user_notes)
 
 
 def attach_mod_matching_log_handler(context: RunContext) -> logging.FileHandler:
@@ -760,7 +737,7 @@ def write_summary(context: RunContext, *, status: str,
     }
 
 
-def _write_summary_file(context: RunContext, status: str) -> None:
+def _write_summary_file(context: RunContext, status: str, notes: list[Any]) -> None:
     data = context.summary_data
     source_manager = data.get("source_manager")
     target_manager = data.get("target_manager")
@@ -783,14 +760,11 @@ def _write_summary_file(context: RunContext, status: str) -> None:
     fomod_methods = context.fomod_methods.summary()
     if fomod_methods:
         lines.append(f"FOMOD reconstruction (mods): {fomod_methods}")
-    no_effect = context.fomod_methods.no_effect
-    if no_effect:
-        lines.append(NO_EFFECT_HEADING)
-        lines.extend(f"  - {name} => {options}" for name, options in sorted(no_effect.items()))
-    mod_tools = context.fomod_methods.mod_tools
-    if mod_tools:
-        lines.append(MOD_TOOLS_HEADING)
-        lines.extend(f"  - {name} => {action}" for name, action in sorted(mod_tools.items()))
+    if notes:
+        lines.append("User notifications:")
+        for note in notes:
+            first, *more = note_lines(note)
+            lines.extend([f"  - {first}", *(f"    {line}" for line in more)])
 
     problem_lines = list(context.summary_handler.issues)
     deduplicated_problem_lines: list[str] = []
@@ -853,12 +827,17 @@ def finish_run(context: RunContext, status: str) -> None:
     # still retain their detailed result status, while the run summary reflects
     # that it completed with reported issues. Hard failures keep their status.
     final_status = status
-    if status in {"success", "completed"} and context.summary_handler.issues:
+    notes = context.user_notes.notes(successful=status not in {"failed", "cancelled"})
+    if status in {"success", "completed"} and (
+            context.summary_handler.issues or any(key in INCOMPLETE for key, _values, _items in notes)):
         final_status = "completed_with_warnings"
+    for note in notes:
+        context.logger.log(USER_NOTIFICATION, "%s", "\n".join(note_lines(note)))
     context.logger.info("Run finished: status=%s", final_status)
     # Always write last, so warnings/errors emitted after write_summary() are
     # still included and summary.log never contains normal progress chatter.
-    _write_summary_file(context, final_status)
+    _write_summary_file(context, final_status, notes)
+    remember_notes(context.run_dir, notes)
 
     # The complete transfer sample is already written chronologically to
     # transfer.log. Append one copy as the final record in debug.log so the

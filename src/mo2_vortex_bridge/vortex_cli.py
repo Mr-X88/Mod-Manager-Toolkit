@@ -282,7 +282,7 @@ def create_bridge_vortex_cli_merge_preflight(
             target_root, snapshot_directory, logger, db_factory=db_factory)
         if preflight is not None:
             return preflight
-        logger.warning("The database copy could not be read; asking Vortex for its state through --get instead.")
+        logger.info("The database copy could not be read; asking Vortex for its state through --get instead.")
     elif not (target_root / "state.v2").is_file():
         logger.error("No Vortex state.v2 database exists in %s", target_root)
         return None
@@ -827,7 +827,9 @@ def migrate_mo2_profile_to_vortex(
                 verification, source = _check_result(transfer, cli, fallback)
                 if not verification.problems:
                     break
-                logger.warning("Vortex --merge is incomplete after attempt %d: %s", attempts, verification.describe())
+                # The second attempt or the database repair usually solves it; if not, the import fails below.
+                logger.log(logging.INFO if attempts == 1 or fallback.available else logging.WARNING,
+                           "Vortex --merge is incomplete after attempt %d: %s", attempts, verification.describe())
             repaired_rows = 0
             if verification.problems and fallback.available:
                 reason = verification.describe()

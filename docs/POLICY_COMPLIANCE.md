@@ -1,6 +1,6 @@
 # External platform policy and integration review
 
-**Project:** Mod Manager Toolkit · **Reviewed release:** 0.112, API-key section updated for 0.152 · **Review date:** 2026-12-26
+**Project:** Mod Manager Toolkit · **Reviewed release:** 0.112, API-key section updated for 0.200 · **Review date:** 2026-12-26
 
 This is a technical source-code and public-policy review, not legal advice or approval by Nexus Mods or Vortex maintainers. Policies can change; recheck them before each public release.
 
@@ -100,7 +100,7 @@ For Vortex:
 
 ## 5. Conclusion
 
-The previous automated Nexus Files-page request and parser have been removed. Official Files/Manual Download pages are opened only in the user's normal browser after a user action; exact File IDs come from a local mapping that the user confirms once. A personal Nexus API key is optional, used only for Wabbajack imports, and suitable for personal use and testing until the application is registered with Nexus.
+The previous automated Nexus Files-page request and parser have been removed. Official Files/Manual Download pages are opened only in the user's normal browser after a user action; exact File IDs come from a local mapping that the user confirms once. MMT does not use a personal Nexus API key.
 
 Optional keyless GraphQL API use remains. The application should therefore not be described as unconditionally approved by Nexus; registration requirements for public use of this API should be confirmed with Nexus. No direct Vortex policy violation was found in the reviewed material, but the local LevelDB compatibility path remains unofficial and version-sensitive.
 

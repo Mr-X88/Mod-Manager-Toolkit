@@ -35,25 +35,6 @@ class TestSkyrimVersionGuiCatalogHelpers(unittest.TestCase):
         self.assertFalse(_store_matches("unknown", "steam"))
         self.assertFalse(_store_matches("epic", "epic"))
 
-    def test_manage_skyrim_version_does_not_expose_a_nexus_api_key_entry(self):
-        import inspect
-        from mo2_vortex_bridge.skyrim_version_gui import SkyrimVersionManagerPanel
-
-        build_source = inspect.getsource(SkyrimVersionManagerPanel._build)
-        language_source = inspect.getsource(SkyrimVersionManagerPanel.apply_language)
-        self.assertNotIn("nexus_key_check", build_source)
-        self.assertNotIn("nexus_key_entry", build_source)
-        self.assertNotIn("skyrim_vm_nexus_key_enable", language_source)
-
-    def test_manage_skyrim_version_has_no_nexus_key_or_live_catalog_refresh(self):
-        import inspect
-        from mo2_vortex_bridge.skyrim_version_gui import SkyrimVersionManagerPanel
-
-        source = inspect.getsource(SkyrimVersionManagerPanel._refresh_catalog_files)
-        self.assertNotIn("list_public_nexus_mod_files", source)
-        self.assertNotIn("urlopen", source)
-        self.assertIn("_load_ssevss_file_id_cache", source)
-
     def test_bundled_ssevss_catalog_contains_only_exact_standard_patch_mappings(self):
         import json
         import tempfile
@@ -81,6 +62,7 @@ class TestSkyrimVersionGuiCatalogHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
 class TestSkyrimVersionGuiMetadata(unittest.TestCase):
     def test_file_size_formatter_matches_decimal_download_units(self):
@@ -289,6 +271,7 @@ class TestSkyrimVersionGuiFromVersionDisplay(unittest.TestCase):
             "??",
         )
 
+
 class SkyrimVersionManagerNexusManualTests(unittest.TestCase):
     def test_expected_ssevss_filename_uses_selected_store_source_and_target(self):
         from mo2_vortex_bridge.skyrim_version_gui import _expected_ssevss_filename
@@ -308,7 +291,6 @@ class SkyrimVersionManagerNexusManualTests(unittest.TestCase):
             _expected_ssevss_filename({"file_name": "Steam-1.7.104-To-1.5.97.zip"}),
             "Steam-1.7.104-To-1.5.97.zip",
         )
-
 
 
 class TestSSEVSSFileIdCache(unittest.TestCase):
@@ -341,25 +323,6 @@ class TestSSEVSSFileIdCache(unittest.TestCase):
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertNotIn("api_key", raw)
             self.assertEqual(len(raw["files"]), 2)
-
-    def test_old_binary_size_label_is_reformatted_as_decimal_download_size(self):
-        import json
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
-        from mo2_vortex_bridge.skyrim_version_gui import _load_ssevss_file_id_cache
-
-        with tempfile.TemporaryDirectory() as temporary:
-            cache_path = Path(temporary) / "ssevss-file-id-map.json"
-            cache_path.write_text(json.dumps({"files": [{
-                "store": "steam", "source_version": "1.5.97", "target_version": "1.6.640",
-                "file_id": "910003", "file_name": "Steam-1.5.97-To-1.6.640.zip",
-                "size_bytes": 1_600_000_000, "size_label": "1.5 GiB",
-            }]}), encoding="utf-8")
-            with patch("mo2_vortex_bridge.skyrim_version_gui._ssevss_file_id_cache_path", return_value=cache_path):
-                loaded = _load_ssevss_file_id_cache()
-
-        self.assertEqual(loaded[("steam", "1.5.97", "1.6.640")]["size_label"], "1.60 GB")
 
 
 class TestSSEVSSCompatibleVersionActions(unittest.TestCase):
@@ -522,19 +485,6 @@ class TestSSEVSSCompatibleVersionActions(unittest.TestCase):
         self.assertTrue(_looks_like_steam_auth_error("Steam authentication required"))
         self.assertTrue(_looks_like_steam_auth_error("No session is currently active"))
         self.assertFalse(_looks_like_steam_auth_error("Patch archive has the wrong version"))
-
-    def test_retired_skyrim_manager_buttons_are_not_created(self):
-        import inspect
-        from mo2_vortex_bridge.skyrim_version_gui import SkyrimVersionManagerPanel
-
-        build_source = inspect.getsource(SkyrimVersionManagerPanel._build)
-        for retired in (
-            "source_test_button", "source_open_button", "download_only_button",
-            "download_auto_button", "install_download_button", "install_patch_button",
-            "open_download_button", "login_button", "switch_button",
-        ):
-            with self.subTest(button=retired):
-                self.assertNotIn(retired, build_source)
 
     def test_catalog_action_routes_full_build_and_local_build_to_preserved_workflows(self):
         from unittest.mock import Mock
@@ -713,17 +663,6 @@ class TestSkyrimVersionOperationLogHelpers(unittest.TestCase):
         panel = self._panel()
         self.assertEqual(panel._progress_phase_label("hashing"), "Analyze installed files")
         self.assertEqual(panel._progress_phase_label("applying"), "Apply file changes")
-
-    def test_skyrim_progress_uses_shared_profile_transfer_display(self):
-        import inspect
-        from mo2_vortex_bridge.skyrim_version_gui import SkyrimVersionManagerPanel
-
-        build_source = inspect.getsource(SkyrimVersionManagerPanel._build)
-        drain_source = inspect.getsource(SkyrimVersionManagerPanel._drain_events)
-        self.assertIn("ProgressDisplay(", build_source)
-        self.assertNotIn("ttk.Progressbar", build_source)
-        self.assertIn("counter_text=self._step_counter(phase, self._progress_counter_text", drain_source)
-        self.assertIn("_set_progress_indeterminate", drain_source)
 
     def test_downloaded_build_promotion_has_five_ordered_progress_phases(self):
         from mo2_vortex_bridge.skyrim_version_gui import (

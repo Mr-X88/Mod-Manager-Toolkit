@@ -19,6 +19,13 @@ if source_text not in sys.path:
     sys.path.insert(0, source_text)
 
 if __name__ == "__main__":
+    from mo2_vortex_bridge.app_paths import prepare_standalone
+    prepare_standalone()
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        from mo2_vortex_bridge.self_test import run_self_test
+        raise SystemExit(run_self_test(sys.argv[2]))
+
     # Windows may have a broken .pyw file association that starts python.exe
     # instead of pythonw.exe. Re-launch silently before importing the GUI.
     from mo2_vortex_bridge.windows_launcher import relaunch_with_pythonw_if_needed  # noqa: E402

@@ -8,6 +8,13 @@ Mod Manager Toolkit does not relicense third-party software. Dependencies and ex
 
 These dependencies are installed separately by the Python package manager in the source-based setup; their source code is not copied into this repository.
 
+The Standalone App contains these programs in binary form:
+
+- **Python** and its standard library, PSF License: https://docs.python.org/3/license.html
+- **Tcl/Tk**, Tcl/Tk License: https://www.tcl-lang.org/software/tcltk/license.html
+- **plyvel-next** with **LevelDB**, see above
+- The start program of **PyInstaller**, GPL-2.0-or-later with an exception that allows its use in programs of any license: https://pyinstaller.org/en/stable/license.html
+
 ## Ported source code
 
 - **Wabbajack** (https://github.com/wabbajack-tools/wabbajack, GPL-3.0) — `src/mo2_vortex_bridge/wabbajack_formats.py`, `wabbajack_installer.py`, `wabbajack_fetch.py` and the download pages in `wabbajack_downloads.py` are Python re-implementations that follow Wabbajack's installer, Octodiff patching, BSA/BA2 and downloader code. They are distributed under GPL-3.0-or-later like the Toolkit. Wabbajack is not affiliated with this project. Modlists keep their own license (CC BY-NC-SA 4.0).

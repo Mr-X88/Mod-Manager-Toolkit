@@ -1,7 +1,7 @@
 """Shared three-category Archive file Installer preflight model.
 
 The model is deliberately independent of Tk so Profile Transfer and Collections
-can render the same summary without changing manager-specific install adapters.
+can render the same summary.
 """
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
+from .source_metadata import is_nexus_url
+
 
 def installs_from_archive(installer: Any, mod_ref: Any, record: Any = None) -> bool:
-    """Tell whether the manager's own installer handles this mod.
+    """Tell whether this mod is installed from its archive.
 
     ``installer`` is on or off for all mods, or a set with the refs of the
     mods. With a set, the other mods and root mods come from their mod files.
@@ -39,6 +41,51 @@ def _safe_nexus_url(game_domain: Any, mod_id: Any) -> str | None:
     if not parsed_mod_id or not re.fullmatch(r"[a-z0-9_-]{1,80}", domain):
         return None
     return f"https://www.nexusmods.com/{domain}/mods/{parsed_mod_id}"
+
+
+def _mod_page_url(item: dict[str, Any], game_domain: Any, nexus_mod_id: Any) -> str | None:
+    """Return the page of a mod: the website entered for it, or its Nexus page.
+
+    A mod whose source is set to a website can also have a Nexus ID. The
+    website is then the page the user chose for it.
+    """
+    from .export_sanitization import _portable_url
+
+    source_url = item.get("sourceUrl")
+    website = _portable_url(source_url) if isinstance(source_url, str) else None
+    if website and str(item.get("sourceKind") or "").strip().casefold() == "website":
+        return website
+    return _safe_nexus_url(game_domain, nexus_mod_id) or website
+
+
+def _download_name(value: Any) -> str | None:
+    from .download_watch import archive_name
+
+    return archive_name(value)
+
+
+def watched_items(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the mods whose download can be recognized by its file name."""
+    rows = [*plan["categories"]["downloadRequired"], *plan["blockedManual"]]
+    return [item for item in rows if item.get("watchDownload")]
+
+
+def take_downloaded_archive(plan: dict[str, Any], found: dict[str, Any]) -> dict[str, Any] | None:
+    """Move a mod whose archive was found to the archives that will be installed."""
+    categories, counts = plan["categories"], plan["counts"]
+    for key, rows in (("downloadRequired", categories["downloadRequired"]), ("blockedManual", plan["blockedManual"])):
+        for item in rows:
+            if item.get("watchDownload") and item.get("modRef") == found["modRef"]:
+                rows.remove(item)
+                item.update(archivePath=found["path"], downloadRequired=False, watchDownload=False,
+                            downloadFound=True, sizeDiffers=bool(found.get("sizeDiffers")))
+                categories["archiveAvailable"].append(item)
+                counts[key] -= 1
+                counts["archiveAvailable"] += 1
+                counts["installJobs"] = counts["archiveAvailable"] + counts["downloadRequired"]
+                plan.setdefault("downloadedArchives", {})[found["modRef"]] = found["path"]
+                return item
+    return None
 
 
 def build_archive_preflight_plan(
@@ -80,7 +127,10 @@ def build_archive_preflight_plan(
                 local_path = None
         nexus_mod_id = _positive_id((queue_job or {}).get("nexusModId") or item.get("nexusModId"))
         nexus_file_id = _positive_id((queue_job or {}).get("nexusFileId") or item.get("nexusFileId"))
-        mod_page_url = _safe_nexus_url(game_domain, nexus_mod_id)
+        mod_page_url = _mod_page_url(item, item.get("gameDomain") or game_domain, nexus_mod_id)
+        # MMT can recognize the finished download of these mods by the file name.
+        watched = queue_job is not None and local_path is None and _download_name(archive_name) is not None
+        from_website = watched and bool(mod_page_url) and not is_nexus_url(mod_page_url)
         common = {
             "modRef": mod_ref or None,
             "name": name,
@@ -90,9 +140,11 @@ def build_archive_preflight_plan(
             "reason": str(item.get("reason") or "") or None,
             "queueJobId": str((queue_job or {}).get("jobId") or "") or None,
         }
+        if watched:
+            common.update(watchDownload=True, expectedFileSize=(queue_job or {}).get("expectedFileSize"))
         if queue_job is not None and local_path is not None:
             categories["archiveAvailable"].append({**common, "archivePath": str(local_path), "downloadRequired": False})
-        elif queue_job is not None and nexus_mod_id and nexus_file_id:
+        elif queue_job is not None and ((nexus_mod_id and nexus_file_id) or from_website):
             categories["downloadRequired"].append({
                 **common, "nexusModId": nexus_mod_id, "nexusFileId": nexus_file_id,
                 "downloadRequired": True,

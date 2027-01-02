@@ -222,7 +222,8 @@ def test_version_matching_ignores_a_required_page_without_effect(choices) -> Non
 
 
 def test_log_and_summary_name_the_method(choices, tmp_path: Path) -> None:
-    from mo2_vortex_bridge.logging_setup import finish_run, no_effect_notice, start_run
+    from mo2_vortex_bridge.logging_setup import finish_run, start_run
+    from mo2_vortex_bridge.user_notifications import user_notifications_notice
 
     context = start_run(tmp_path / "logs", "test")
     try:
@@ -232,8 +233,8 @@ def test_log_and_summary_name_the_method(choices, tmp_path: Path) -> None:
     finally:
         finish_run(context, "success")
     assert "FOMOD reconstruction (mods): File Assignment: 1" in (context.run_dir / "summary.log").read_text(encoding="utf-8")
-    assert no_effect_notice(context.run_dir, "Found:") == "Found:\n- Mod => Note: Read me"
-    assert no_effect_notice(tmp_path, "Found:") == ""
+    notice = user_notifications_notice(context.run_dir, "For you:").splitlines()
+    assert notice[1].startswith("- FOMOD options without effect") and notice[2:] == ["    Mod => Note: Read me"]
 
 
 def test_seven_zip_is_asked_for_utf8_names() -> None:
@@ -253,3 +254,36 @@ def test_same_checksum_needs_no_unpacking(choices, monkeypatch) -> None:
                              _option("Three", {"3": "a"}))),
         {"1": b"same", "2": b"same", "3": b"else"}, {"a": b"same"})
     assert (state, selected) == ("known", {"Skin": ["One"]})
+
+
+@pytest.mark.parametrize("with_open_group", [False, True])
+@pytest.mark.parametrize("installed, usable_when, expected", [
+    (True, "Active", ["Patch"]), (False, "Active", []), (True, None, []),
+])
+def test_installed_files_prove_an_option_that_the_present_profile_blocks(
+        tmp_path: Path, with_open_group: bool, installed: bool, usable_when: str | None, expected: list[str]) -> None:
+    """Main.esp was active at the installation and is not active in the profile of today."""
+    # A group that the files do not decide needs the Installation Simulation.
+    both = {"One": {"same1.txt": "same.txt"}, "Two": {"same2.txt": "same.txt"}}
+    other = _group("Same", "SelectExactlyOne", *(_option(name, files) for name, files in both.items())) if with_open_group else ""
+    kind = """<typeDescriptor><type name="NotUsable" /></typeDescriptor>""" if usable_when is None else f"""
+<typeDescriptor><dependencyType><defaultType name="NotUsable" /><patterns><pattern><dependencies>
+<fileDependency file="Main.esp" state="{usable_when}" /></dependencies><type name="Recommended" /></pattern></patterns>
+</dependencyType></typeDescriptor>"""
+    patch = _option("Patch", {"patch.txt": "patch.txt"}).replace("</plugin>", kind + "</plugin>")
+    archive = tmp_path / "patch.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("fomod/ModuleConfig.xml", "<config><installSteps>"
+                         + _step("Main", _group("Patches", "SelectAny", patch), other) + "</installSteps></config>")
+        for name in ("patch", "same1", "same2"):
+            package.writestr(f"{name}.txt", name.rstrip("12"))
+    mod = tmp_path / "Mod"
+    mod.mkdir()
+    for name in ["patch"] * installed + ["same"] * with_open_group:
+        (mod / f"{name}.txt").write_text(name)
+
+    result = reconstruct_fomod_from_installed_files(
+        mod, archive, runtime_context={"plugins": {"main.esp": "Inactive"}, "files": {}})
+
+    patches = next(item for item in result["selections"] if item["groupName"] == "Patches")
+    assert patches["selectedPlugins"] == expected

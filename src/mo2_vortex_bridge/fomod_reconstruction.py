@@ -30,6 +30,7 @@ import xml.etree.ElementTree as ET
 from .fomod_matching import group_occurrences
 from .fomod_xml import parse_fomod_xml_bytes
 from .worker_runtime import OperationCancelled, check_thread_cancelled
+from .user_notifications import user_note
 from typing import Any, Callable, Iterable, Iterator
 
 
@@ -488,12 +489,26 @@ class _ArchiveReader:
                     raise
         return self._files
 
+    def _switch_to_seven_zip(self, members: list[zipfile.ZipInfo]) -> bool:
+        """Read a ZIP with 7-Zip if Python cannot unpack its compression, such as Deflate64."""
+        known = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
+        if all(member.compress_type in known for member in members):
+            return False
+        from .vortex_files import _find_seven_zip_executable
+        program = _find_seven_zip_executable()
+        if not program:
+            return False
+        self._is_zip_archive, self._reader_name, self._reader_path = False, "7zip", str(program)
+        return True
+
     def _list_files(self) -> dict[str, int]:
         if self._files is not None:
             return self._files
         if self._is_zip_archive:
             with zipfile.ZipFile(self.path, "r") as archive:
                 values: dict[str, int] = {}
+                if self._switch_to_seven_zip(archive.infolist()):
+                    return self._list_files()
                 for info in archive.infolist():
                     external_mode = (int(info.external_attr) >> 16) & 0xFFFF
                     dos_directory = bool(int(info.external_attr) & 0x10)
@@ -2478,6 +2493,16 @@ def _plugin_state_variants(plugin: ET.Element, flags: dict[str, str],
     return [(True, value, selection_type_unknown) for value in normalized_types]
 
 
+def _was_selectable(plugin: ET.Element, flags: dict[str, str]) -> bool:
+    """Whether an option can be chosen in some profile.
+
+    An installer can block an option because a plugin is not active. The profile
+    of today can differ from the one at the installation, so installed files that
+    only this option has count more than its present state.
+    """
+    return any(usable and kind != "notusable" for usable, kind, _unknown in _plugin_state_variants(plugin, flags, None))
+
+
 def _group_selection_sets(
     group_type: str, plugin_names: list[str], variants: list[tuple[bool, str, bool]],
 ) -> Iterable[tuple[str, ...]]:
@@ -3304,6 +3329,12 @@ def _infer_fomod_by_forward_simulation(root: ET.Element, archive: _ArchiveReader
         domains = tuple(tuple(_plugin_state_variants(
             plugin_row["element"], flags, runtime_context, condition_counter=condition_counter
         )) for plugin_row in plugins)
+        if proven:
+            domains = tuple(
+                ((True, "optional", False),)
+                if proven.get((step_index, group_index, number)) and _was_selectable(plugin_row["element"], flags)
+                and not any(usable and kind != "notusable" for usable, kind, _unknown in variants) else variants
+                for number, (plugin_row, variants) in enumerate(zip(plugins, domains)))
         if len(plugin_state_cache) >= 8192:
             plugin_state_cache.clear()
         plugin_state_cache[cache_key] = domains
@@ -5599,7 +5630,6 @@ def reconstruct_fomod_from_installed_files(mod_dir: str | Path, archive_path: st
             "allWizardGroups": (int(simulation.get("allWizardGroups", 0) or 0)
                                 if simulation.get("status") == "completed" else
                                 groups_checked + sum(1 for item in selections if item.get("visibility") is False)),
-            "hiddenGroups": sum(1 for item in selections if item.get("visibility") is False),
             "conditionsEvaluated": int(simulation.get("conditionsEvaluated", conditions_evaluated) or 0),
             "conditionEvaluator": "tri_state_flag_dependencies_v1",
             "fixedPluginTypeSemantics": {
@@ -5689,5 +5719,5 @@ def reconstruct_fomod_from_installed_files(mod_dir: str | Path, archive_path: st
         if without_effect:
             logger.info("FOMOD options without effect found and not activated: mod=%s | %s",
                         folder.name, " | ".join(without_effect),
-                        extra={"mvtb_fomod_no_effect": (folder.name, " | ".join(without_effect))})
+                        extra=user_note("fomod_no_effect_notice", [f"{folder.name} => {' | '.join(without_effect)}"]))
     return result

@@ -24,6 +24,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -33,14 +34,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import windows_native
 from .version import APP_VERSION
 from .worker_runtime import OperationCancelled
-from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file, move_folder
-from .game_identity import normalize_game_domain
+from .mo2_categories import nexus_category_id
+from .mod_file_copy import copy_mod_file_inventory, is_mo2_metadata_file, move_folder, rename_folder
+from .game_identity import normalize_game_domain, record_nexus_domain, vortex_id_for_domain
 from .bundle import inspect_bundle, read_bundle_contents
 from .vortex_files import (
     VortexStateFile, load_vortex_state,
     resolve_vortex_user_data_folder, _safe_vortex_file_overrides,
     _normalize_installer_choices, _resolve_vortex_download_archive,
     build_vortex_archive_hash_inventory, build_vortex_archive_size_inventory,
+    add_uploader_link, missing_nexus_credits, public_mod_credits,
 )
 from .plugin_dependencies import resolve_vortex_mod_staging_folder
 from .fomod_matching import MATCH as FOMOD_MATCH, MISMATCH as FOMOD_MISMATCH, UNKNOWN as FOMOD_UNKNOWN, choose_equal_variant, compare_fomod_selections, normalize_fomod_for_comparison
@@ -67,7 +70,8 @@ from .mod_order import (
 )
 from .privacy import sanitize_collection_value, sanitize_diagnostic_value
 from .archive_preflight import installs_from_archive
-from .root_injector import is_root_mod, mo2_relative_to_vortex
+from .download_watch import archive_name
+from .root_injector import contains_root_folder, has_mo2_root_folder, is_root_mod, mark_root_mod, mo2_relative_to_vortex
 from .source_metadata import has_positive_nexus_id, is_nexus_url, normalize_source_kind
 from .selection import (
     apply_manifest_selection, is_deactivated_profile_member, mod_status_selected, normalize_selection,
@@ -75,6 +79,7 @@ from .selection import (
 )
 from .mod_matching import ModMatchingContext, strip_mod_name_version_suffix_fields
 from .versioning import version_key
+from .user_notifications import user_note
 
 
 # Phase switch for native Vortex Before/After deployment rules.
@@ -1404,13 +1409,12 @@ def _iter_mod_files(source_mod: Path, logger: logging.Logger) -> tuple[list[tupl
     and lets the copy stage reuse each file's size without stat'ing it again.
     Reparse points are excluded before their contents can be traversed.
     """
-    root = Path(source_mod)
     files: list[tuple[Path, str, int]] = []
     skipped_links = 0
     skipped_hidden = 0
-    pending = [root]
+    pending = [(Path(source_mod), "")]
     while pending:
-        current_path = pending.pop()
+        current_path, prefix = pending.pop()
         try:
             with os.scandir(current_path) as iterator:
                 entries = list(iterator)
@@ -1431,7 +1435,7 @@ def _iter_mod_files(source_mod: Path, logger: logging.Logger) -> tuple[list[tupl
                 logger.warning("Skipping MO2 symbolic-link/junction %s during Vortex staging: %s", kind, candidate)
                 continue
             if stat.S_ISDIR(info.st_mode):
-                pending.append(candidate)
+                pending.append((candidate, f"{prefix}{entry.name}/"))
                 continue
             if not stat.S_ISREG(info.st_mode):
                 logger.warning("Skipping non-regular mod entry during Vortex staging: %s", candidate)
@@ -1443,8 +1447,7 @@ def _iter_mod_files(source_mod: Path, logger: logging.Logger) -> tuple[list[tupl
                 skipped_hidden += 1
                 logger.info("Excluding MO2 hidden file from Vortex staging: %s", candidate)
                 continue
-            relative = candidate.relative_to(root).as_posix()
-            files.append((candidate, relative, int(info.st_size)))
+            files.append((candidate, prefix + entry.name, int(info.st_size)))
     files.sort(key=lambda item: item[1].casefold())
     return files, skipped_links, skipped_hidden
 
@@ -1465,6 +1468,39 @@ def _have_same_files(first: Path, second: Path, logger: logging.Logger) -> bool:
         return all(filecmp.cmp(left[key][0], right[key][0], shallow=False) for key in left)
     except OSError:
         return False
+
+
+def _move_mod_files(source_mod: Path, target_temp: Path, files: list[tuple[Path, str, int]],
+                    logger: logging.Logger) -> dict[str, Any] | None:
+    """Rename a mod of a temporary extraction to the empty staging folder ``target_temp``.
+
+    Returns None if that is not possible, for example on another drive. Then the
+    source still has every file and can be copied.
+    """
+    if not files:
+        return None
+    started = time.perf_counter()
+    try:
+        for folder, _folders, names in os.walk(source_mod):
+            for name in names:
+                if is_mo2_metadata_file(name):
+                    os.unlink(os.path.join(folder, name))
+        os.rmdir(target_temp)
+    except OSError as exc:
+        logger.info("The unpacked mod files are copied instead of moved: %s", exc)
+        return None
+    try:
+        rename_folder(source_mod, target_temp)
+    except OSError as exc:
+        target_temp.mkdir()
+        logger.info("The unpacked mod files are copied instead of moved: %s", exc)
+        return None
+    size = sum(item[2] for item in files)
+    return {
+        "filesCopied": len(files), "filesLinked": 0, "bytesCopied": size, "bytes": size,
+        "skippedLinks": 0, "skippedMoHidden": 0, "copyMethod": "moved_temporary_files",
+        "copyThreads": 1, "elapsedSeconds": time.perf_counter() - started, "throughputMiBs": 0.0,
+    }
 
 
 def _copy_mod_files(source_mod: Path, target_temp: Path,
@@ -1505,12 +1541,15 @@ def _ensure_vortex_category_path(
     created_categories: dict[str, Any],
     logger: logging.Logger,
     reused_categories: set[str] | None = None,
+    nexus_id: str = "",
 ) -> str | None:
     """Find or create native Vortex category entries for a source hierarchy.
 
     Vortex category records use ``{name, order, parentCategory}`` and are
-    stored under ``persistent.categories[gameId]``. Source-manager category
-    ids are never copied into the target game.
+    stored under ``persistent.categories[gameId]``. Nexus categories have the
+    Nexus number as ID, the same in every Vortex; the category of this name
+    with ``nexus_id`` is therefore used wherever it is in the hierarchy. Other
+    source-manager category ids are never copied into the target game.
     """
     if not isinstance(raw_category, dict):
         return None
@@ -1525,6 +1564,13 @@ def _ensure_vortex_category_path(
     if not path:
         return None
 
+    known = category_catalog.get(nexus_id)
+    if (isinstance(known, dict) and str(known.get("name") or "").strip().casefold()
+            == str(path[-1].get("name") or "").strip().casefold()):
+        if reused_categories is not None:
+            reused_categories.add(nexus_id)
+        return nexus_id
+    from_vortex = str(raw_category.get("source") or "").startswith("vortex")
     parent_id: str | None = None
     for category_item in path:
         name = str(category_item.get("name") or "").strip()
@@ -1540,6 +1586,9 @@ def _ensure_vortex_category_path(
             while f"mvtb_{index}" in category_catalog:
                 index += 1
             new_id = f"mvtb_{index}"
+            own_id = str(category_item.get("id") or "") if from_vortex else ""
+            if own_id.isdigit() and own_id not in category_catalog:
+                new_id = own_id
             sibling_orders = [
                 value.get("order", 0) for value in category_catalog.values()
                 if isinstance(value, dict)
@@ -1560,6 +1609,48 @@ def _ensure_vortex_category_path(
             logger.debug("Reusing native Vortex category: id=%s name=%s parent=%s", existing_id, name, parent_id or "<root>")
         parent_id = existing_id
     return parent_id
+
+
+def _add_nexus_categories(
+    manifest: dict[str, Any], records: list[dict[str, Any]], catalog: dict[str, Any], created: dict[str, Any],
+    existing_mods: dict[str, Any], logger: logging.Logger,
+) -> list[str]:
+    """Add the Nexus category list which the source knows if Vortex does not have it.
+
+    Vortex loads this list itself only as long as the game has no category at
+    all, and only after a Nexus login. Own categories of MMT prevented that, and
+    the Nexus numbers of the mods then had no name. Return these own categories
+    if no mod uses them and the list has their names.
+    """
+    extensions = manifest.get("extensions") if isinstance(manifest.get("extensions"), dict) else {}
+    raw_names = extensions.get("nexusCategories") if isinstance(extensions.get("nexusCategories"), dict) else {}
+    names = {str(key): str(value).strip() for key, value in raw_names.items()
+             if str(key).isdigit() and str(value or "").strip() and "###" not in str(value)}
+    missing = [key for key in sorted(names, key=int) if key not in catalog]
+    wanted = {nexus_category_id(record) for record in records} - {""}
+    if not missing or not (wanted or any(record.get("categories") for record in records)):
+        return []
+    if any(str(key).isdigit() for key in catalog) and not wanted.intersection(missing):
+        return []  # Vortex has loaded its list.
+    used = {str((mod.get("attributes") or {}).get("category") or "").split(",")[0]
+            for mod in existing_mods.values() if isinstance(mod, dict) and isinstance(mod.get("attributes") or {}, dict)}
+    list_names = {name.casefold() for name in names.values()}
+    replaced = {key for key, value in catalog.items()
+                if str(key).startswith("mvtb_") and key not in used and isinstance(value, dict)
+                and str(value.get("name") or "").strip().casefold() in list_names}
+    while kept_parents := replaced & {str(value.get("parentCategory")) for key, value in catalog.items()
+                                      if key not in replaced and isinstance(value, dict)}:
+        replaced -= kept_parents
+    for key in replaced:
+        del catalog[key]
+    orders = [value.get("order") for value in catalog.values() if isinstance(value, dict)]
+    first = max((order for order in orders if isinstance(order, int)), default=-1) + 1
+    for order, key in enumerate(missing, first):
+        catalog[key] = {"name": names[key], "order": order}
+        created[key] = dict(catalog[key])
+    logger.info("Added the Nexus category list from MO2 to Vortex: categories=%d replaced_own_categories=%d",
+                len(missing), len(replaced))
+    return sorted(replaced)
 
 
 def _record_with_target_categories(record: dict[str, Any], mapped_categories: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1685,7 +1776,8 @@ def _build_mod_download_page_entries(
         results.append({
             "modKey": target_key,
             "name": display_name,
-            "url": _mod_download_page_url(record, game_domain, transfer_selection),
+            "url": _mod_download_page_url(
+                record, record_nexus_domain(record, game_domain) or game_domain, transfer_selection),
         })
     return results
 
@@ -1797,10 +1889,11 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
     allowed_metadata = {
         "author", "bugMessage", "description", "enableallplugins", "fileMD5",
         "newestFileId", "pictureUrl", "uploadedTimestamp",
-        "updatedTimestamp", "mvtbVortexDependencyMetadata",
+        "updatedTimestamp", "uploader", "uploaderId", "uploaderUrl", "mvtbVortexDependencyMetadata",
         "mvtbNexusFileRequirements", "mvtbNexusModPageRequirements",
     }
     attributes: dict[str, Any] = {key: metadata[key] for key in allowed_metadata if key in metadata}
+    add_uploader_link(attributes)
     include_archive_size = not isinstance(transfer_selection, dict) or (
         transfer_selection.get("archive", True)
         and transfer_selection.get("calculate_archive_file_size", True)
@@ -1904,6 +1997,7 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
         # Canonical Bridge dependency metadata is a compatibility fallback only;
         # complete source-native arrays above take precedence when available.
         attributes["dependencies"] = dependency_payload
+    other_game = record_nexus_domain(record, game_id)
     attributes.update({
         "name": str(storage_key or display_name),
         "modName": display_name,
@@ -1911,7 +2005,8 @@ def _mod_attributes(record: dict[str, Any], game_id: str, install_time: int,
         "fileName": archive_name,
         "logicalFileName": logical_file_name,
         "source": source_kind,
-        "downloadGame": game_id,
+        # Vortex builds the Nexus page of a mod from this game.
+        "downloadGame": vortex_id_for_domain(other_game) if other_game else game_id,
         "installTime": str(metadata.get("installTime") or install_time_iso),
         "modSize": int(metadata.get("modSize") or mod_size),
     })
@@ -2195,7 +2290,8 @@ def _merge_selected_vortex_metadata(
     }
     # Metadata without a dedicated UI toggle is preserved whenever present.
     metadata_fields = ["author", "bugMessage", "description", "enableallplugins",
-                       "pictureUrl", "uploadedTimestamp", "updatedTimestamp"]
+                       "pictureUrl", "uploader", "uploaderId", "uploaderUrl",
+                       "uploadedTimestamp", "updatedTimestamp"]
     if transfer_selection.get("dependencies", True):
         for dependency_field in (
             "dependencies", "requirements", "modDependencies", "modRequirements",
@@ -2230,6 +2326,9 @@ def _merge_selected_vortex_metadata(
             else:
                 attributes[field] = deepcopy(incoming[field])
     attributes["name"] = storage_key
+    if (transfer_selection.get("identifiers", True) and incoming.get("modId") not in (None, "")
+            and (record_nexus_domain(record, game_id) or str(attributes.get("modId")) != str(incoming["modId"]))):
+        attributes["downloadGame"] = incoming["downloadGame"]  # belongs to the mod ID
     for selection_key, fields in field_groups.items():
         if transfer_selection.get(selection_key, True):
             for field in fields:
@@ -2548,6 +2647,20 @@ def _vortex_target_archive(
     )
 
 
+def _read_installers_ahead(
+    records: Iterable[Any], download_root: Path | None, game_id: str, logger: logging.Logger,
+) -> None:
+    """Let threads read the FOMOD installers of these mods; a large archive takes seconds."""
+    if download_root is None:
+        return
+    from .archive_read_ahead import read_ahead
+
+    names = [str((record.get("archive") or {}).get("fileName") or "") for record in records
+             if isinstance(record, dict) and isinstance(record.get("fomod"), dict)
+             and isinstance(record.get("archive"), dict)]
+    read_ahead([download_root / game_id / Path(name.replace("\\", "/")).name for name in names if name], logger)
+
+
 def _vortex_target_fomod_for_matching(
     state: dict[str, Any], target_user_data_root: Path, game_id: str,
     mod_id: str, mod_record: dict[str, Any], downloads: dict[str, Any],
@@ -2693,6 +2806,19 @@ def _hash_archive_file(path: Path) -> dict[str, Any]:
     }
 
 
+def _digest_of_finished_download(path: Path, rows: dict[str, Any], game_id: str) -> dict[str, Any] | None:
+    """Return the MD5 that Vortex already has for this file, or None if it must be read."""
+    info = path.stat()
+    for row in rows.values():
+        if (isinstance(row, dict) and row.get("state") == "finished" and row.get("size") == info.st_size
+                and str(row.get("localPath") or "").casefold() == path.name.casefold()
+                and isinstance(row.get("game"), list) and row["game"][:1] == [game_id]
+                and re.fullmatch(r"[0-9a-fA-F]{32}", str(row.get("fileMD5") or ""))):
+            return {"fileMD5": str(row["fileMD5"]).lower(), "sha256": None,
+                    "sizeBytes": info.st_size, "fileTime": int(info.st_mtime * 1000)}
+    return None
+
+
 def _find_mo2_download_archive(
     downloads_directory: Path | None, archive_record: dict[str, Any],
 ) -> tuple[Path | None, str]:
@@ -2723,6 +2849,18 @@ def _find_mo2_download_archive(
     if len(matches) > 1:
         return None, "ambiguous_case_insensitive_archive_filename"
     return None, "source_archive_file_not_found"
+
+
+def _vortex_download_games(download: dict[str, Any], game_id: str) -> list[str]:
+    """Return the games whose download folder can hold this archive.
+
+    Vortex stores an archive in the folder of the first game of its row, e.g.
+    "skyrim" for a Skyrim mod that is installed for Skyrim SE.
+    """
+    games = download.get("game")
+    games = games if isinstance(games, list) else [games]
+    return list(dict.fromkeys([str(game_id), *(
+        game for game in games if isinstance(game, str) and re.fullmatch(r"[A-Za-z0-9_-]+", game))]))
 
 
 def _find_vortex_download_archive(
@@ -2758,14 +2896,13 @@ def _find_vortex_download_archive(
         return None, "vortex_source_download_directory_missing"
 
     folders: list[Path] = []
-    game_folder = root / str(game_id)
-    if game_folder.is_dir():
-        folders.append(game_folder)
-    if root not in folders:
-        folders.append(root)
+    games = _vortex_download_games(download_metadata, game_id)
     # A user may select the actual per-game directory rather than the parent.
     if root.name.casefold() == str(game_id).casefold():
-        folders = [root]
+        folders = [root, *(root.parent / game for game in games[1:])]
+    else:
+        folders = [*(root / game for game in games), root]
+    folders = [folder for folder in folders if folder.is_dir()]
 
     for folder in folders:
         exact = folder / filename
@@ -2839,7 +2976,7 @@ def _resolve_source_archive_for_native_install(
             from .mo2_archive_installer import find_mo2_download_archive
             archive_lookup_record = deepcopy(record)
             archive_lookup_record["archive"] = {**archive_record, "fileName": filename}
-            archive_path = find_mo2_download_archive(downloads_directory, archive_lookup_record, logger)
+            archive_path = find_mo2_download_archive(downloads_directory, archive_lookup_record, logger, game_id)
         except Exception as exc:
             logger.warning("MO2 source archive lookup failed for %s: %s", record.get("name") or filename, exc)
             archive_path = None
@@ -2882,8 +3019,12 @@ def _materialize_source_archive_for_vortex(
     source_root: Path, target_download_root: Path | None, game_id: str,
     archive_record: dict[str, Any], logger: logging.Logger,
     source_path: Path | None = None,
+    known_downloads: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Copy one matched source archive into Vortex' per-game download folder and hash it.
+
+    The managers can share one download folder. Then the archive is there already
+    and is not read again if ``known_downloads`` (the rows of Vortex) have its MD5.
 
     This function is called only after the central Mod Matching table assigned
     the source record to a unique destination Vortex storage key. The archive
@@ -2937,6 +3078,16 @@ def _materialize_source_archive_for_vortex(
 
         target_path = target_directory / filename
         source_digest: dict[str, Any] | None = None
+        if target_path.is_file() and os.path.samefile(source_path, target_path):
+            result.update(_digest_of_finished_download(target_path, known_downloads or {}, str(game_id))
+                          or _hash_archive_file(target_path))
+            result.update({
+                "status": "reused_identical_vortex_archive",
+                "targetPath": str(target_path.resolve()),
+                "localFileName": target_path.name,
+                "targetFileReused": True,
+            })
+            return result
         if target_path.is_file():
             # Hash the source up front only for a filename collision. For the
             # common new-file case, the copy pass computes both hashes, avoiding
@@ -3023,7 +3174,7 @@ def _materialize_source_archive_for_vortex(
                 "targetFileReused": False,
             })
             logger.info(
-                "Source archive copied and verified in Vortex downloads: source=%s target=%s size=%d md5=%s",
+                "Source archive copied and verified in the download folder: source=%s target=%s size=%d md5=%s",
                 source_path, target_path, copied_digest["sizeBytes"], copied_digest["fileMD5"],
             )
             return result
@@ -3036,7 +3187,7 @@ def _materialize_source_archive_for_vortex(
     except (OSError, PermissionError, ValueError) as exc:
         result["status"] = "archive_copy_or_hash_failed"
         result["error"] = str(exc)
-        logger.warning("Could not materialize source archive for Vortex: source=%s target_directory=%s error=%s", source_path, target_directory, exc)
+        logger.warning("Could not copy the source archive into the download folder: source=%s target_directory=%s error=%s", source_path, target_directory, exc)
         return result
 
 
@@ -3053,7 +3204,8 @@ def _resolve_existing_vortex_download_file(
         candidates.append(local)
     elif download_root is not None:
         if ".." not in local.parts:
-            candidates.extend((download_root / str(game_id) / local, download_root / local))
+            candidates.extend(download_root / game / local for game in _vortex_download_games(download, game_id))
+            candidates.append(download_root / local)
     for candidate in candidates:
         try:
             if candidate.is_file():
@@ -3176,7 +3328,7 @@ def _build_vortex_download_record(record: dict[str, Any], mod_key: str, game_id:
     if not selection.get("identifiers", True):
         mod_id = None
         file_id = None
-    domain = _vortex_game_domain(game_id, metadata)
+    domain = record_nexus_domain(record, game_id) or _vortex_game_domain(game_id, metadata)
     materialized = archive_materialization if isinstance(archive_materialization, dict) else {}
     if archive_placeholder:
         # A queued placeholder records identity/provenance only. Metadata from
@@ -3265,8 +3417,8 @@ def _build_vortex_download_record(record: dict[str, Any], mod_key: str, game_id:
                 nexus_ids["modId"] = mod_id
     preserved_games = preserved_download.get("game")
     game_values = [str(value) for value in preserved_games if isinstance(value, str)] if isinstance(preserved_games, list) else []
-    if game_id not in game_values:
-        game_values.append(game_id)
+    # Vortex looks for the file in the download folder of the first game, where MMT puts it.
+    game_values = [game_id, *(value for value in game_values if value != game_id)]
     def nonnegative_size(value: Any, fallback: Any) -> int:
         try:
             parsed = int(value if value not in (None, "") else fallback or 0)
@@ -3301,6 +3453,9 @@ def _build_vortex_download_record(record: dict[str, Any], mod_key: str, game_id:
         download["fileMD5"] = str(file_md5)
     if nexus_ids:
         download["modInfo"]["nexus"] = {"ids": nexus_ids}
+        credits = missing_nexus_credits(download, public_mod_credits(attributes, preserved_download))
+        if credits:
+            download["modInfo"]["nexus"]["modInfo"] = credits
     return download
 
 
@@ -3361,13 +3516,14 @@ def _row_of_same_download(
     def file_name(row: dict[str, Any]) -> str:
         return str(row.get("localPath") or "").replace("\\", "/").strip("/").casefold()
 
-    def rank(archive_id: str) -> tuple[bool, bool, str]:
+    def rank(archive_id: str) -> tuple[bool, bool, bool, str]:
         row = rows[archive_id]
         owner = row.get("installed") if isinstance(row.get("installed"), dict) else {}
         info = row.get("modInfo") if isinstance(row.get("modInfo"), dict) else {}
         nexus = info.get("nexus") if isinstance(info.get("nexus"), dict) else {}
         ids = nexus.get("ids") if isinstance(nexus.get("ids"), dict) else {}
-        return str(owner.get("modId") or "") != mod_key, not ids.get("fileId"), archive_id
+        return (row.get("state") == "queued", str(owner.get("modId") or "") != mod_key,
+                not ids.get("fileId"), archive_id)
 
     queued = download["state"] == "queued"
     same = [
@@ -3456,14 +3612,14 @@ def _attach_download_metadata(record: dict[str, Any], mod_key: str, game_id: str
                 if updated is not None:
                     updated_downloads[archive_id] = updated
             return archive_id
-        logger.warning("Source archiveId %s already belongs to a different Vortex download record; allocating a new ID for mod %s", archive_id, mod_key)
+        logger.info("Source archiveId %s already belongs to a different Vortex download record; allocating a new ID for mod %s", archive_id, mod_key)
         archive_id = ""
     if archive_id and archive_id in new_downloads:
         pending = new_downloads.get(archive_id) if isinstance(new_downloads.get(archive_id), dict) else {}
         pending_installed = pending.get("installed") if isinstance(pending.get("installed"), dict) else {}
         if str(pending_installed.get("modId") or "") == mod_key:
             return archive_id
-        logger.warning(
+        logger.info(
             "Source archiveId %s was already assigned to another mod in this transfer; allocating a separate download record for %s",
             archive_id, mod_key,
         )
@@ -4315,9 +4471,10 @@ def _rewrite_preserved_rule_reference_id(rule: dict[str, Any], destination_id: s
     reference["id"] = str(destination_id)
     if "idHint" in reference:
         reference["idHint"] = str(destination_id)
-    if "modRef" in reference:
-        reference["modRef"] = str(destination_id)
-    # Bridge-only fields must never leak into Vortex's native modRules records.
+    # Bridge-only fields must never leak into Vortex's native modRules records. Vortex compares
+    # references by their ID only if there is no unknown field. With "modRef" it took all rules of a
+    # mod for the same one, overwrote their hints in turn and checked the conflicts without end.
+    reference.pop("modRef", None)
     reference.pop("mvtbTargetDescriptor", None)
     reference.pop("mvtbTargetProfileMember", None)
 
@@ -4664,6 +4821,9 @@ def _map_preserved_vortex_rules(
         for existing_rule in existing_rules:
             existing_type = _vortex_rule_type(existing_rule)
             mapped_reference_target = mapped_target_for_existing_rule(existing_rule)
+            old_reference = existing_rule.get("reference") if isinstance(existing_rule, dict) else None
+            if isinstance(old_reference, dict) and old_reference.get("id"):
+                old_reference.pop("modRef", None)  # left by an earlier MMT version, see _rewrite_preserved_rule_reference_id
             # Replace only relationships whose two endpoints are in this run's
             # central mapping, including uniquely resolved historical Vortex
             # keys. Rules to non-mapped mods may serve other profiles or external
@@ -5036,7 +5196,7 @@ def _map_preserved_vortex_rules(
 
             if rule_type in {"requires", "required"}:
                 if graph_has_path(requires_graph, target_key, mapped_target_key):
-                    logger.error(
+                    logger.warning(
                         "Skipped preserved Vortex requires rule because it would create a dependency cycle: owner=%s required=%s",
                         target_key, mapped_target_key,
                     )
@@ -6311,6 +6471,9 @@ def plan_collection_vortex_mod_file_refs(
                 folder if safe and folder.is_dir() and not _is_reparse_or_symlink(folder) else None))
         return result
 
+    if fomod_version_matching and existing_mods:
+        _read_installers_ahead(
+            records_by_ref.values(), _resolve_vortex_download_root(state, root, logger), target_game, logger)
     for entry in collection_entries:
         if not isinstance(entry, dict):
             continue
@@ -6519,7 +6682,8 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                          fomod_archive_file_installer_mode: bool = True,
                          preserve_native_fomod_refs: set[str] | None = None,
                          post_install_matching_scope_by_ref: dict[str, Iterable[str]] | None = None,
-                         target_choices: dict[str, str | None] | None = None) -> tuple[dict[str, Any], dict[str, Any], list[Path], dict[str, Any]]:
+                         target_choices: dict[str, str | None] | None = None,
+                         move_source_files: bool = False) -> tuple[dict[str, Any], dict[str, Any], list[Path], dict[str, Any]]:
     """Prepare one exported MO2/Vortex profile for Vortex without overwriting staging folders.
 
     ``target_choices`` holds decisions made before: the installed mod to use for
@@ -6532,6 +6696,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     collision-free staging folder. Hardlinks are never used for mod payloads;
     the legacy ``use_hardlinks`` argument is retained only for API compatibility
     and is ignored.
+
+    ``move_source_files`` is for mod folders that were unpacked only for this
+    import. They are moved into staging, which saves the time and space of a copy.
     """
     if use_hardlinks:
         logger.info("Legacy hardlink request ignored: independent mod-file copies are mandatory.")
@@ -6733,19 +6900,23 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     category_catalog = deepcopy(existing_categories)
     new_categories: dict[str, Any] = {}
     reused_categories: set[str] = set()
+    replaced_categories: list[str] = []
+    unnamed_categories: Counter[str] = Counter()
     if transfer_selection.get("categories", True):
+        replaced_categories = _add_nexus_categories(
+            manifest, [record for entry in ordered_entries
+                       if isinstance(record := records_by_ref.get(str(entry.get("modRef") or "")), dict)],
+            category_catalog, new_categories, existing_mods, logger)
         for entry in ordered_entries:
             mod_ref = str(entry.get("modRef") or "")
             source_record = records_by_ref.get(mod_ref)
             if not isinstance(source_record, dict):
                 continue
             source_categories = source_record.get("categories") if isinstance(source_record.get("categories"), list) else []
-            if not source_categories:
-                source_extensions = source_record.get("extensions") if isinstance(source_record.get("extensions"), dict) else {}
-                source_vortex = source_extensions.get("vortex") if isinstance(source_extensions.get("vortex"), dict) else {}
-                unresolved = source_vortex.get("unresolvedCategoryIds") if isinstance(source_vortex.get("unresolvedCategoryIds"), list) else []
-                if unresolved:
-                    logger.info("Vortex category IDs could not be mapped because the source snapshot had no category names; category metadata omitted: mod=%s ids=%s", source_record.get("name"), unresolved)
+            source_nexus_id = nexus_category_id(source_record)
+            if not any(isinstance(item, dict) and item.get("name") for item in source_categories):
+                if source_nexus_id and source_nexus_id not in category_catalog:
+                    unnamed_categories[source_nexus_id] += 1
                 continue
             mapped_categories: list[dict[str, Any]] = []
             for source_category in source_categories:
@@ -6753,7 +6924,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     continue
                 target_category_id = _ensure_vortex_category_path(
                     source_category, category_catalog, new_categories, logger,
-                    reused_categories=reused_categories,
+                    reused_categories=reused_categories, nexus_id=source_nexus_id,
                 )
                 if target_category_id is not None:
                     mapped_category = deepcopy(source_category)
@@ -6761,11 +6932,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     mapped_categories.append(mapped_category)
             if mapped_categories:
                 records_by_ref[mod_ref] = _record_with_target_categories(source_record, mapped_categories)
-            source_extensions = source_record.get("extensions") if isinstance(source_record.get("extensions"), dict) else {}
-            source_vortex = source_extensions.get("vortex") if isinstance(source_extensions.get("vortex"), dict) else {}
-            unresolved = source_vortex.get("unresolvedCategoryIds") if isinstance(source_vortex.get("unresolvedCategoryIds"), list) else []
-            if unresolved:
-                logger.info("Some source Vortex category IDs had no resolvable names and were not converted to target categories; category metadata omitted: mod=%s ids=%s", source_record.get("name"), unresolved)
+        if unnamed_categories:
+            logger.info("Neither the source nor Vortex has names for these Nexus category numbers; the mods keep them, and "
+                        "Vortex shows the names after it has loaded its category list: %s",
+                        dict(sorted(unnamed_categories.items())))
     else:
         logger.info("Category transfer excluded by the transfer selection; existing Vortex categories remain unchanged")
     new_mods: dict[str, Any] = {}
@@ -6794,7 +6964,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     def get_file_inventory(source_folder: Path) -> tuple[list[tuple[Path, str, int]], int, int]:
         nonlocal file_inventory_scan_seconds, file_inventory_scans, file_inventory_cache_hits
         cache_key = os.path.normcase(os.path.abspath(os.fspath(source_folder)))
-        cache_file_inventories = include_mod_rules or (
+        cache_file_inventories = move_source_files or include_mod_rules or (
             source_manager == "mo2" and include_mo2_file_conflict_rules
         )
         cached = file_inventory_cache.get(cache_key) if cache_file_inventories else None
@@ -7051,6 +7221,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
     target_fomod_by_mod_id: dict[str, dict[str, Any] | None] = {}
     enabled_mods_by_profile = {
         key: _enabled_mod_state_keys(value.get("modState")) for key, value in profiles_map.items()}
+    if transfer_selection.get("fomod", True):
+        _read_installers_ahead(
+            (records_by_ref.get(str(entry.get("modRef") or "")) for entry in ordered_entries),
+            vortex_download_root, str(game_id), logger)
     for source_entry in ordered_entries:
         source_ref = str(source_entry.get("modRef") or "")
         source_record = records_by_ref.get(source_ref)
@@ -7487,8 +7661,15 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             f"Could not inspect the Vortex staging directory before allocating mod keys: {staging_root}: {exc}"
         ) from exc
 
+    uses_of_source_folder = Counter(source_folder_by_ref.values())
+
+    def known_or_read_digest(archive: Path) -> dict[str, Any]:
+        """Hash an archive only if Vortex has no MD5 for a file of this name and size."""
+        return _digest_of_finished_download(archive, existing_downloads, str(game_id)) or _hash_archive_file(archive)
+
     def stage_source_folder(
         source_folder: Path, final_folder: Path, record: dict[str, Any], *, replace_existing: bool = False,
+        mo2_layout: bool | None = None,
     ) -> dict[str, int]:
         if os.path.lexists(str(final_folder)):
             if not replace_existing:
@@ -7505,11 +7686,18 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         stage_folders.append(temporary)
         stage_destinations[str(temporary)] = str(final_folder)
         stage_replacements[str(temporary)] = bool(replace_existing)
-        mo2_extension = (record.get("extensions") or {}).get("mo2", {}) if isinstance(record.get("extensions"), dict) else {}
-        has_root_folder = bool(mo2_extension.get("hasRootFolder")) if isinstance(mo2_extension, dict) else False
-        record_extensions = record.get("extensions") if isinstance(record.get("extensions"), dict) else {}
-        record_mo2_extension = record_extensions.get("mo2") if isinstance(record_extensions.get("mo2"), dict) else {}
-        root_injector = (source_manager == "mo2" or bool(record_mo2_extension.get("sourceFolderName"))) and is_root_mod(record)
+        if mo2_layout is None:
+            mo2_extension = (record.get("extensions") or {}).get("mo2")
+            mo2_layout = source_manager == "mo2" or (
+                isinstance(mo2_extension, dict) and bool(mo2_extension.get("sourceFolderName")))
+        has_root_folder = has_mo2_root_folder(record)
+        if mo2_layout and contains_root_folder(source_folder):
+            # Only MO2's Root Builder knows this folder. Vortex would deploy it as it is,
+            # and a script extender could not start.
+            has_root_folder = True
+            if not is_root_mod(record):
+                mark_root_mod(record, ["mo2_root_builder_root_folder"], from_mo2=True)
+        root_injector = mo2_layout and is_root_mod(record)
         nonlocal staging_copy_seconds
         try:
             inventory = get_file_inventory(source_folder)
@@ -7525,7 +7713,14 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         f"Staging {record.get('name') or 'mod'}: {file_label}", progress_kind,
                     )
 
-            stats = _copy_mod_files(
+            inventory_files, skipped_links, skipped_hidden = inventory
+            moved = None
+            if (move_source_files and uses_of_source_folder[source_folder] == 1
+                    and not (root_injector or skipped_links or skipped_hidden)):
+                moved = _move_mod_files(source_folder, temporary, inventory_files, logger)
+                if moved is not None:
+                    report_staging_copy_progress(1, 1, f"{len(inventory_files)} files moved")
+            stats = moved or _copy_mod_files(
                 source_folder, temporary, logger,
                 root_injector=root_injector, has_root_folder=has_root_folder,
                 file_inventory=inventory,
@@ -7605,11 +7800,12 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         except (TypeError, ValueError):
             nexus_mod_id = nexus_file_id = 0
         download_required = archive_path is None
-        if download_required and (nexus_mod_id <= 0 or nexus_file_id <= 0):
+        if (download_required and (nexus_mod_id <= 0 or nexus_file_id <= 0)
+                and not archive_name(archive_details.get("sourceFileName"))):
             if mapping_entry is not None:
                 mapping_entry["archiveLookupDuringModMatching"] = deepcopy(archive_details)
             logger.warning(
-                "Archive file Installer cannot queue a Vortex job without a locally verified archive or an exact Nexus mod/file ID pair: mod=%s status=%s filename=%s mod_id=%s file_id=%s",
+                "Archive file Installer cannot queue a Vortex job without a locally verified archive, an exact Nexus mod/file ID pair or an archive file name: mod=%s status=%s filename=%s mod_id=%s file_id=%s",
                 record.get("name") or mod_ref, archive_details.get("lookupStatus"),
                 archive_details.get("sourceFileName"), archive_details.get("nexusModId"),
                 archive_details.get("nexusFileId"),
@@ -7618,7 +7814,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         if mapping_entry is None:
             register_mod_mapping(
                 mod_ref, record, entry,
-                status="queued_native_vortex_archive_installation",
+                status="queued_archive_installation",
                 candidates=list(preflight_match.get("candidates") or []),
             )
             mapping_entry = mod_mapping_by_ref.get(str(mod_ref))
@@ -7642,7 +7838,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                 except Exception as exc:
                     fomod_preset_reason = f"fomod_choice_conversion_failed:{type(exc).__name__}"
                     logger.warning(
-                        "Saved FOMOD choices could not be passed to Vortex; native installer will remain interactive: mod=%s reason=%s",
+                        "Saved FOMOD choices could not be converted; the Toolkit asks for the selection: mod=%s reason=%s",
                         record.get("name") or mod_ref, fomod_preset_reason,
                     )
         elif fomod_archive_file_installer_mode:
@@ -7651,7 +7847,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         job = {
             "jobId": f"mvtb-vortex-{len(archive_install_jobs) + 1:04d}",
             "archivePath": str(archive_path) if archive_path is not None else None,
-            "downloadSource": "nexus" if download_required else None,
+            "downloadSource": "nexus" if download_required and nexus_mod_id > 0 and nexus_file_id > 0 else None,
             "downloadRequired": bool(download_required),
             "expectedFileSize": archive_record.get("fileSizeBytes") or archive_record.get("fileSize") or archive_record.get("sizeBytes"),
             "expectedFileMD5": str(archive_record.get("fileMD5") or "").strip().casefold() or None,
@@ -7675,12 +7871,12 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         archive_install_jobs.append(job)
         if mapping_entry is not None:
             mapping_entry.update({
-                "status": "queued_native_vortex_archive_installation",
-                "transfer": {"status": "deferred_until_native_installation", "matchedEntry": None},
+                "status": "queued_archive_installation",
+                "transfer": {"status": "deferred_until_archive_installation", "matchedEntry": None},
                 "archiveInstallJobId": job["jobId"],
             })
         logger.info(
-            "Queued Vortex native archive installation during the configured Mod Matching pass: source_ref=%s mod=%s archive=%s mod_id=%s file_id=%s matching_status=%s fomod=%s",
+            "Queued archive installation during the configured Mod Matching pass: source_ref=%s mod=%s archive=%s mod_id=%s file_id=%s matching_status=%s fomod=%s",
             mod_ref, job["modName"], archive_path, job["nexusModId"], job["nexusFileId"],
             job["matchingStatus"], fomod_snapshot.get("result"),
         )
@@ -7898,14 +8094,32 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             "targetModFolder": str(existing_folder),
                             "note": "The existing Vortex staging files were reused unchanged; overwrite evidence is based on the MO2 source folder.",
                         }
+                        if (is_root_mod(record) or has_mo2_root_folder(record)) and contains_root_folder(existing_folder):
+                            # An earlier import copied MO2's folders as they are.
+                            stage_source_folder(
+                                existing_folder, existing_folder, record, replace_existing=True, mo2_layout=True)
+                            copy_stats["modsUpdated"] += 1
+                            target_file_materialization_by_ref[mod_ref].update(
+                                mode="existing_vortex_folder_root_layout_repaired",
+                                replacementDeferredUntilCommit=True,
+                                note="MO2's Root folder was resolved, so that Vortex deploys its files beside the game's exe.",
+                            )
+                            logger.info(
+                                "Vortex mod '%s' still had the Root folder of MO2; its files are placed beside the game's exe now: %s",
+                                record.get("name"), existing_folder,
+                            )
+                        elif has_mo2_root_folder(record) and not is_root_mod(record) and existing_record.get("type"):
+                            reuse_selection = {**reuse_selection, "mod_type": False}
+                        elif (is_root_mod(record) and str(existing_record.get("type") or "").casefold() != "dinput"
+                                and not (existing_folder / "Data").is_dir()):
+                            logger.info(
+                                "Root Injector metadata will be applied to existing Vortex mod '%s', but its existing staging files are reused unchanged. Reinstall/restage the mod if its file layout was not already prepared for the game root.",
+                                record.get("name"),
+                                extra=user_note("user_note_root_reinstall", [record.get("name") or mod_ref]),
+                            )
                         updated_existing = _merge_selected_vortex_metadata(
                             existing_record, record, game_id, now_ms, existing_id, reuse_selection,
                         )
-                        if is_root_mod(record) and str(existing_record.get("type") or "").casefold() != "dinput":
-                            logger.warning(
-                                "Root Injector metadata will be applied to existing Vortex mod '%s', but its existing staging files are reused unchanged. Reinstall/restage the mod if its file layout was not already prepared for the game root.",
-                                record.get("name"),
-                            )
                         new_mods[existing_id] = updated_existing
                         register_mod_mapping(
                             mod_ref, record, entry, status="matched_existing_vortex_mod",
@@ -7930,9 +8144,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             candidates=candidates,
                         )
                         copy_stats["modsSkippedNoFileTransfer"] += 1
-                        logger.warning(
+                        logger.info(
                             "Skipping Vortex profile reference because its registered staging folder is missing and mod-file transfer is disabled: mod=%s path=%s",
                             record.get("name"), existing_folder,
+                            extra=user_note("user_note_not_transferred", [record.get("name") or mod_ref]),
                         )
                         continue
                     if source_folder is None:
@@ -8014,10 +8229,11 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             if isinstance(preflight_match.get("archiveLookupDuringModMatching"), dict) else {}
                         )
                     copy_stats["modsSkippedNoFileTransfer"] += 1
-                    logger.warning(
+                    logger.info(
                         "Archive file Installer was selected, but no verified local archive or exact Nexus ID pair was available; "
                         "folder staging was intentionally not used as a fallback: mod=%s ref=%s",
                         record.get("name") or mod_ref, mod_ref,
+                        extra=user_note("user_note_not_transferred", [record.get("name") or mod_ref]),
                     )
                     continue
 
@@ -8030,13 +8246,14 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     if isinstance(archive_file_installer, (set, frozenset)):
                         logger.info("Mod files follow after the archive installations: %s", record.get("name"))
                         continue
-                    logger.warning(
+                    logger.info(
                         "No matching installed Vortex mod was found using the configured Mod Matching rows; "
                         "mod-file transfer is disabled, so no mod record or folder was reused/created: "
                         "source=%r version=%r archive=%r rows=%s",
                         record.get("name"), record.get("version"),
                         (record.get("archive") or {}).get("fileName") if isinstance(record.get("archive"), dict) else None,
                         matching_context.rows,
+                        extra=user_note("user_note_not_transferred", [record.get("name") or mod_ref]),
                     )
                     continue
                 if source_folder is None:
@@ -8250,7 +8467,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             "sizeBytes": None,
             "archiveBytesAvailable": False,
         })
-        logger.warning(
+        logger.info(
             "Created a queued Vortex download placeholder without an archive file: source_ref=%s target=%s archiveId=%s filename=%s reason=%s previous_archive_id=%s",
             archive_mapping.get("sourceRef"), target_mod_key, placeholder_id,
             archive_mapping.get("localFileName"), reason, previous_archive_id,
@@ -8315,6 +8532,17 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     str(source_archive_download_directory) if source_archive_download_directory else None
                 )
                 archive_mapping["sourceLookup"] = source_lookup_status
+                if source_archive_path is None and source_archive_name and vortex_download_root is not None:
+                    # Vortex can have the archive already; all managers may share one download folder.
+                    own_archive, _own_status = _find_vortex_download_archive(
+                        vortex_download_root / str(game_id),
+                        {**source_archive, "fileName": source_archive_name}, {}, game_id,
+                    )
+                    known_size = source_archive.get("sizeBytes")
+                    if own_archive is not None and (
+                            type(known_size) is not int or known_size == own_archive.stat().st_size):
+                        source_archive_path, source_lookup_status = own_archive, "found_in_vortex_downloads"
+                        archive_mapping["sourceLookup"] = source_lookup_status
                 if source_archive_path is not None:
                     archive_mapping["sourcePath"] = str(source_archive_path.resolve())
 
@@ -8348,7 +8576,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             "rowPreserved": False,
                         }
                         archive_mapping["status"] = "mod_matching_archive_filename_target_row_missing"
-                        logger.warning(
+                        logger.info(
                             "The Vortex download row selected by Archive Filename no longer exists; a replacement will be registered instead of reusing the stale ID: source_ref=%s archiveId=%s filename=%s",
                             mod_ref, matched_archive_id, expected_filename,
                         )
@@ -8388,7 +8616,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                                 "mod_matching_archive_filename_row_name_changed"
                                 if not filename_matches else "mod_matching_archive_row_already_owned_by_another_mod"
                             )
-                            logger.warning(
+                            logger.info(
                                 "Refusing to attach a Mod Matching archive candidate because its exact filename/ownership changed after preflight; the row is recorded as an existing problem: source_ref=%s archiveId=%s expected_filename=%s actual_filename=%s installed_owner=%s target_mod=%s",
                                 mod_ref, matched_archive_id, expected_filename, existing_local_name,
                                 installed_owner, target_mod_key,
@@ -8421,7 +8649,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                                 materialized = _materialize_source_archive_for_vortex(
                                     source_root, vortex_download_root, game_id,
                                     {**source_archive, "fileName": source_archive_name}, logger,
-                                    source_path=source_archive_path,
+                                    source_path=source_archive_path, known_downloads=existing_downloads,
                                 )
                                 archive_mapping.update(materialized)
                                 materialized_ok = bool(
@@ -8445,7 +8673,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                                     linked_file_copied = True
                             if existing_file is not None and linked_file_info is None:
                                 try:
-                                    linked_file_info = _hash_archive_file(existing_file)
+                                    linked_file_info = known_or_read_digest(existing_file)
                                 except (OSError, PermissionError, ValueError) as exc:
                                     logger.warning(
                                         "Could not calculate Vortex archive MD5/size after Archive Filename matching: archiveId=%s path=%s error=%s",
@@ -8518,12 +8746,14 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                                     "localPath": matched_download_row.get("localPath") or existing_local_name,
                                     "rowPreserved": True,
                                 }
-                                logger.warning(
+                                logger.info(
                                     "The Archive Filename-selected Vortex row has no verifiable physical archive and will not be reused: archiveId=%s filename=%s source_archive=%s",
                                     matched_archive_id, existing_local_name, source_archive_path,
                                 )
 
-                elif existing_archive_id:
+                elif existing_archive_id and not (
+                        source_archive_path is not None
+                        and (existing_downloads.get(str(existing_archive_id)) or {}).get("state") == "queued"):
                     # A row already linked to this exact mod may be reused only
                     # after locating and hashing its actual destination file.
                     existing_download = existing_downloads.get(str(existing_archive_id))
@@ -8556,7 +8786,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         existing_target_info = None
                         if existing_target_file is not None:
                             try:
-                                existing_target_info = _hash_archive_file(existing_target_file)
+                                existing_target_info = known_or_read_digest(existing_target_file)
                             except (OSError, PermissionError, ValueError) as exc:
                                 logger.warning(
                                     "Could not calculate MD5/size for the Vortex download already linked to the destination mod: archiveId=%s path=%s error=%s",
@@ -8639,7 +8869,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                     materialized = _materialize_source_archive_for_vortex(
                         source_root, vortex_download_root, game_id,
                         {**source_archive, "fileName": source_archive_name}, logger,
-                        source_path=source_archive_path,
+                        source_path=source_archive_path, known_downloads=existing_downloads,
                     )
                     archive_mapping.update(materialized)
                     archive_mapping["sourceLookup"] = source_lookup_status
@@ -8716,6 +8946,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                         else:
                             placeholder_reason = "source_and_target_archive_files_missing"
                             archive_files_missing += 1
+                            logger.info("No archive file for a mod of the profile: mod=%s", source_record.get("name") or mod_ref,
+                                        extra=user_note(
+                                        "user_note_archive_file_missing", [source_record.get("name") or mod_ref], manager="Vortex"))
                         archive_mapping["sourceArchivesNotIncludedInPackage"] = bool(source_archives_not_included)
                         placeholder_id = create_queued_archive_placeholder(
                             source_record, target_mod_key, target_record, archive_mapping,
@@ -8731,7 +8964,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                             archive_mapping["status"] = "source_download_archives_not_included_in_package"
                         else:
                             archive_mapping["status"] = "queued_placeholder_not_created_archive_filename_missing"
-                        logger.warning(
+                        logger.info(
                             "No verified archive bytes are available for this matched mod; Vortex receives a queued placeholder, never a fabricated finished row: source_ref=%s target=%s archive=%s source_lookup=%s reason=%s",
                             mod_ref, target_mod_key, archive_mapping.get("sourceFileName"), source_lookup_status,
                             placeholder_reason,
@@ -9077,6 +9310,8 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             for entry in ordered_entries
             if isinstance(entry, dict) and str(entry.get("modRef") or "").strip()
         } & active_member_refs
+        # Mods which are installed from their archives after this pass.
+        active_source_refs |= {str(job["sourceModRef"]) for job in archive_install_jobs if job.get("sourceModRef")}
         plugin_settings = source_profile.get("settings") if isinstance(source_profile.get("settings"), dict) else {}
         plugins_payload = plugin_settings.get("pluginsTxt")
         enabled_plugin_names: set[str] | None = None
@@ -9340,7 +9575,10 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         logger.info(
             "Deferring Vortex profile activation to the user: profile database records and profile files are prepared, "
             "but activeProfileId/lastActiveProfile/gameMode are left untouched. The user must select the imported "
-            "profile in Vortex and run Deploy Mods."
+            "profile in Vortex and run Deploy Mods.",
+            # A Collection import names the profile itself; this one is not created.
+            extra=None if target_profile_name.startswith(_COLLECTION_IMPORT_PROFILE)
+            else user_note("user_note_select_profile", profile=target_profile_name)
         )
     dependency_expectations: dict[str, list[Any]] = {}
     dependency_known_mods = 0
@@ -9384,8 +9622,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             source_plugin_settings.get("pluginsTxt"), source_profile.get("pluginOrder"),
         )
         if not plugin_state_diagnostics["pluginsTxtPresent"]:
-            logger.warning(
-                "The MO2 export contains no plugins.txt activation list. Vortex plugin enablement cannot be reconstructed from loadorder.txt alone."
+            logger.info(
+                "The MO2 export contains no plugins.txt activation list. Vortex plugin enablement cannot be reconstructed from loadorder.txt alone.",
+                extra=user_note("user_note_plugin_list_missing")
             )
         if plugin_state_diagnostics["pluginsTxtEnabledPlugins"] and not plugin_state_diagnostics["loadOrderEntries"]:
             logger.warning(
@@ -9493,6 +9732,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                 continue
             archive_data = record.get("archive") if isinstance(record.get("archive"), dict) else {}
             identifiers = record.get("identifiers") if isinstance(record.get("identifiers"), dict) else {}
+            source_page = record.get("source") if isinstance(record.get("source"), dict) else {}
             match = preflight_matches_by_ref.get(mod_ref, {})
             archive_lookup = match.get("archiveLookupDuringModMatching") if isinstance(match.get("archiveLookupDuringModMatching"), dict) else {}
             plan_items.append({
@@ -9503,6 +9743,9 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
                 "archivePath": match.get("archivePath"),
                 "nexusModId": identifiers.get("nexusModId") or archive_data.get("modId") or archive_lookup.get("nexusModId"),
                 "nexusFileId": identifiers.get("nexusFileId") or archive_data.get("fileId") or archive_lookup.get("nexusFileId"),
+                "gameDomain": record_nexus_domain(record, game_id),
+                "sourceUrl": source_page.get("url"),
+                "sourceKind": source_page.get("kind") or source_page.get("name"),
                 "queueJob": queued_by_ref.get(mod_ref),
                 "targetInstalled": bool(match.get("status") == "matched" and not queued_by_ref.get(mod_ref)),
                 "ambiguous": bool(match.get("ambiguous") or match.get("sourceCollisionRefs")),
@@ -9540,6 +9783,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
         "modsInProfile": len(mod_state),
         "categoriesCreated": len(new_categories),
         "categoriesReused": len(reused_categories),
+        "replacedCategoryIds": replaced_categories,
         "sourceActiveMods": sum(1 for entry in ordered_entries if entry.get("enabled") is True),
         "sourceDisabledMods": sum(1 for entry in ordered_entries if entry.get("enabled") is False),
         "sourceProfileMembers": len(ordered_entries),
@@ -9635,7 +9879,7 @@ def _prepare_mod_entries(manifest: dict[str, Any], source_root: Path, target_sta
             str(key): {field: deepcopy(value.get("attributes", {}).get(field))
                        for field in ("name", "modName", "customFileName", "logicalFileName",
                                      "fileName", "fileMD5", "fileSize", "modId", "fileId",
-                                     "newestFileId", "version", "author", "description",
+                                     "newestFileId", "version", "author", "uploader", "uploaderId", "uploaderUrl", "description",
                                      "source", "homepage", "url", "category", "enableallplugins", "installerChoices",
                                      "dependencies", "requirements", "modDependencies", "modRequirements",
                                      "requiredMods", "required", "recommendedMods", "recommended",
@@ -10380,7 +10624,7 @@ def _apply_mo2_profile_scoped_relationships(
     report["profileOrderEnforcement"] = deepcopy(enforcement_status)
     if enforcement_status.get("profileOrderEnforcementNotice"):
         report["profileOrderEnforcementNotice"] = enforcement_status["profileOrderEnforcementNotice"]
-        logger.info("%s", enforcement_status["profileOrderEnforcementNotice"])
+        logger.info("%s", enforcement_status["profileOrderEnforcementNotice"], extra=user_note("user_note_rules_global"))
     if enforcement_status.get("profileOrderEnforcementWarning"):
         report["profileOrderEnforcementWarning"] = enforcement_status["profileOrderEnforcementWarning"]
         logger.warning("%s", enforcement_status["profileOrderEnforcementWarning"])
@@ -10466,6 +10710,9 @@ def _rollback_staged_mod_folders(
             logger.exception("Could not restore replaced Vortex staging folder; backup remains at %s", backup_path)
 
 
+_COLLECTION_IMPORT_PROFILE = "__MVTB Collection Mod Import "  # only used while the mods are prepared
+
+
 def import_collection_mod_files_to_vortex(
     manifest: dict[str, Any], collection_entries: list[dict[str, Any]],
     user_data: str | Path, game_id: str, source_mods_root: str | Path,
@@ -10477,6 +10724,7 @@ def import_collection_mod_files_to_vortex(
     progress_callback: Callable[[int, int, str, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
     platform_name: str | None = None,
+    move_source_files: bool = False,
 ) -> dict[str, Any]:
     """Install verified Collection sidecar folders as ordinary Vortex mods.
 
@@ -10547,11 +10795,11 @@ def import_collection_mod_files_to_vortex(
     else:
         raise DirectVortexMigrationError("The Vortex staging destination overlaps the extracted Collection source folders.")
 
-    # Collection mod payloads are always materialized as independent files.
-    # Sharing a filesystem is not a reason to hard-link source and target data.
+    # Collection mod payloads are always independent files: moved from the temporary
+    # extraction or copied. Sharing a filesystem is not a reason for hard links.
     legacy_hardlink_request = False
     logger.info(
-        "Collections -> Vortex staging materialization strategy: independent file copies only; hardlinks are disabled."
+        "Collections -> Vortex staging materialization strategy: independent files only; hardlinks are disabled."
     )
 
     records = manifest.get("mods") if isinstance(manifest.get("mods"), list) else []
@@ -10618,7 +10866,7 @@ def import_collection_mod_files_to_vortex(
     if not isinstance(prepared_profiles, list) or not prepared_profiles or not isinstance(prepared_profiles[0], dict):
         raise DirectVortexMigrationError("The Collection manifest does not contain a usable profile/member list.")
     prepared_profiles[0]["mods"] = selected_entries
-    prepared_profiles[0]["name"] = f"__MVTB Collection Mod Import {uuid.uuid4().hex[:12]}"
+    prepared_profiles[0]["name"] = f"{_COLLECTION_IMPORT_PROFILE}{uuid.uuid4().hex[:12]}"
     extension_root = prepared_manifest.get("extensions")
     if not isinstance(extension_root, dict):
         extension_root = {}
@@ -10666,6 +10914,7 @@ def import_collection_mod_files_to_vortex(
             source_archives_omitted_from_package=True,
             cancel_check=cancel_check,
             source_folder_overrides_by_ref=source_folder_overrides,
+            move_source_files=move_source_files,
         )
         mappings = report.get("modIdBySourceRef") if isinstance(report.get("modIdBySourceRef"), dict) else {}
         unmapped = sorted(selected_refs - {str(key) for key in mappings}, key=str.casefold)
@@ -10813,12 +11062,12 @@ def import_collection_mod_files_to_vortex(
         invalid_archive_rows = int(report.get("archiveDownloadRowsInvalid", 0) or 0)
         missing_archives = int(report.get("archiveFilesMissingOrUnverified", 0) or 0)
         if queued_archive_rows:
-            logger.warning(
+            logger.info(
                 "Collections -> Vortex created %d queued download placeholder(s) because original archive bytes were not included or were unavailable; Collection membership remains registered.",
                 queued_archive_rows,
             )
         if invalid_archive_rows:
-            logger.warning(
+            logger.info(
                 "Collections -> Vortex found %d incomplete/invalid existing Vortex download row(s); each is detailed in the archive mapping report and was repaired or replaced without deleting the old row.",
                 invalid_archive_rows,
             )

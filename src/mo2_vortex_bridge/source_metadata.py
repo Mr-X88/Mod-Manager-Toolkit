@@ -31,6 +31,21 @@ def is_nexus_url(value: object) -> bool:
     return host == "nexusmods.com" or host.endswith(".nexusmods.com")
 
 
+def chosen_website(attributes: dict) -> str | None:
+    """Return the website the user entered for a Vortex mod.
+
+    Such a mod can also have Nexus IDs, and Vortex then keeps the Nexus page in
+    ``homepage``. The website is still the source the user chose.
+    """
+    if str(attributes.get("source") or "").strip().casefold() not in _WEBSITE_SOURCES:
+        return None
+    for field in ("url", "website", "sourceUrl", "homepage"):
+        value = attributes.get(field)
+        if isinstance(value, str) and value.strip().startswith(("http://", "https://")) and not is_nexus_url(value):
+            return value.strip()
+    return None
+
+
 def normalize_source_kind(
     value: object,
     url: object = None,

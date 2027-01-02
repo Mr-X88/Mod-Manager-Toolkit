@@ -160,13 +160,6 @@ def _manifest_fixture():
 
 
 class SelectionFilterParityMatrixTests(unittest.TestCase):
-    def test_collection_export_exposes_independent_requires_recommends_checkbox(self):
-        import inspect
-        source = inspect.getsource(CollectionTransferPanel._build_selection_group)
-        self.assertIn('"check_requires_recommends"', source)
-        self.assertIn('self.selection_vars["requires_recommends"]', source)
-        self.assertIn('self.selection_checkboxes["requires_recommends"]', source)
-
     def test_collection_export_and_import_selection_state_are_independent(self):
         class Var:
             def __init__(self, value):

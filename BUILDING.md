@@ -1,16 +1,17 @@
-# Building Mod Manager Toolkit
+# Building and changing Mod Manager Toolkit
 
 ## Requirements
 
 - Windows 10 or Windows 11
 - Python 3.13 or 3.12, 64-bit, from https://www.python.org/
 
-## The three packages
+## The four packages
 
 | Package | File in `dist` | Content |
 |---|---|---|
-| Source | `Mod_Manager_Toolkit_v<version>_Source.zip` | The program with its language files. No tests, no build files, no `.exe`. |
-| Developer | `Mod_Manager_Toolkit_v<version>_Developer.zip` | The complete project: program, tests, build files, documents, translation worklists. |
+| Source | `Mod_Manager_Toolkit_v<version>_Source.zip` | The program with its language files, `README.md`, `CHANGELOG.md` and `LICENSE.txt`. Nothing else. |
+| Single-File | `Mod_Manager_Toolkit_v<version>_Single-File.pyw` | The same program in one readable file. Needs Python. |
+| Developer | `Mod_Manager_Toolkit_v<version>_Developer.zip` | The complete project: program, tests, build files, translation worklists. The documents of `docs` are only on GitHub. |
 | Standalone | `Mod_Manager_Toolkit_v<version>_Standalone.exe` | The whole program in one file. Runs without Python. |
 
 Each file gets a `.sha256` file with its checksum.
@@ -29,11 +30,22 @@ python build.py all
 powershell -ExecutionPolicy Bypass -File .\build.ps1 all
 ```
 
-Instead of `all`, name one package: `source`, `developer` or `standalone`. `--output <folder>` chooses another target folder.
+Instead of `all`, name one package: `source`, `single`, `developer` or `standalone`. `--output <folder>` chooses another target folder.
 
 Windows blocks PowerShell scripts by default. `-ExecutionPolicy Bypass` allows only this one start and changes no setting. If scripts are already allowed, `.\build.ps1 all` is enough.
 
-Source and Developer need nothing but Python, and the same files always give the same ZIP. The lists at the top of `build.py` name the files and folders that go into a package. Anything else stays out.
+Source, Single-File and Developer need nothing but Python, and the same files always give the same package. The lists at the top of `build.py` name the files and folders that go into a package. Anything else stays out. The build adds the text of `NOTICE.md` to the end of `LICENSE.txt`, because these notices belong into every package.
+
+## The Single-File package
+
+`single` puts `Mod_Manager_Toolkit.pyw`, all files of `src` and `languages`, the license and the notices into one `.pyw` file. The files are in it as readable comment lines:
+
+```text
+#@file mo2_vortex_bridge/version.py
+#|APP_NAME = "Mod Manager Toolkit"
+```
+
+The short loader at the top, `scripts/single_file_loader.py`, hands a file to Python when the program asks for it. The program is not unpacked. Only the icon is encoded, and it is a temporary file for a moment because Windows cannot read it otherwise. Change the normal source files and build again instead of editing the finished file.
 
 ## The Standalone App
 
@@ -58,6 +70,21 @@ Scanners often report small programs made with PyInstaller by mistake, because h
 This lowers the risk but cannot rule out a false alarm. A code-signing certificate helps most. If a scanner reports a release, send the file to its maker as a false positive, for Microsoft at https://www.microsoft.com/wdsi/filesubmission.
 
 Nexus Mods may hold back an upload with an `.exe`, a similar file type or an archive inside an archive until it has been checked. The Source package contains no `.exe`, no `.cmd` or `.ps1` file and no nested archive. Its start file `Mod_Manager_Toolkit.pyw` is a readable Python file.
+
+## Contribute
+
+Bug reports and improvement suggestions are welcome through the repository's GitHub Issues.
+
+For code changes:
+
+1. Fork the repository and create a topic branch.
+2. Keep changes focused and include regression tests for behavior changes.
+3. Run all tests with `python .\tests\run_all_tests.py` on Windows (needs `python -m pip install pytest`).
+4. Describe the change in [CHANGELOG.md](CHANGELOG.md).
+5. Build the program with `python build.py standalone` where possible. The build tests the finished `.exe` itself.
+6. Preserve the GPL license and the attribution/modified-version notice.
+
+For changes distributed from a fork, follow [NOTICE.md](NOTICE.md#how-to-publish-a-modified-version).
 
 ## Work on the program
 
@@ -106,7 +133,7 @@ The audit worklists are stored in `localization/worklists/`. Generated audit sna
 
 ## Automated GitHub workflows
 
-- `.github/workflows/build.yml` runs on pushes to `main`, pull requests and by hand. It tests the program, builds Source with Python, Developer with `build.cmd` and Standalone with `build.ps1`, and keeps the files for download at the run.
+- `.github/workflows/build.yml` runs on pushes to `main`, pull requests and by hand. It tests the program, builds Source and Single-File with Python, Developer with `build.cmd` and Standalone with `build.ps1`, and keeps the files for download at the run.
 - `.github/workflows/release.yml` does the same for version tags (`v*`) or by hand and publishes the files as a release. The tag must be `v` and `APP_VERSION`.
 
 Before a release, change `APP_VERSION` in `src/mo2_vortex_bridge/version.py` and the version in `README.md`, and describe the changes in `CHANGELOG.md`.

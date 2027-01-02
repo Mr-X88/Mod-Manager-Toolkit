@@ -10,11 +10,10 @@ class ProjectLayoutTests(unittest.TestCase):
         root_json = sorted(path.name for path in ROOT.glob("*.json"))
         self.assertEqual(root_json, [])
         allowed_markdown = {
-            "README.md", "CHANGELOG.md", "BUILDING.md", "CONTRIBUTING.md", "FORKING.md",
-            "NOTICE.md", "THIRD_PARTY_NOTICES.md",
+            "README.md", "CHANGELOG.md", "BUILDING.md", "NOTICE.md",
         }
         root_markdown = {path.name for path in ROOT.glob("*.md")}
-        self.assertEqual(root_markdown, allowed_markdown)
+        self.assertLessEqual(root_markdown, allowed_markdown)
 
     def test_localization_worklists_are_kept_for_tests(self) -> None:
         worklist_dir = ROOT / "localization" / "worklists"

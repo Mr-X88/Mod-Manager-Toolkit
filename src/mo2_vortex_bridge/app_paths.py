@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any
 
 
 def is_standalone() -> bool:
@@ -17,11 +18,24 @@ def is_standalone() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def resource_root() -> Path:
+# Set if all files are inside one .pyw file, see scripts/single_file_loader.py.
+_SINGLE_FILE: Any = __spec__.loader if hasattr(__spec__.loader, "resources") else None
+
+
+def resource_root() -> Any:
     """Folder with the files that belong to the program, such as ``languages``. Read only."""
+    if _SINGLE_FILE:
+        return _SINGLE_FILE.resources
     if is_standalone():
         return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
     return Path(__file__).resolve().parents[2]
+
+
+def package_data(name: str) -> Any:
+    """A file of the folder ``data`` in the program."""
+    if _SINGLE_FILE:
+        return resource_root() / "mo2_vortex_bridge" / "data" / name
+    return Path(__file__).resolve().parent / "data" / name
 
 
 def _is_writable(folder: Path) -> bool:
@@ -47,6 +61,8 @@ def data_root() -> Path:
     The packed program is unpacked into a temporary folder that Windows deletes
     again. Its data therefore lies beside the .exe file.
     """
+    if _SINGLE_FILE:
+        return _standalone_data_root(str(_SINGLE_FILE.program))
     return _standalone_data_root(sys.executable) if is_standalone() else resource_root()
 
 

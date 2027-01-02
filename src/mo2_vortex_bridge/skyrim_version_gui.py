@@ -3,7 +3,7 @@
 # Additional attribution and modified-version terms: see NOTICE.md.
 from __future__ import annotations
 
-from .app_paths import data_root
+from .app_paths import data_root, package_data
 from .localization import translate_source_text as _tr_source
 
 import base64
@@ -95,7 +95,7 @@ def _load_ssevss_file_id_cache() -> dict[tuple[str, str, str], dict[str, Any]]:
     No HTTP request is made here. Existing per-user mappings take precedence so
     a user's verified cache remains usable after upgrading the Toolkit.
     """
-    bundled_path = Path(__file__).resolve().parent / "data" / "ssevss-file-id-map.json"
+    bundled_path = package_data("ssevss-file-id-map.json")
     user_path = _ssevss_file_id_cache_path()
     result: dict[tuple[str, str, str], dict[str, Any]] = {}
     for path in (bundled_path, user_path):

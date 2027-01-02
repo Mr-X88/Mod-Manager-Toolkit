@@ -38,7 +38,11 @@ class ReleasePackagingTests(unittest.TestCase):
         self.assertEqual(Path(f"{archive}.sha256").read_text("ascii"), f"{digest}  {archive.name}\n")
         self.assertEqual({name.split("/")[0] for name in files},
                          {*build.SOURCE_FILES, "cleanup_rules", "languages", "src"})
+        self.assertEqual({name for name in files if "/" not in name},
+                         {"CHANGELOG.md", "LICENSE.txt", "Mod_Manager_Toolkit.pyw", "README.md"})
         self.assertIn("src/mo2_vortex_bridge/data/mmt.ico", files)
+        for text in (b"GNU GENERAL PUBLIC LICENSE", b"Original GitHub repository", b"Wabbajack", b"plyvel-next"):
+            self.assertIn(text, files["LICENSE.txt"])
         # Nexus Mods holds such files back automatically.
         blocked = {".exe", ".dll", ".cmd", ".bat", ".ps1", ".vbs", ".zip", ".7z", ".rar", ".pyc"}
         self.assertEqual([name for name in files if Path(name).suffix.casefold() in blocked], [])
@@ -47,7 +51,7 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_developer_package_can_be_used_to_build_again(self) -> None:
         _, files = _package("developer", self.folder / "first")
         for name in ("build.py", "build.cmd", "build.ps1", "requirements-build.txt", ".github/workflows/release.yml",
-                     "docs/FEATURES.md", "docs/images/banner.jpg", "tests/run_all_tests.py",
+                     "NOTICE.md", "pyproject.toml", "scripts/single_file_loader.py", "tests/run_all_tests.py",
                      "localization/worklists/LOCALIZATION_UI_TEXT_WORKLIST.json"):
             self.assertIn(name, files)
         self.assertFalse([name for name in files if "__pycache__" in name or name.startswith(("logs/", "backups/", "dist/"))])
@@ -73,6 +77,27 @@ class ReleasePackagingTests(unittest.TestCase):
             (self.folder / "src/mo2_vortex_bridge").mkdir(parents=True)
             shutil.copy(ROOT / "src/mo2_vortex_bridge/version.py", self.folder / "src/mo2_vortex_bridge/version.py")
             build.build_zip("source", self.folder, self.folder / "dist")
+
+    def test_links_between_the_documents_work(self) -> None:
+        for path in (*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md")):
+            for link in re.findall(r"\]\(([^)#\s]+)", path.read_text("utf-8")):
+                if not re.match(r"[a-z]+:", link):
+                    self.assertTrue((path.parent / link).exists(), f"{path.name}: {link}")
+
+    def test_single_file_contains_every_program_file_unchanged(self) -> None:
+        target = build.build_single(ROOT, self.folder)
+        self.assertEqual(target.name, f"Mod_Manager_Toolkit_v{VERSION}_Single-File.pyw")
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+        from single_file_loader import read_embedded
+        text = target.read_text("utf-8")
+        embedded = {name: data if isinstance(data, bytes) else data.encode("utf-8")
+                    for name, data in read_embedded(text).items()}
+        expected = {name.removeprefix("src/"): path.read_bytes().replace(b"\r\n", b"\n") if path.suffix != ".ico" else path.read_bytes()
+                    for name, path in build._package_files(ROOT, (), ("languages", "src")).items()}
+        self.assertIn(b"Original GitHub repository", embedded.pop("LICENSE.txt"))
+        self.assertEqual(embedded, expected)
+        self.assertEqual(target.read_bytes(), build.build_single(ROOT, self.folder / "again").read_bytes())
 
     def test_source_package_is_reproducible(self) -> None:
         first = build.build_zip("source", ROOT, self.folder / "a").read_bytes()

@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Windows toolkit for managing, transferring, backing up and maintaining mod-manager setups"
 readme = "README.md"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md"]
+license-files = ["LICENSE.txt", "NOTICE.md"]
 requires-python = ">=3.10"
 authors = [{ name = "Mod Manager Toolkit contributors" }]
 classifiers = [

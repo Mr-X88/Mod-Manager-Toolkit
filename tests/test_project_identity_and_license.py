@@ -36,12 +36,12 @@ class ProjectIdentityAndLicenseTests(unittest.TestCase):
         self.assertIn("mvtb", data["project"]["scripts"])
 
     def test_license_and_attribution_documents_are_present(self) -> None:
-        self.assertIn("GNU GENERAL PUBLIC LICENSE", Path("LICENSE").read_text(encoding="utf-8"))
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", Path("LICENSE.txt").read_text(encoding="utf-8"))
         notice = Path("NOTICE.md").read_text(encoding="utf-8")
         self.assertIn("sections 7(b) and 7(c)", notice)
         self.assertIn("modified / unofficial version", notice)
-        self.assertTrue(Path("FORKING.md").is_file())
-        self.assertTrue(Path("UPSTREAM_REPOSITORY_URL.txt").is_file())
+        self.assertIn("https://github.com/Mr-X88/Mod-Manager-Toolkit", notice)
+        self.assertIn("plyvel-next", notice)
 
     def test_launcher_was_renamed_without_removing_internal_package_namespace(self) -> None:
         self.assertTrue(Path("Mod_Manager_Toolkit.pyw").is_file())

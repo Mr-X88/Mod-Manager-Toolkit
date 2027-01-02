@@ -3,7 +3,8 @@
     python build.py source        program for Python, without tests and build files
     python build.py developer     complete project with tests, tools and worklists
     python build.py standalone    one .exe file that needs no Python
-    python build.py all           all three
+    python build.py single        one .pyw file with the whole program, for Python
+    python build.py all           all four
 
 build.cmd and build.ps1 find a suitable Python and pass everything on to this file.
 """
@@ -12,6 +13,7 @@ build.cmd and build.ps1 find a suitable Python and pass everything on to this fi
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -25,19 +27,17 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = "https://github.com/Mr-X88/Mod-Manager-Toolkit"
-PACKAGES = ("source", "developer", "standalone")
+PACKAGES = ("source", "developer", "single", "standalone")
 
 # Only listed files enter a package. A forgotten private file therefore stays out.
 SOURCE_FILES = (
-    "CHANGELOG.md", "LICENSE", "Mod_Manager_Toolkit.pyw", "NOTICE.md", "README.md",
-    "THIRD_PARTY_NOTICES.md", "UPSTREAM_REPOSITORY_URL.txt", "pyproject.toml",
+    "CHANGELOG.md", "LICENSE.txt", "Mod_Manager_Toolkit.pyw", "README.md",
 )
 SOURCE_FOLDERS = ("cleanup_rules", "languages", "src")
 DEVELOPER_FILES = SOURCE_FILES + (
-    ".gitattributes", ".gitignore", "BUILDING.md", "CONTRIBUTING.md", "FORKING.md",
-    "build.cmd", "build.ps1", "build.py", "requirements-build.txt",
+    ".gitattributes", ".gitignore", "NOTICE.md", "pyproject.toml", "build.cmd", "build.ps1", "build.py", "requirements-build.txt",
 )
-DEVELOPER_FOLDERS = SOURCE_FOLDERS + (".github", "docs", "localization", "scripts", "tests")
+DEVELOPER_FOLDERS = SOURCE_FOLDERS + (".github", "localization", "scripts", "tests")
 GENERATED_FOLDERS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 GENERATED_SUFFIXES = {".pyc", ".pyo", ".log", ".tmp"}
 
@@ -67,7 +67,8 @@ def _package_files(root: Path, files: tuple[str, ...], folders: tuple[str, ...])
                         if name not in GENERATED_FOLDERS and not name.endswith(".egg-info")]
             for entry in entries:
                 path = Path(current) / entry
-                if path.suffix.casefold() not in GENERATED_SUFFIXES:
+                # Documents are on GitHub. A package has only those named in the lists above.
+                if path.suffix.casefold() not in {*GENERATED_SUFFIXES, ".md"}:
                     selected[path.relative_to(root).as_posix()] = path
     for name, path in selected.items():
         if path.is_symlink() or not path.is_file():
@@ -76,7 +77,7 @@ def _package_files(root: Path, files: tuple[str, ...], folders: tuple[str, ...])
 
 
 def _links_to_github(text: str, version: str, included: set[str]) -> str:
-    """Point links of the README to GitHub if the package does not contain the file."""
+    """Point links of a document to GitHub if the package does not contain the file."""
     def replace(match: re.Match[str]) -> str:
         target = match[2]
         if re.match(r"[a-z]+:|#", target) or PurePosixPath(target.split("#")[0]).as_posix() in included:
@@ -84,6 +85,12 @@ def _links_to_github(text: str, version: str, included: set[str]) -> str:
         kind = "raw" if target.startswith("docs/images/") else "blob"
         return f"{match[1]}{REPOSITORY}/{kind}/v{version}/{target}{match[3]}"
     return re.sub(r'(\]\(|src="|href=")([^)"\s]+)([)"])', replace, text)
+
+
+def _license(root: Path, version: str) -> str:
+    """The license with the notices that have to be part of every package."""
+    notice = _links_to_github((root / "NOTICE.md").read_text(encoding="utf-8"), version, {"LICENSE.txt"})
+    return (root / "LICENSE.txt").read_text(encoding="utf-8").rstrip() + f"\n\n\n{'=' * 78}\nNOTICE.md\n{'=' * 78}\n\n{notice}"
 
 
 def _checksum(path: Path) -> None:
@@ -101,13 +108,48 @@ def build_zip(package: str, root: Path, output: Path) -> Path:
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name, path in files.items():
             data = path.read_bytes()
-            if name == "README.md":
+            if name in {"CHANGELOG.md", "NOTICE.md", "README.md"}:
                 data = _links_to_github(data.decode("utf-8"), version, set(files)).encode("utf-8")
+            elif name == "LICENSE.txt" and package == "source":
+                data = _license(root, version).encode("utf-8")
             info = zipfile.ZipInfo("Mod-Manager-Toolkit/" + name, (2020, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             info.external_attr = (stat.S_IFREG | 0o644) << 16
             archive.writestr(info, data, compresslevel=9)
+    _checksum(target)
+    return target
+
+
+def build_single(root: Path, output: Path) -> Path:
+    """Write the start file with all program files in it, see scripts/single_file_loader.py."""
+    version = app_version(root)
+    start = (root / "Mod_Manager_Toolkit.pyw").read_text(encoding="utf-8")
+    search = re.compile(r'(?ms)^PROJECT_ROOT = .*?^    sys\.path\.insert\(0, source_text\)\n')
+    loader = (root / "scripts/single_file_loader.py").read_text(encoding="utf-8")
+    loader = loader[loader.index("import base64"):] + "\n\nstart_from(Path(__file__).resolve())\n"
+    start, found = search.subn(lambda _match: loader, start)
+    if found != 1:
+        raise RuntimeError("Mod_Manager_Toolkit.pyw has changed; adapt build_single().")
+    note = f"""Single-File package, version {version}, of {REPOSITORY}
+The source and language files follow below as comment lines that start with "#|".
+"""
+    start = start.replace('"""\n# SPDX', f'\n{note}"""\n# SPDX', 1)
+    files = _package_files(root, ("LICENSE.txt",), ("languages", "src"))
+    parts = [start.rstrip("\n"), "\n"]
+    for name, path in files.items():
+        name = name.removeprefix("src/")
+        if path.suffix == ".ico":
+            parts += [f"\n#@file {name} base64", *(f"\n#|{line}" for line in
+                                                 base64.encodebytes(path.read_bytes()).decode("ascii").splitlines())]
+            continue
+        text = _license(root, version) if name == "LICENSE.txt" else path.read_text(encoding="utf-8")
+        if "\r" in text or "\0" in text or "\f" in text:
+            raise RuntimeError(f"Control character in {name}")
+        parts += [f"\n#@file {name}\n#|", text.replace("\n", "\n#|")]
+    output.mkdir(parents=True, exist_ok=True)
+    target = output / f"Mod_Manager_Toolkit_v{version}_Single-File.pyw"
+    target.write_bytes("".join(parts).encode("utf-8"))
     _checksum(target)
     return target
 
@@ -160,7 +202,8 @@ def build_standalone(output: Path, *, compile_bootloader: bool = False) -> Path:
     details = work / "version.txt"
     details.write_text(_version_resource(version), encoding="utf-8")
     name = f"Mod_Manager_Toolkit_v{version}_Standalone"
-    texts = ("LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md")
+    license_file = work / "LICENSE.txt"
+    license_file.write_text(_license(ROOT, version), encoding="utf-8")
     _run(python, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--noupx",
          "--name", name, "--distpath", work / "out", "--workpath", work, "--specpath", work,
          "--version-file", details, "--icon", ROOT / "src/mo2_vortex_bridge/data/mmt.ico",
@@ -168,7 +211,7 @@ def build_standalone(output: Path, *, compile_bootloader: bool = False) -> Path:
          "--collect-data", "mo2_vortex_bridge", "--collect-all", "plyvel_next",
          "--copy-metadata", "plyvel-next",
          "--add-data", f"{ROOT / 'languages'}{os.pathsep}languages",
-         *(part for text in texts for part in ("--add-data", f"{ROOT / text}{os.pathsep}licenses")),
+         "--add-data", f"{license_file}{os.pathsep}.",
          *(part for module in UNUSED_MODULES for part in ("--exclude-module", module)),
          ROOT / "Mod_Manager_Toolkit.pyw",
          PYTHONPATH=str(ROOT / "src"))  # --collect-... looks for the package before --paths is used
@@ -197,8 +240,12 @@ def main(arguments: list[str] | None = None) -> int:
     output = options.output.resolve()
     try:
         for package in PACKAGES if options.package == "all" else (options.package,):
-            target = (build_standalone(output, compile_bootloader=options.compile_bootloader)
-                      if package == "standalone" else build_zip(package, ROOT, output))
+            if package == "standalone":
+                target = build_standalone(output, compile_bootloader=options.compile_bootloader)
+            elif package == "single":
+                target = build_single(ROOT, output)
+            else:
+                target = build_zip(package, ROOT, output)
             print(f"{package}: {target} ({target.stat().st_size / 1048576:.1f} MB)", flush=True)
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         print(f"Build failed: {error}", file=sys.stderr)

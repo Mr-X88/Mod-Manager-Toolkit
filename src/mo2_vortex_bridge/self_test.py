@@ -10,7 +10,7 @@ import pkgutil
 import traceback
 from typing import Any
 
-from .app_paths import data_root, is_standalone, resource_root
+from .app_paths import data_root, is_standalone, package_data, resource_root
 from .version import APP_VERSION
 
 SWITCH = "--self-test"
@@ -26,6 +26,7 @@ def run_self_test(result_path: str | Path) -> int:
             importlib.import_module(f"{__package__}.{name}")
         result["modules"] = len(names)
         result["languages"] = len(list((resource_root() / "languages").glob("*.json")))
+        result["dataFiles"] = all(package_data(name).read_bytes() for name in ("mmt.ico", "ssevss-file-id-map.json"))
         result["database"] = importlib.import_module("plyvel_next").__name__
         result["dataBesideProgram"] = not is_standalone() or data_root() != resource_root()
 

@@ -70,7 +70,7 @@ Every run ends with a summary: what was transferred, warnings, errors and User N
 
 ## Packages
 
-Every release has a Source, a Developer and a Standalone package. See [BUILDING.md](../BUILDING.md).
+Every release has a Source, a Single-File, a Developer and a Standalone package. See [BUILDING.md](../BUILDING.md).
 
 ## Scope and limitations
 

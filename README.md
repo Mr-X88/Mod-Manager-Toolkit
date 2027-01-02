@@ -18,11 +18,12 @@ All files are on the [Releases page](https://github.com/Mr-X88/Mod-Manager-Toolk
 |---|---|---|
 | `..._Standalone.exe` | Everyone. One file, no Python needed. | Put it into a folder of its own and double-click it. |
 | `..._Source.zip` | You have Python and want to see what runs. | Unpack it and double-click `Mod_Manager_Toolkit.pyw`. |
+| `..._Single-File.pyw` | You have Python and want the whole program in one readable file. | Put it into a folder of its own and double-click it. |
 | `..._Developer.zip` | You want to change MMT. Contains tests and tools. | See [BUILDING.md](BUILDING.md). |
 
 MMT stores its logs, backups and exports in its own folder. Every file has a `.sha256` file to check the download.
 
-**If a virus scanner reports the `.exe`:** programs that are packed into one file are sometimes reported by mistake, above all when they are new and have no paid signature. Compare the checksum, or use the Source package, which contains only readable files. Download MMT only from this page.
+**If a virus scanner reports the `.exe`:** programs that are packed into one file are sometimes reported by mistake, above all when they are new and have no paid signature. Compare the checksum, or use the Source or Single-File package, which contain readable Python code instead of an `.exe`. Download MMT only from this page.
 
 ## What it can do
 
@@ -79,7 +80,7 @@ Remove mods that no profile uses, archives of mods that are not installed, a com
 
 MMT shows a summary with warnings, errors and **User Notifications**: things you should know or do next, such as deploying the mods in Vortex. The complete log is saved.
 
-The program is available in **20 languages**. Some texts are still in English. [Help with translations is welcome](CONTRIBUTING.md).
+The program is available in **20 languages**. Some texts are still in English. [Help with translations is welcome](BUILDING.md#contribute).
 
 ## Games
 
@@ -98,7 +99,7 @@ MMT knows these games in both managers. Not every function works for every game:
 - MMT can only transfer what is there. It cannot restore lost mod files or unknown data, and it names settings that the other manager does not have.
 - MMT reads and writes the Vortex database directly. This is faster, but it is not an official interface of Vortex. The command line of Vortex can be used instead.
 - 7-Zip is needed for 7z and RAR archives.
-- The Source package needs Python 3.12 to 3.14 (64-bit). At the first start it installs `plyvel-next`, which reads the Vortex database.
+- The Source and Single-File packages need Python 3.12 to 3.14 (64-bit). At the first start MMT installs `plyvel-next`, which reads the Vortex database.
 
 ### Privacy and Nexus Mods
 
@@ -115,7 +116,7 @@ You need Windows and Python 3.13 or 3.12 (64-bit) from https://www.python.org/. 
 
 ### Download and build everything with one command
 
-It saves the project in your **Downloads** folder and builds all three packages. The finished files are then in `Downloads\Mod-Manager-Toolkit-main\dist`. Choose **one** of the two:
+It saves the project in your **Downloads** folder and builds all four packages. The finished files are then in `Downloads\Mod-Manager-Toolkit-main\dist`. Choose **one** of the two:
 
 Command Prompt (CMD):
 
@@ -133,7 +134,7 @@ cd "$env:USERPROFILE\Downloads"; curl.exe -L -o MMT.zip https://github.com/Mr-X8
 
 Open the Command Prompt or PowerShell in the project folder. Python, CMD and PowerShell give the same result, so **one** command is enough.
 
-**All three packages**
+**All four packages**
 
 Python:
 
@@ -172,6 +173,29 @@ PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 source
+```
+
+</details>
+
+<details>
+<summary><b>Only Single-File</b> (one readable .pyw file with the whole program)</summary>
+
+Python:
+
+```text
+python build.py single
+```
+
+Command Prompt (CMD):
+
+```bat
+.\build.cmd single
+```
+
+PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 single
 ```
 
 </details>
@@ -228,6 +252,6 @@ There is also an [MCP server for automated tests](docs/MCP_TESTING.md), and the 
 
 ## License
 
-GNU GPL-3.0-or-later, with the additional terms in [NOTICE.md](NOTICE.md). You may use, change and share MMT. A changed version must be marked as modified and unofficial, name who changed it and when, and link to the original project: https://github.com/Mr-X88/Mod-Manager-Toolkit. See [FORKING.md](FORKING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+GNU GPL-3.0-or-later, with the additional terms in [NOTICE.md](NOTICE.md). You may use, change and share MMT. A changed version must be marked as modified and unofficial, name who changed it and when, and link to the original project: https://github.com/Mr-X88/Mod-Manager-Toolkit. NOTICE.md also names the programs of others that MMT uses. The full license is in [LICENSE.txt](LICENSE.txt).
 
 MMT is an independent community project. It is not affiliated with or endorsed by Nexus Mods, Mod Organizer 2, Vortex, Wabbajack, Bethesda, Steam or GOG. Product names belong to their owners.

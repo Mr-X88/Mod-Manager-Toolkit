@@ -1,7 +1,7 @@
 """Application identity and release version.
 
 For a redistributed fork, set APP_MODIFICATION_LABEL to a clear notice such as
-"Modified version by Example Maintainer — 2026-12-13". See FORKING.md.
+"Modified version by Example Maintainer — 2026-12-13". See NOTICE.md.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional attribution and modified-version terms: see NOTICE.md.

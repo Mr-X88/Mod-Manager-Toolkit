@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -18,7 +19,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from .app_paths import data_root, resource_root
+from .app_paths import data_root, package_data, resource_root
 from .version import APP_VERSION, app_display_name
 from .localization import (
     configure_localization, set_language, translate_source_text as _tr_source,
@@ -322,6 +323,17 @@ def _load_language_files(folder: Path) -> dict[str, dict[str, Any]]:
 
 
 class VortexTransferApp(tk.Tk):
+    def _set_program_icon(self) -> None:
+        icon = package_data("mmt.ico")
+        if isinstance(icon, Path):
+            self.iconbitmap(default=str(icon))
+            return
+        # Windows reads icons only from a file of their own.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mmt.ico"
+            path.write_bytes(icon.read_bytes())
+            self.iconbitmap(default=str(path))
+
     def __init__(self) -> None:
         super().__init__()
         self.project_root = _project_root()
@@ -337,7 +349,7 @@ class VortexTransferApp(tk.Tk):
 
         self.title(f"{app_display_name()} v{APP_VERSION}")
         if os.name == "nt":
-            self.iconbitmap(default=str(Path(__file__).with_name("data") / "mmt.ico"))
+            self._set_program_icon()
         self._configure_responsive_window()
 
         self.messages: queue.Queue = queue.Queue()

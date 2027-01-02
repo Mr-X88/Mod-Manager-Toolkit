@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   release:
-    name: Build and publish the three packages
+    name: Build and publish the four packages
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -49,6 +49,10 @@ jobs:
         shell: pwsh
         run: python build.py source
 
+      - name: Build the Single-File package with Python
+        shell: pwsh
+        run: python build.py single
+
       - name: Build the Developer package with the Command Prompt
         shell: cmd
         run: build.cmd developer
@@ -62,7 +66,7 @@ jobs:
             exit 1
           }
 
-      - name: Start the Source package from an empty folder
+      - name: Start the Source and Single-File packages from empty folders
         shell: pwsh
         run: |
           $folder = Join-Path $env:RUNNER_TEMP "source-test"
@@ -72,6 +76,12 @@ jobs:
           $code = $LASTEXITCODE
           Get-Content $result
           if ($code -ne 0) { throw "The Source package did not pass its self-test." }
+          $folder = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "single-test")
+          Copy-Item dist\*_Single-File.pyw $folder
+          python (Get-Item "$folder\*.pyw") --self-test $result
+          $code = $LASTEXITCODE
+          Get-Content $result
+          if ($code -ne 0) { throw "The Single-File package did not pass its self-test." }
 
       - name: Create or update GitHub release
         shell: pwsh
@@ -90,7 +100,7 @@ jobs:
           if ($tag -ne "v$env:MMT_VERSION") {
             throw "Release tag '$tag' must match the application version v$env:MMT_VERSION."
           }
-          $assets = foreach ($name in "Source.zip", "Developer.zip", "Standalone.exe") {
+          $assets = foreach ($name in "Source.zip", "Single-File.pyw", "Developer.zip", "Standalone.exe") {
             "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_$name"
             "dist\Mod_Manager_Toolkit_v${env:MMT_VERSION}_$name.sha256"
           }
@@ -103,7 +113,7 @@ jobs:
           if (-not $changes) { throw "CHANGELOG.md has no section for v$env:MMT_VERSION." }
           $page = "https://github.com/$env:GITHUB_REPOSITORY/blob/$tag"
           @(
-            "**Standalone.exe** runs without Python. **Source.zip** is the readable program for people who have Python. **Developer.zip** is the complete project with tests.",
+            "**Standalone.exe** runs without Python. **Source.zip** is the readable program for people who have Python. **Single-File.pyw** is the same program in one file. **Developer.zip** is the complete project with tests.",
             "",
             "The [README]($page/README.md) shows what MMT can do.",
             "",
@@ -112,7 +122,7 @@ jobs:
           ) | Set-Content dist\notes.md -Encoding utf8
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --latest
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Mod Manager Toolkit v$env:MMT_VERSION" --notes-file dist\notes.md --latest
             if ($LASTEXITCODE -ne 0) { throw "Could not update release metadata." }
             gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "Could not upload release assets." }

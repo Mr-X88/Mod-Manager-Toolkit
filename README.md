@@ -115,18 +115,18 @@ You need Windows and Python 3.13 or 3.12 (64-bit) from https://www.python.org/. 
 
 ### Download and build everything with one command
 
-It downloads the project into the current folder and builds all three packages. Choose **one** of the two:
+It saves the project in your **Downloads** folder and builds all three packages. The finished files are then in `Downloads\Mod-Manager-Toolkit-main\dist`. Choose **one** of the two:
 
 Command Prompt (CMD):
 
 ```bat
-curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip && tar -xf MMT.zip && cd Mod-Manager-Toolkit-main && .\build.cmd all
+cd /d "%USERPROFILE%\Downloads" && curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip && tar -xf MMT.zip && cd Mod-Manager-Toolkit-main && .\build.cmd all
 ```
 
 PowerShell:
 
 ```powershell
-curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip; tar -xf MMT.zip; cd Mod-Manager-Toolkit-main; powershell -ExecutionPolicy Bypass -File .\build.ps1 all
+cd "$env:USERPROFILE\Downloads"; curl.exe -L -o MMT.zip https://github.com/Mr-X88/Mod-Manager-Toolkit/archive/refs/heads/main.zip; tar -xf MMT.zip; cd Mod-Manager-Toolkit-main; powershell -ExecutionPolicy Bypass -File .\build.ps1 all
 ```
 
 ### If you already have the project

@@ -105,7 +105,8 @@ MMT knows these games in both managers. Not every function works for every game:
 
 - MMT collects no usage data and uploads nothing. Logs stay on your PC.
 - It asks for no Nexus account and no API key. Pages on Nexus Mods open in your normal browser, where you download yourself.
-- If you choose it, MMT asks the public Nexus interface for the requirements or the file list of mods. It sends only public mod and file numbers.
+- MMT asks the public Nexus interface in two cases: for the requirements and file lists of your mods when an MO2 profile is transferred or exported with **Dependencies** selected (this is the default), and for the file list of archives that a Wabbajack list needs. It sends only the game and public mod and file numbers.
+- Other functions that go online: the first start of the Source and Single-File packages (`plyvel-next`), Wabbajack lists with their files that need no account, and the Skyrim version switcher (Reliquary, or an address that you enter).
 - Mod files are meant for your own PC. Share them only if their authors allow it.
 
 More in the [policy review](docs/POLICY_COMPLIANCE.md).

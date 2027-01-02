@@ -1,6 +1,6 @@
 # External platform policy and integration review
 
-**Project:** Mod Manager Toolkit · **Reviewed release:** 0.112, API-key section updated for 0.200 · **Review date:** 2026-12-26
+**Project:** Mod Manager Toolkit · **Reviewed release:** 0.112, API sections updated for 0.200 · **Review date:** 2027-01-02
 
 This is a technical source-code and public-policy review, not legal advice or approval by Nexus Mods or Vortex maintainers. Policies can change; recheck them before each public release.
 
@@ -9,7 +9,7 @@ This is a technical source-code and public-policy review, not legal advice or ap
 | Platform | Current state | Finding |
 |---|---|---|
 | Nexus website | No automated Files-page, widget or Nexus HEAD requests remain in the Skyrim version workflow. The official page opens only in the user's browser after an explicit action. | The previously identified website-scraping path has been removed. |
-| Nexus API | MMT neither asks for nor uses a personal API key. Optional keyless GraphQL v2 mod-page metadata lookup remains. | Confirm with Nexus whether the remaining GraphQL use needs a registration. |
+| Nexus API | MMT neither asks for nor uses a personal API key. The keyless GraphQL v2 lookup of mod pages and archive file lists remains. | Confirm with Nexus whether the remaining GraphQL use needs a registration. |
 | Vortex | Uses Vortex CLI where supported and an offline local LevelDB compatibility path for older versions. | No direct violation of the public Vortex rules reviewed was identified; direct database access remains unofficial and version-sensitive. |
 | Mod files | Mod-file transfer/backup is described in the UI as a local operation between the user's own managers on the same PC. | This notice does not grant redistribution rights; users remain responsible for mod-author licenses. |
 
@@ -39,9 +39,9 @@ Removed from the application since 0.112:
 - API-key validation and key-backed REST lookups for optional file/dependency details.
 - The `nexus_dependencies.py` implementation and key-backed Skyrim REST download/File-list functions.
 
-**Remaining:** Optional profile/Collection metadata enrichment still uses `src/mo2_vortex_bridge/nexus_mod_requirements.py` and the Nexus GraphQL v2 endpoint. These requests do not require a personal API key and are made for selected mod/profile export operations. They can retrieve mod-page requirements and, when requested, mod-file identity metadata for exact mapping. This remains Nexus API usage.
+**Remaining:** `src/mo2_vortex_bridge/nexus_mod_requirements.py` uses the Nexus GraphQL v2 endpoint without a personal API key when an MO2 profile is transferred or exported and **Dependencies** is selected, which is the default. It retrieves mod-page requirements and the file identities needed for exact mapping. A Vortex profile is transferred without this request. `nexus_file_contents.py` asks the same endpoint for the file list of archives that a Wabbajack list needs and that are not on the PC. This remains Nexus API usage.
 
-Nexus' API Acceptable Use Policy describes personal API keys as intended for experimentation and tolerated for development/testing or personal-use applications. For public-facing applications intended for a wider audience, the policy describes an application registration process and contacting Nexus support. Because this Toolkit still makes optional GraphQL requests, the developer should confirm with Nexus whether and how the application needs to be registered before general public distribution. Removing personal API keys does not automatically remove potential registration requirements.
+Nexus' API Acceptable Use Policy describes personal API keys as intended for experimentation and tolerated for development/testing or personal-use applications. For public-facing applications intended for a wider audience, the policy describes an application registration process and contacting Nexus support. Because this Toolkit still makes GraphQL requests, the developer should confirm with Nexus whether and how the application needs to be registered before general public distribution. Removing personal API keys does not automatically remove potential registration requirements.
 
 Policy: https://help.nexusmods.com/article/114-api-acceptable-use-policy
 
@@ -51,7 +51,7 @@ Policy: https://help.nexusmods.com/article/114-api-acceptable-use-policy
 - The Toolkit does not discover a hidden CDN URL or use an automated browser session to fetch a Nexus payload.
 - Wabbajack imports: MMT requests no download links from Nexus. It lists the pages and the user downloads each file in the browser.
 - No intentional bypass of Nexus Premium download entitlement was identified.
-- Optional GraphQL enrichment is user-triggered and limited to selected mod IDs; it does not mirror the Nexus catalogue or host a Nexus mod database on a Toolkit server.
+- The GraphQL requests belong to an operation that the user starts and are limited to the mod and file IDs of that operation; it does not mirror the Nexus catalogue or host a Nexus mod database on a Toolkit server.
 
 ## 2. Vortex integration
 
@@ -102,7 +102,7 @@ For Vortex:
 
 The previous automated Nexus Files-page request and parser have been removed. Official Files/Manual Download pages are opened only in the user's normal browser after a user action; exact File IDs come from a local mapping that the user confirms once. MMT does not use a personal Nexus API key.
 
-Optional keyless GraphQL API use remains. The application should therefore not be described as unconditionally approved by Nexus; registration requirements for public use of this API should be confirmed with Nexus. No direct Vortex policy violation was found in the reviewed material, but the local LevelDB compatibility path remains unofficial and version-sensitive.
+Keyless GraphQL API use remains. The application should therefore not be described as unconditionally approved by Nexus; registration requirements for public use of this API should be confirmed with Nexus. No direct Vortex policy violation was found in the reviewed material, but the local LevelDB compatibility path remains unofficial and version-sensitive.
 
 ## Official sources
 
